@@ -338,3 +338,40 @@ export const IconMore = ({ className }: P) =>
     </>,
     className,
   );
+
+export const IconDownload = ({ className }: P) =>
+  base(
+    <>
+      <path d="M12 3v12M7.5 10.5 12 15l4.5-4.5" />
+      <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+    </>,
+    className,
+  );
+
+export const IconUpload = ({ className }: P) =>
+  base(
+    <>
+      <path d="M12 15V3M7.5 7.5 12 3l4.5 4.5" />
+      <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+    </>,
+    className,
+  );
+
+export const IconDatabase = ({ className }: P) =>
+  base(
+    <>
+      <ellipse cx="12" cy="5.5" rx="7.5" ry="2.8" />
+      <path d="M4.5 5.5v6.5c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8V5.5" />
+      <path d="M4.5 12v6.5c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8V12" />
+    </>,
+    className,
+  );
+
+export const IconCopy = ({ className }: P) =>
+  base(
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>,
+    className,
+  );

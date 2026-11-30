@@ -17,7 +17,7 @@ const NAV = [
     { href: "/review", label: "پنل قیمت‌گذاری", shortLabel: "قیمت‌گذاری", desc: "قیمت‌گذاری آماری و تأیید انسانی", Icon: icons_1.IconReview },
     { href: "/runs", label: "اجراها", shortLabel: "اجراها", desc: "تاریخچه استعلام‌ها", Icon: icons_1.IconRuns },
     { href: "/campaigns", label: "کمپین‌های تخفیف", shortLabel: "کمپین‌ها", desc: "۳ سیستم تخفیف فروشگاه", Icon: icons_1.IconCampaigns },
-    { href: "/settings", label: "تنظیمات موتور", shortLabel: "تنظیمات", desc: "پروفایل، زمان‌بندی، اتصال", Icon: icons_1.IconSettings },
+    { href: "/settings", label: "تنظیمات موتور", shortLabel: "تنظیمات", desc: "پروفایل، اتصال، بکاپ و بازیابی", Icon: icons_1.IconSettings },
     { href: "/simulate", label: "شبیه‌ساز", shortLabel: "شبیه‌ساز", desc: "آزمایشگاه کف و سقف بازار", Icon: icons_1.IconSimulate },
     { href: "/docs", label: "منطق سیستم", shortLabel: "مستندات", desc: "مستندات موتور قیمت‌گذاری", Icon: icons_1.IconDocs },
 ];

@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.resetBootstrapCache = resetBootstrapCache;
 exports.ensureDefaults = ensureDefaults;
 exports.getProfileConfig = getProfileConfig;
 exports.findConfigConflicts = findConfigConflicts;
@@ -11,6 +12,12 @@ const types_1 = require("../pricing/types");
 const drizzle_orm_1 = require("drizzle-orm");
 let bootstrapped = false;
 let bootstrapPromise = null;
+/** بازنشانی کش داخلی bootstrap (مثلاً بلافاصله پس از ریستور بکاپ) */
+function resetBootstrapCache(opts) {
+    bootstrapped = opts?.bootstrapped ?? false;
+    bootstrapPromise = null;
+    auditedProfileIds.clear();
+}
 /** ایجاد داده‌های پیش‌فرض (پروفایل، ۳ سیستم کمپین، زمان‌بندی، کانکتور sgeooole) — idempotent */
 async function ensureDefaults() {
     if (bootstrapped)

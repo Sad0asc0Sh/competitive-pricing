@@ -31,7 +31,7 @@ const NAV = [
   { href: "/review", label: "پنل قیمت‌گذاری", shortLabel: "قیمت‌گذاری", desc: "قیمت‌گذاری آماری و تأیید انسانی", Icon: IconReview },
   { href: "/runs", label: "اجراها", shortLabel: "اجراها", desc: "تاریخچه استعلام‌ها", Icon: IconRuns },
   { href: "/campaigns", label: "کمپین‌های تخفیف", shortLabel: "کمپین‌ها", desc: "۳ سیستم تخفیف فروشگاه", Icon: IconCampaigns },
-  { href: "/settings", label: "تنظیمات موتور", shortLabel: "تنظیمات", desc: "پروفایل، زمان‌بندی، اتصال", Icon: IconSettings },
+  { href: "/settings", label: "تنظیمات موتور", shortLabel: "تنظیمات", desc: "پروفایل، اتصال، بکاپ و بازیابی", Icon: IconSettings },
   { href: "/simulate", label: "شبیه‌ساز", shortLabel: "شبیه‌ساز", desc: "آزمایشگاه کف و سقف بازار", Icon: IconSimulate },
   { href: "/docs", label: "منطق سیستم", shortLabel: "مستندات", desc: "مستندات موتور قیمت‌گذاری", Icon: IconDocs },
 ] as const;

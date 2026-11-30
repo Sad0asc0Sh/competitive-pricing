@@ -6,6 +6,13 @@ import { eq } from "drizzle-orm";
 let bootstrapped = false;
 let bootstrapPromise: Promise<void> | null = null;
 
+/** بازنشانی کش داخلی bootstrap (مثلاً بلافاصله پس از ریستور بکاپ) */
+export function resetBootstrapCache(opts?: { bootstrapped?: boolean }): void {
+  bootstrapped = opts?.bootstrapped ?? false;
+  bootstrapPromise = null;
+  auditedProfileIds.clear();
+}
+
 /** ایجاد داده‌های پیش‌فرض (پروفایل، ۳ سیستم کمپین، زمان‌بندی، کانکتور sgeooole) — idempotent */
 export async function ensureDefaults(): Promise<void> {
   if (bootstrapped) return;
