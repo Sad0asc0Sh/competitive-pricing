@@ -92,6 +92,31 @@ function cleanExternalText(s: string, max: number): string {
     .slice(0, max);
 }
 
+/** Allowlist public catalog titles for identity review. The question keys are generated locally. */
+export function buildTorobIdentityState(
+  productTitle: string,
+  panels: { question: string; titleFa: string; titleEn?: string | null }[],
+  confidentialNumbers: number[],
+  apiKey: string,
+) {
+  const safeTitle = (title: string) => {
+    const text = cleanExternalText(title, Infinity);
+    if (isConfidentialReason(text) || /(?:api[\s_-]*key|bearer\s|customer|مشتری|رمز عبور)/iu.test(text)) return "";
+    const withoutKey = apiKey ? text.replaceAll(apiKey, "[محرمانه]") : text;
+    return redactSecretNumbers(withoutKey
+      .replace(/\bhttps?:\/\/\S+|\b[^\s@]+@[^\s@]+\.[^\s@]+/giu, "[محرمانه]")
+      .replace(/(?<![0-9۰-۹٠-٩])(?:\+[9۹٩][8۸٨]|[0۰٠][0۰٠][9۹٩][8۸٨]|[0۰٠])[9۹٩][0-9۰-۹٠-٩]{9}(?![0-9۰-۹٠-٩])/g, "[محرمانه]"), confidentialNumbers)
+      .slice(0, 320);
+  };
+  return {
+    productTitle: safeTitle(productTitle),
+    panels: Object.fromEntries(panels.map(({ question, titleFa, titleEn }) => [question, {
+      titleFa: safeTitle(titleFa),
+      titleEn: safeTitle(titleEn ?? ""),
+    }])),
+  };
+}
+
 /**
  * @param secrets اعداد محرمانهٔ فروشگاه (تمام‌شده، کف سود، قیمت خرید پایه، …)
  */

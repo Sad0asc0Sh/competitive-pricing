@@ -34,6 +34,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.MASKED_SECRET = exports.SUBQ_SETTINGS_KEY = exports.AI_SETTINGS_KEY = exports.DEFAULT_AI_MODEL = exports.DEFAULT_AI_BASE_URL = void 0;
+exports.legacyTorobAIEnabled = legacyTorobAIEnabled;
+exports.getTorobSubqReviewConfig = getTorobSubqReviewConfig;
 exports.maskApiKey = maskApiKey;
 exports.invalidateAIConfigCache = invalidateAIConfigCache;
 exports.readStoredProvider = readStoredProvider;
@@ -58,6 +60,27 @@ exports.DEFAULT_AI_MODEL = "gpt-4o-mini";
 exports.AI_SETTINGS_KEY = "ai_config";
 exports.SUBQ_SETTINGS_KEY = "subq_config";
 exports.MASKED_SECRET = "••••••••";
+function legacyTorobAIEnabled() {
+    return process.env.TOROB_LEGACY_AI_ENABLED === "1";
+}
+function getTorobSubqReviewConfig() {
+    const probability = (value, fallback) => {
+        const score = value?.trim() ? Number(value) : NaN;
+        return Number.isFinite(score) && score >= 0 && score <= 1 ? score : fallback;
+    };
+    const defaultReject = 0.45;
+    const defaultConfirm = 0.90;
+    const reject = probability(process.env.SUBQ_TOROB_REJECT_BELOW, defaultReject);
+    const confirm = probability(process.env.SUBQ_TOROB_CONFIRM_AT, defaultConfirm);
+    const timeout = Number(process.env.SUBQ_TOROB_TIMEOUT_MS);
+    const limit = Number(process.env.SUBQ_TOROB_BATCH_SIZE);
+    return {
+        rejectBelow: reject < confirm ? reject : defaultReject,
+        confirmAt: reject < confirm ? confirm : defaultConfirm,
+        timeoutMs: Number.isInteger(timeout) && timeout > 0 && timeout <= 60_000 ? timeout : 8_000,
+        batchSize: Number.isInteger(limit) && limit > 0 ? limit : undefined,
+    };
+}
 const CACHE_TTL_MS = 5000;
 const cache = new Map();
 function cleanUrl(v) {

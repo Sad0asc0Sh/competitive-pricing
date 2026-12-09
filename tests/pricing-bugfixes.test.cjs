@@ -454,9 +454,11 @@ test('A1. verifyTorobMatchesWithAI محرمانگی و حذف PRK جعلی را 
   const origQuery = pool.query.bind(pool)
   const origKey = process.env.AI_API_KEY
   const origBase = process.env.AI_BASE_URL
+  const origLegacy = process.env.TOROB_LEGACY_AI_ENABLED
   pool.query = async () => ({ rows: [] })
   process.env.AI_API_KEY = 'sk-test-ai-identity'
   process.env.AI_BASE_URL = 'https://ai.test/v1'
+  process.env.TOROB_LEGACY_AI_ENABLED = '0'
   invalidateAIConfigCache()
 
   const aiPayloads = []
@@ -557,6 +559,7 @@ test('A1. verifyTorobMatchesWithAI محرمانگی و حذف PRK جعلی را 
     assert.ok(mcpDefaultNoAi && mcpDefaultNoAi.ok)
     assert.equal(aiPayloads.length, 1, 'به‌صورت پیش‌فرض بدون aiIdentityEnabled=true نباید روی MCP هوش مصنوعی صدا زده شود')
 
+    process.env.TOROB_LEGACY_AI_ENABLED = '1'
     const mcpOut = await mcpClient.fetchViaTorobMcpServer({
       mcpUrl: 'http://fake-torob',
       productName: 'دوربین هایک ویژن DS-2CD1023G0E-I',
@@ -577,6 +580,8 @@ test('A1. verifyTorobMatchesWithAI محرمانگی و حذف PRK جعلی را 
     else process.env.AI_API_KEY = origKey
     if (origBase === undefined) delete process.env.AI_BASE_URL
     else process.env.AI_BASE_URL = origBase
+    if (origLegacy === undefined) delete process.env.TOROB_LEGACY_AI_ENABLED
+    else process.env.TOROB_LEGACY_AI_ENABLED = origLegacy
     invalidateAIConfigCache()
   }
 })

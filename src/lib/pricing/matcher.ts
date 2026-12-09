@@ -49,6 +49,8 @@ export interface ScoredCandidateResult {
   scoreComponents?: Record<string, number>;
   rawScore?: number;
   hasConflict?: boolean;
+  identityVeto?: string;
+  supportsSubqApproval?: boolean;
   /** §5 سند رخداد — تعارض اثبات‌شدهٔ خانوادهٔ طراحی نام‌دار (وتو؛ مثل ردشده‌ها پیش از score رتبه می‌شود) */
   familyConflict?: boolean;
   /** مارکر خانوادهٔ نام‌دارِ بیان‌نشده در طرف مقابل (ابهام؛ فقط در تساوی score و پیش از tie-break فروشنده‌شمار اثر دارد) */
@@ -215,6 +217,8 @@ export function evaluateTorobCandidate(
     scoreComponents: r.scoreComponents,
     rawScore: r.rawScore,
     hasConflict: r.hasConflict,
+    identityVeto: r.identityVeto,
+    supportsSubqApproval: r.supportsSubqApproval,
     familyConflict: r.familyConflict,
     unexplainedFamily: r.unexplainedFamily,
     rejected,

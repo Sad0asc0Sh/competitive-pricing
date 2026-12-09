@@ -13,7 +13,6 @@ exports.rejectDecision = rejectDecision;
 exports.cleanupWrongTimedSaleCards = cleanupWrongTimedSaleCards;
 const index_ts_1 = require("../../db/index.ts");
 const schema_1 = require("../../db/schema");
-const config_1 = require("../ai/config");
 const approval_1 = require("../pricing/approval");
 const campaigns_1 = require("../pricing/campaigns");
 const discount_1 = require("../pricing/discount");
@@ -505,61 +504,6 @@ async function runExpiryGuard(targets, appliedProductIds, intervalMinutes, runId
         await (0, bootstrap_1.logActivity)("runner", `گارد انقضا: کمپین ${p.currentCampaign} محصول ${p.sku} در ${Math.round(remainingMs / 60000)} دقیقه منقضی می‌شود و این اجرا جایگزین فعال برای آن اعمال نکرد — وضعیت «بدون کمپین» با قیمت فعلی به فروشگاه ارسال شد (${pushRes.message})`, { productId: p.id, runId, remainingMs: Math.round(remainingMs / 60000) }, pushRes.ok ? "info" : "warn");
     }
 }
-const SUPERVISOR_REASON_PREFIXES = [
-    "رد توسط ناظر بالاسر SystemOne",
-    "رد توسط ناظر SystemOne",
-    "رد توسط ناظر به دلیل وتوی",
-    "ناظر بالاسر SystemOne تصمیم را در بازه ریویو قرار داد",
-];
-function syncSupervisorAfterEnrichment(result, sourceOk, allowCostlessAutoApply = false) {
-    const sup = result.supervisor;
-    result.reviewReasons = result.reviewReasons.filter((r) => !SUPERVISOR_REASON_PREFIXES.some((p) => r.startsWith(p)));
-    if (sup.verdict === "reject") {
-        result.reviewReasons.push((0, systemone_supervisor_1.formatSupervisorRejectMessage)(sup));
-    }
-    else if (sup.verdict === "review") {
-        result.reviewReasons.push(`ناظر بالاسر SystemOne تصمیم را در بازه ریویو قرار داد (${sup.overallScorePct}% بین ${sup.rejectBelowPct}% و ${sup.approveAbovePct}%)`);
-    }
-    result.rejectedBySupervisor = sup.verdict === "reject";
-    result.needsReview =
-        result.reviewReasons.length > 0 ||
-            !sourceOk ||
-            (result.supply.effectiveCostPrice <= 0 && !allowCostlessAutoApply) ||
-            result.rejectedBySupervisor ||
-            sup.verdict !== "approve";
-    const level = sup.verdict === "reject" ? "error" : sup.verdict === "review" ? "warn" : "info";
-    const apiBadge = sup.apiStatus === "ok"
-        ? `API زنده SubQ (${sup.model})`
-        : sup.apiStatus === "error"
-            ? `خطای اتصال API ناظر: ${sup.apiError ?? "نامشخص"}`
-            : sup.apiStatus === "not_configured"
-                ? "توکن SubQ ثبت نشده — موتور آنی محلی فعال است"
-                : sup.apiStatus === "skipped"
-                    ? "استعلام SubQ با توجه به وضعیت داده انجام نشد"
-                    : "موتور آنی محلی (بدون فراخوانی API)";
-    const stepLog = {
-        step: "supervisor",
-        title: "ناظر و تصمیم‌گیرنده بالاسر (SubQ SystemOne — ۴ مقیاس)",
-        message: `${sup.summary} | وضعیت اتصال: ${apiBadge} | ` +
-            Object.values(sup.gates)
-                .map((g) => `${g.key}: ${g.scorePct}% (noul=${g.noul.toFixed(2)} → ${g.verdict})`)
-                .join(" · "),
-        level,
-        data: {
-            overallScorePct: sup.overallScorePct,
-            overallNoul: sup.overallNoul,
-            verdict: sup.verdict,
-            gates: sup.gates,
-            apiStatus: sup.apiStatus ?? null,
-            apiError: sup.apiError ?? null,
-        },
-    };
-    const idx = result.steps.findIndex((s) => s.step === "supervisor");
-    if (idx >= 0)
-        result.steps[idx] = stepLog;
-    else
-        result.steps.push(stepLog);
-}
 /**
  * وضعیت اولیه تصمیم قیمت‌گذاری پس از اجرای موتور:
  * با قفل قطعی نظارت انسانی، هیچ تصمیمی به صورت خودکار به `pending_sync` نمی‌رود
@@ -626,6 +570,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
             approveAbovePct: config.supervisor?.gates?.identity_match?.approveAbovePct ?? config.supervisor?.approveAbovePct ?? 80,
             minSellerCount: config.filters.minSellerCount,
             aiIdentityEnabled: Boolean(config.ai.enabled && config.ai.torobMatchEnabled === true),
+            subqSupervisor: config.supervisor,
             discoveryMode,
             ownShopNames: config.filters.ownShopNames,
             ownShopIds: config.filters.ownShopIds,
@@ -661,32 +606,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
         config,
         discountContext,
     };
-    let result = (0, engine_1.runPricingPipeline)(source, pricingContext);
-    const allowCostless = (0, sourcing_1.isMarketMakerWithoutCostEnabled)(config);
-    if (config.supervisor.enabled) {
-        const subqRuntime = await (0, config_1.resolveSubqRuntime)(config.supervisor);
-        let enriched = await (0, systemone_supervisor_1.enrichSupervisorWithSubqApi)(result.supervisor, {
-            ...config.supervisor,
-            apiKey: subqRuntime.apiKey,
-            baseUrl: subqRuntime.baseUrl,
-            model: subqRuntime.model,
-        });
-        if (source.torob && result.torobInquiry?.status === "MATCH_CONFIRMED" && enriched.torobInquiryStatus === "REVIEW_REQUIRED") {
-            result = (0, engine_1.runPricingPipeline)({
-                ...source,
-                torob: { ...source.torob, status: "REVIEW_REQUIRED", identityStatus: "REVIEW_REQUIRED",
-                    reason: enriched.gates.identity_match.reason },
-            }, pricingContext);
-            const gates = { ...result.supervisor.gates, identity_match: enriched.gates.identity_match };
-            const overallScorePct = (0, systemone_supervisor_1.weightedSystemOneScore)(Object.values(gates));
-            enriched = {
-                ...enriched, gates, overallScorePct, overallNoul: overallScorePct / 100,
-                summary: `تطابق هویت به بازبینی رفت. امتیاز ناظر با توقف محاسبهٔ قیمت ${overallScorePct}% است`,
-            };
-        }
-        result.supervisor = enriched;
-        syncSupervisorAfterEnrichment(result, source.ok, allowCostless);
-    }
+    const result = (0, engine_1.runPricingPipeline)(source, pricingContext);
     const sourceExt = source;
     const sourceDegradedOrChallenged = Boolean(sourceExt.isChallenged ||
         sourceExt.degraded ||
@@ -911,12 +831,14 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
             .where((0, drizzle_orm_1.and)((0, drizzle_orm_1.eq)(schema_1.priceDecisions.productId, product.id), (0, drizzle_orm_1.eq)(schema_1.priceDecisions.status, "pending_review"), (0, drizzle_orm_1.lt)(schema_1.priceDecisions.id, decision.id)));
     }
     if (result.offers.length) {
+        const panelEvidence = new Map(source.torob?.torobEvidence?.map((panel) => [panel.prk, panel]));
         const offerValues = result.offers
             .map((o) => {
             const safeOfferPrice = (0, exports.safeInt)(o.price);
             if (!safeOfferPrice || safeOfferPrice <= 0)
                 return null;
             const observedAt = safeDate(o.observedAt);
+            const panelIdentity = o.torobIdentity && panelEvidence.get(o.torobIdentity.prk);
             return {
                 decisionId: decision.id,
                 productId: product.id,
@@ -932,7 +854,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
                 ...(observedAt ? { torobEvidence: {
                         listingTitle: o.listingTitle ?? null, currency: o.currency ?? "toman",
                         observedAt: observedAt.toISOString(), inStock: o.inStock ?? null,
-                        identity: o.torobIdentity, imageUrls: o.imageUrls,
+                        identity: o.torobIdentity, imageUrls: o.imageUrls, panelIdentity,
                     } } : {}),
                 isAd: !!o.isAd,
                 inStock: o.inStock !== false,

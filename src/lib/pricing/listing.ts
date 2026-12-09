@@ -7,21 +7,23 @@ export interface ListingPanel {
 }
 
 /** Prefer shop IDs. Avoid counting online and in-person rows for the same shop twice. */
-export function distinctSellerCount(offers: RawOffer[]): number {
-  const ids = new Set<string>();
-  const namedIds = new Set<string>();
-  const names = new Set<string>();
+export function sellerIdentityKeys(offers: readonly RawOffer[]): (string | undefined)[] {
+  const namedIds = new Map<string, string>();
   for (const offer of offers) {
     const name = compactShopKey(offer.shopName);
     const id = compactShopKey(offer.shopId);
-    if (id) {
-      ids.add(id);
-      if (name) namedIds.add(name);
-    } else if (name) {
-      names.add(name);
-    }
+    if (id && name && !namedIds.has(name)) namedIds.set(name, id);
   }
-  return ids.size + [...names].filter((name) => !namedIds.has(name)).length;
+  return offers.map((offer) => {
+    const name = compactShopKey(offer.shopName);
+    const id = compactShopKey(offer.shopId) || namedIds.get(name);
+    if (id) return `id:${id}`;
+    return name ? `name:${name}` : undefined;
+  });
+}
+
+export function distinctSellerCount(offers: RawOffer[]): number {
+  return new Set(sellerIdentityKeys(offers).filter(Boolean)).size;
 }
 
 export function listingPanel(prk: string, offers: RawOffer[], reported: number): ListingPanel {

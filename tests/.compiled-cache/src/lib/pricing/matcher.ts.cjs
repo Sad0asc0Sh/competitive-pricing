@@ -137,6 +137,8 @@ function evaluateTorobCandidate(target, candidate, _minSellerCount = 1) {
         scoreComponents: r.scoreComponents,
         rawScore: r.rawScore,
         hasConflict: r.hasConflict,
+        identityVeto: r.identityVeto,
+        supportsSubqApproval: r.supportsSubqApproval,
         familyConflict: r.familyConflict,
         unexplainedFamily: r.unexplainedFamily,
         rejected,

@@ -6,6 +6,8 @@ exports.unexpectedContents = unexpectedContents;
 exports.reviewCard = reviewCard;
 exports.assessDiscoveryEligibility = assessDiscoveryEligibility;
 exports.isSellerEvidenceProbeCandidate = isSellerEvidenceProbeCandidate;
+exports.panelIdentityVeto = panelIdentityVeto;
+exports.localPanelIdentityEvidence = localPanelIdentityEvidence;
 exports.inspectSellerOffers = inspectSellerOffers;
 const descriptors_1 = require("../pricing/match/descriptors");
 const matcher_1 = require("../pricing/matcher");
@@ -299,6 +301,33 @@ function isSellerEvidenceProbeCandidate(target, targetTitle, result) {
     const elig = assessDiscoveryEligibility(target, targetTitle, result);
     return elig.eligible && (elig.probe || elig.ambiguousPack);
 }
+function panelIdentityVeto(target, targetTitle, result, eligibility = assessDiscoveryEligibility(target, targetTitle, result)) {
+    if (eligibility.hardContradictions.length)
+        return eligibility.hardContradictions[0];
+    // A bare quantity label on some remote cards can be the button count. Explicit packs are vetoed above.
+    return eligibility.ambiguousPack ? stripAmbiguousQuantityResult(target, result)?.identityVeto : result.identityVeto;
+}
+function localPanelIdentityEvidence(result, eligibility, hardVeto, verification) {
+    const confirmed = verification.complete && !result.hasConflict &&
+        (result.status === "MATCH_CONFIRMED" || verification.adminConfirmed);
+    return {
+        prk: result.candidate.prk,
+        status: hardVeto ? "rejected" : confirmed ? "confirmed" : "ambiguous",
+        noul: null,
+        reason: hardVeto ?? (!verification.complete
+            ? verification.issue ?? "جزئیات کارت در محدودهٔ فعلی استعلام کامل نشد"
+            : verification.adminConfirmed ? "ارتباط ثبت‌شده با تأیید مدیر و بدون تعارض مشخصات"
+                : confirmed ? result.notes.find((note) => note === exports.SELLER_EVIDENCE_NOTE) ?? "تطابق محلی عنوان و مشخصات احراز شد"
+                    : result.blockers?.[0] ?? result.rejectReason ?? eligibility.reason),
+        local: {
+            score: result.titleState === "present" ? result.score : null,
+            matchedModels: result.matchedModelTokens,
+            matchedSpecs: eligibility.matchedTechnicalAttrs,
+            blockers: result.blockers ?? [],
+            ...(hardVeto ? { hardVeto } : {}),
+        },
+    };
+}
 function collectMatchedTargetAttrs(targetTitle, sellerParsed, cardParsed) {
     const matched = [];
     const missing = [];
@@ -540,7 +569,13 @@ function inspectSellerOffers(target, targetTitle, cardResult, offers, context) {
             }
             if (verified.status !== "MATCH_CONFIRMED" || verified.hasConflict) {
                 const reason = seller.blockers?.[0] ?? verified.blockers?.[0] ?? "شواهد مستقل فروشنده برای تطبیق قطعی کافی نیست";
-                return assess("REVIEW_REQUIRED", reason, { ...attrSummary, score: Math.max(seller.score, verified.score) });
+                const result = assess("REVIEW_REQUIRED", reason, { ...attrSummary, score: Math.max(seller.score, verified.score) });
+                // SubQ may corroborate wording when seller and panel both independently establish the critical attributes.
+                result.supportsSubqApproval = Boolean(canBorrowCardContext && !ambiguousPack &&
+                    cardResult.supportsSubqApproval && seller.supportsSubqApproval && verified.supportsSubqApproval);
+                if (result.supportsSubqApproval)
+                    result.match = verified;
+                return result;
             }
         }
         else if (canBorrowCardContext && evidence) {
@@ -654,5 +689,7 @@ function inspectSellerOffers(target, targetTitle, cardResult, offers, context) {
         mixedVariants,
         sellerAssessments: assessments.map(({ assessment }) => assessment),
         offers: assessments.map(({ offer }) => offer),
+        sellerMatches: assessments.map(({ match }) => match),
+        subqCorroboratableOffers: mixedVariants ? [] : assessments.flatMap((item, index) => item.supportsSubqApproval ? [index] : []),
     };
 }

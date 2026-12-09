@@ -336,6 +336,30 @@ function runPricingPipeline(source, ctx) {
             data: { cheapestPrice: echo.cheapestPrice, shopNames: echo.shopNames },
         });
     }
+    // Keep channel rows for diagnostics, with one valid offer per independent seller in the estimator.
+    if (identityAssessed) {
+        const valid = offers.filter((offer) => offer.included);
+        const keys = (0, listing_1.sellerIdentityKeys)(valid);
+        const bestBySeller = new Map();
+        valid.forEach((offer, index) => {
+            const key = keys[index];
+            if (!key)
+                return;
+            const prev = bestBySeller.get(key);
+            if (!prev) {
+                bestBySeller.set(key, offer);
+                return;
+            }
+            // A valid online price represents the seller nationally and keeps the local offer in the audit trail.
+            const useNew = prev.sellerType === "in_person" && offer.sellerType !== "in_person";
+            const duplicate = useNew ? prev : offer;
+            duplicate.included = false;
+            duplicate.weight = 0;
+            duplicate.excludeReason = "پیشنهاد تکراری همان فروشنده";
+            if (useNew)
+                bestBySeller.set(key, offer);
+        });
+    }
     const positiveRawPrices = identityConfirmed
         .map((o) => o.price)
         .filter((p) => Number.isFinite(p) && p > 0);
@@ -491,6 +515,7 @@ function runPricingPipeline(source, ctx) {
             level: status === "MATCH_CONFIRMED" ? "info" : status === "IDENTITY_MISMATCH" ? "error" : "warn",
             data: { ...torobInquiry, search: source.torob.search, candidate: source.torob.selected, titleOrigin: source.torob.titleOrigin,
                 sellerTitle: source.meta?.sellerTitle, aiIdentityCheck: source.meta?.aiIdentityCheck, adminConfirmed: source.torob.adminConfirmed,
+                torob_evidence: source.torob.torobEvidence,
                 coverage: source.torob.coverage,
                 panelEvidence: source.torob.panelEvidence,
                 discoveryDiagnostics: source.torob.discoveryDiagnostics,

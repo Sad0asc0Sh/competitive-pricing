@@ -333,6 +333,8 @@ export const torobAdapter: PriceSourceAdapter = {
       confirmation: product.torobLinkConfirmation,
       anchorPriceToman: product.currentFinalPrice && product.currentFinalPrice > 0 ? product.currentFinalPrice
         : product.costPrice > 0 ? product.costPrice : null,
+      confidentialNumbers: [product.costPrice, ...(product.supplierQuotes ?? []).flatMap((quote) =>
+        [Number(quote.rawPrice), quote.buyPriceToman ?? 0, quote.shippingOverheadToman ?? 0])],
       matchConfig: product.matchConfig,
       mode: discoveryMode,
       cache,

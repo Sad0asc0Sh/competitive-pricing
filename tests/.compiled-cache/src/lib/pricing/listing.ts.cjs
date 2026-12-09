@@ -1,27 +1,29 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.sellerIdentityKeys = sellerIdentityKeys;
 exports.distinctSellerCount = distinctSellerCount;
 exports.listingPanel = listingPanel;
 exports.decisionPanels = decisionPanels;
 const own_shop_1 = require("./own-shop");
 /** Prefer shop IDs. Avoid counting online and in-person rows for the same shop twice. */
-function distinctSellerCount(offers) {
-    const ids = new Set();
-    const namedIds = new Set();
-    const names = new Set();
+function sellerIdentityKeys(offers) {
+    const namedIds = new Map();
     for (const offer of offers) {
         const name = (0, own_shop_1.compactShopKey)(offer.shopName);
         const id = (0, own_shop_1.compactShopKey)(offer.shopId);
-        if (id) {
-            ids.add(id);
-            if (name)
-                namedIds.add(name);
-        }
-        else if (name) {
-            names.add(name);
-        }
+        if (id && name && !namedIds.has(name))
+            namedIds.set(name, id);
     }
-    return ids.size + [...names].filter((name) => !namedIds.has(name)).length;
+    return offers.map((offer) => {
+        const name = (0, own_shop_1.compactShopKey)(offer.shopName);
+        const id = (0, own_shop_1.compactShopKey)(offer.shopId) || namedIds.get(name);
+        if (id)
+            return `id:${id}`;
+        return name ? `name:${name}` : undefined;
+    });
+}
+function distinctSellerCount(offers) {
+    return new Set(sellerIdentityKeys(offers).filter(Boolean)).size;
 }
 function listingPanel(prk, offers, reported) {
     const observed = distinctSellerCount(offers);

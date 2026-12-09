@@ -1,3 +1,4 @@
+import { buildTorobIdentityState } from "../ai/review-payload";
 import { distinctSellerCount } from "./listing";
 import { isMarketMakerWithoutCostEnabled } from "./sourcing";
 import { clamp } from "./stats";
@@ -31,6 +32,13 @@ import type {
 
 export const DEFAULT_SUBQ_BASE_URL = "https://api.subq.ai/v1";
 export const DEFAULT_SUBQ_MODEL = "subq-snap-preview";
+
+export function subqQuestionLimit(model: string): number {
+  // https://docs.subq.ai/endpoints/decisions-api
+  return model === "subq-snap-1.3" || model === "subq-snap-latest" ? 256 : 128;
+}
+
+export class SubqRequestError extends Error {}
 
 export function classifyThreeZoneScore(
   scorePct: number,
@@ -102,7 +110,7 @@ export async function callSubqSystemOneApi(opts: {
   model?: string;
   timeoutMs?: number;
 }): Promise<Record<string, { noul: number }> | null> {
-  const apiKey = (opts.apiKey || process.env.SUBQ_API_KEY || "").trim();
+  const apiKey = (opts.apiKey ?? process.env.SUBQ_API_KEY ?? "").trim();
   if (!apiKey) return null;
 
   const baseURL = (opts.baseUrl || process.env.SUBQ_BASE_URL || DEFAULT_SUBQ_BASE_URL).replace(/\/+$/, "");
@@ -123,21 +131,28 @@ export async function callSubqSystemOneApi(opts: {
     });
 
     if (!response.ok) {
-      throw new Error(`SubQ HTTP ${response.status}`);
+      throw new SubqRequestError(`SubQ HTTP ${response.status}`);
     }
 
-    const result = (await response.json()) as {
-      answers?: Record<string, { noul?: number }>;
-    };
-    if (!result?.answers) return null;
-
-    const normalized: Record<string, { noul: number }> = {};
-    for (const [k, v] of Object.entries(result.answers)) {
-      if (v && typeof v.noul === "number" && Number.isFinite(v.noul)) {
-        normalized[k] = { noul: clamp(v.noul, 0, 1) };
+    const result = (await response.json()) as { answers?: unknown } | null;
+    const answers = result?.answers;
+    const expected = Object.keys(opts.questions);
+    if (!answers || typeof answers !== "object" || Array.isArray(answers) || Object.keys(answers).length !== expected.length) {
+      throw new SubqRequestError("پاسخ دسته‌ای SubQ ناقص یا نامعتبر است");
+    }
+    return Object.fromEntries(expected.map((key) => {
+      const answer = Object.hasOwn(answers, key) ? (answers as Record<string, unknown>)[key] : undefined;
+      const { noul, type } = answer && typeof answer === "object" && !Array.isArray(answer) ?
+        answer as { noul?: unknown; type?: unknown } : {};
+      if ((type !== undefined && type !== "noul") || typeof noul !== "number" || !Number.isFinite(noul) || noul < 0 || noul > 1) {
+        throw new SubqRequestError("شناسه یا امتیاز noul در پاسخ SubQ معتبر نیست");
       }
-    }
-    return normalized;
+      return [key, { noul }] as const;
+    }));
+  } catch (error) {
+    if (ctrl.signal.aborted) throw new SubqRequestError("مهلت دریافت پاسخ SubQ پایان یافت");
+    if (error instanceof SubqRequestError) throw error;
+    throw new SubqRequestError(error instanceof SyntaxError ? "پاسخ JSON سرویس SubQ نامعتبر است" : "ارتباط با SubQ برقرار نشد");
   } finally {
     clearTimeout(timer);
   }
@@ -408,7 +423,7 @@ export function evaluateSystemOneSupervisorSync(input: {
       type: "noul",
       instructions: "Is the Torob listing the exact same product model as our store product?",
       criteria: {
-        true: "Exact model code match, matching technical specs, and valid price ratio",
+        true: "Exact product type, brand, model, variant, and technical specifications",
         false: "Accessory, spare part, multi-pack bundle, or conflicting model number",
       },
     },
@@ -496,22 +511,29 @@ export async function enrichSupervisorWithSubqApi(
 ): Promise<SystemOneSupervisorReport> {
   if (!supCfg.enabled) return { ...report, apiStatus: "disabled" };
   if (supCfg.mode === "local_instant_only") return { ...report, apiStatus: "disabled" };
-  if (report.torobInquiryStatus && (report.gates.identity_match.localScorePct == null ||
-      ["EXTRACTION_INCOMPLETE", "SOURCE_UNAVAILABLE", "NO_VALID_OFFERS"].includes(report.torobInquiryStatus))) {
+  if (report.gates.identity_match.verdict === "reject" || (report.torobInquiryStatus &&
+      (report.gates.identity_match.localScorePct == null ||
+        ["EXTRACTION_INCOMPLETE", "SOURCE_UNAVAILABLE", "NO_VALID_OFFERS"].includes(report.torobInquiryStatus)))) {
     return { ...report, apiStatus: "skipped" };
   }
-  const apiKey = (supCfg.apiKey || process.env.SUBQ_API_KEY || "").trim();
+  const apiKey = (supCfg.apiKey ?? process.env.SUBQ_API_KEY ?? "").trim();
   if (!apiKey) return { ...report, apiStatus: "not_configured" };
 
   try {
     // هوش مصنوعی / SubQ فقط دربارهٔ تطابق هویت پنل ادغام ترب نظر می‌دهد و هرگز روی قیمت، سود یا تخفیف قضاوت نمی‌کند
-    const identityState = report.requestPreview.state
-      .split("\n")
-      .filter((line) => /^(?:Product|TorobListing|TorobEvidence):/.test(line))
-      .join("\n");
+    const preview = report.requestPreview.state.split("\n");
+    const product = preview.find((line) => line.startsWith("Product: "))?.slice("Product: ".length) ?? "";
+    const title = preview.find((line) => line.startsWith("TorobListing: "))?.slice("TorobListing: ".length)
+      .replace(/ \(Sellers: .*$/, "") ?? "";
+    const confidentialNumbers = Array.from(preview.find((line) => line.startsWith("SupplyCost: "))?.matchAll(/\d+/g) ?? [],
+      ([value]) => Number(value));
+    const identityState = buildTorobIdentityState(product, [{ question: "identity_match", titleFa: title }], confidentialNumbers, apiKey);
+    if (!identityState.productTitle || !identityState.panels.identity_match.titleFa) {
+      return { ...report, apiStatus: "skipped" };
+    }
 
     const apiAnswers = await callSubqSystemOneApi({
-      state: identityState,
+      state: `Product: ${identityState.productTitle}\nTorobListing: ${identityState.panels.identity_match.titleFa}`,
       questions: { identity_match: report.requestPreview.questions.identity_match },
       apiKey,
       baseUrl: supCfg.baseUrl || DEFAULT_SUBQ_BASE_URL,

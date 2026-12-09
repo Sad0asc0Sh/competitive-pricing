@@ -53,6 +53,7 @@ const PRIMARY_ATTRS = new Set([
   "access_model", "frequency", "buttons", "bluetooth", "encoding",
 ]);
 const SOFT_ATTRS = new Set(["wifi", "res"]);
+const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding"]);
 const ATTR_LABEL: Record<string, string> = {
   mp: "رزولوشن (مگاپیکسل)",
   ch: "تعداد کانال",
@@ -116,6 +117,8 @@ export interface CompareResult {
   positiveId: boolean;
   blockers: string[];
   vetoes: string[];
+  identityVeto?: string;
+  supportsSubqApproval: boolean;
   hasConflict: boolean;
   /** §5 سند رخداد — تعارض اثبات‌شدهٔ خانوادهٔ طراحی نام‌دار (هر دو طرف نام‌دار و ریشه‌ها واقعاً متفاوت) */
   familyConflict: boolean;
@@ -227,11 +230,10 @@ function isExactRemoteSpec(key: string): boolean {
 }
 
 export function conflictingPrimarySpec(a: ParsedTitle, b: ParsedTitle): string | undefined {
-  const bothRemotes = a.head?.cls === "acc:remote" && b.head?.cls === "acc:remote";
   for (const [key, left] of Object.entries(a.attrs)) {
     const right = b.attrs[key];
     if (!PRIMARY_ATTRS.has(key) || !left.length || !right?.length) continue;
-    const match = bothRemotes && isExactRemoteSpec(key) ? left.some((value) => right.includes(value)) : valuesIntersect(left, right);
+    const match = EXACT_PRIMARY_ATTRS.has(key) ? left.some((value) => right.includes(value)) : valuesIntersect(left, right);
     if (!match) return `${ATTR_LABEL[key] ?? key} متناقض است (${showVals(left)} در برابر ${showVals(right)})`;
   }
   return undefined;
@@ -246,6 +248,7 @@ function stem(w: string): string {
 interface Veto {
   cap: number;
   reason: string;
+  identity: boolean;
 }
 
 export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOptions): CompareResult {
@@ -253,6 +256,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   const notes: string[] = [];
   const vetoes: Veto[] = [];
   const blockers: string[] = [];
+  let hasIdentityBlocker = false;
   let logit = -1.5;
   const scoreComponents: Record<string, number> = { prior: logit };
   let previousLogit = logit;
@@ -263,11 +267,12 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   /** تضادهای ساختاری (فرم/فناوری/نوع دستگاه/مشخصات اصلی): اگر کد یکسان باشد قفل ریویو، وگرنه وتو */
   const structuralConflicts: string[] = [];
 
-  const veto = (cap: number, reason: string): void => {
-    vetoes.push({ cap, reason });
+  const veto = (cap: number, reason: string, identity = true): void => {
+    vetoes.push({ cap, reason, identity });
   };
-  const block = (reason: string): void => {
+  const block = (reason: string, marketingOnly = false): void => {
     blockers.push(reason);
+    hasIdentityBlocker ||= !marketingOnly;
   };
 
   const tCodes = t.codes.filter((x) => !x.inCompat);
@@ -526,7 +531,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
       else multiValued.push(label);
     }
     if (tv?.length && cv?.length) {
-      if (remoteSpec ? tv.some((value) => cv.includes(value)) : valuesIntersect(tv, cv)) {
+      if (EXACT_PRIMARY_ATTRS.has(key) ? tv.some((value) => cv.includes(value)) : valuesIntersect(tv, cv)) {
         attrMatches++;
         logit += targetCoded ? 0.35 : 0.9;
       } else if (primary) {
@@ -630,6 +635,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
       } else if (descCmp.unmatchedTargetSoft.length > 0) {
         block(
           `توصیفات غیرفنی محصول سایت (ظاهر/جنس/شکل/بازاریابی) در کارت ترب یکسان نیست (${descCmp.unmatchedTargetSoft.map((x) => x.split(":")[1]).slice(0, 3).join("، ")})`,
+          descCmp.unmatchedTargetSoft.every((item) => item.startsWith("marketing:")),
         );
       }
       if (familyCmp.unexplainedCandFamily.length > 0) {
@@ -662,6 +668,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
       // عدم‌تقارن سرکوب اصلاح شد: صفت بازاریابیِ تنها در هدف دیگر دروازهٔ این بلاکر را برای همهٔ کارت‌ها باز نمی‌کند.
       block(
         `کارت ترب توصیف ظاهری/جنس/شکل متفاوتی دارد (${descCmp.unmatchedCandSoft.map((x) => x.split(":")[1]).slice(0, 3).join("، ")})`,
+        descCmp.unmatchedCandSoft.every((item) => item.startsWith("marketing:")),
       );
     }
     for (const key of ["form", "tech", "hddkind"]) {
@@ -695,9 +702,9 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   if (F.softPrice && opt.priceRatio != null && Number.isFinite(opt.priceRatio) && opt.priceRatio > 0) {
     const r = opt.priceRatio;
     if (r < 0.42) {
-      veto(12, `قیمت کارت ترب بیش از ۵۸٪ کمتر از لنگر قیمت محصول است — احتمال قطعه جانبی یا کالای اشتباه`);
+      veto(12, `قیمت کارت ترب بیش از ۵۸٪ کمتر از لنگر قیمت محصول است — احتمال قطعه جانبی یا کالای اشتباه`, false);
     } else if (r > 2.3) {
-      veto(15, `قیمت کارت ترب بیش از ۲.۳ برابر لنگر قیمت محصول است — احتمال پک چندتایی یا مدل بالاتر`);
+      veto(15, `قیمت کارت ترب بیش از ۲.۳ برابر لنگر قیمت محصول است — احتمال پک چندتایی یا مدل بالاتر`, false);
     } else if (r < 0.55 || r > 1.9) {
       logit -= 1.6;
       block("قیمت کارت ترب نسبت به لنگر قیمت محصول غیرعادی است");
@@ -735,6 +742,15 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     if (positiveId) logit += 2.4;
   }
   recordContribution("positiveIdentification");
+
+  const identityVeto = vetoes.find((v) => v.identity)?.reason ?? structuralConflicts[0];
+  const onlyMarketingDifferences = [...descCmp.unmatchedTargetSoft, ...descCmp.unmatchedCandSoft]
+    .every((item) => item.startsWith("marketing:"));
+  const codelessIdentitySupport = !targetCoded && !cCodes.length && explicitBrandAgree && classMatch === "match" &&
+    attrMatches > 0 && hardTargetWords.length > 0 && hardCandOnly.length === 0 && onlyMarketingDifferences &&
+    hardTargetWords.every((word) => cWords.has(stem(word)) || cNorm.includes(` ${word} `)) &&
+    [...attrKeys].every((key) => !PRIMARY_ATTRS.has(key) ||
+      (t.attrs[key]?.length === 1 && c.attrs[key]?.length === 1 && t.attrs[key][0] === c.attrs[key][0]));
 
   // ───── ترکیب نهایی
   const reviewCap = Math.min(opt.approveAbovePct - 1, Math.max(opt.rejectBelowPct + 5, opt.approveAbovePct - 6));
@@ -776,6 +792,8 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     positiveId,
     blockers,
     vetoes: vetoes.map((v) => v.reason),
+    identityVeto,
+    supportsSubqApproval: !hasIdentityBlocker && !vetoes.length && !identityVeto && (idByCode || codelessIdentitySupport),
     hasConflict: vetoes.length > 0 || structuralConflicts.length > 0 || familyContentConflict || familyCmp.familyMismatch ||
       Boolean(c.evidenceConflicts?.length) || codeRel === "ext_seg" || codeRel === "ext_chars" || codeRel === "sibling",
     familyConflict: familyCmp.familyMismatch,

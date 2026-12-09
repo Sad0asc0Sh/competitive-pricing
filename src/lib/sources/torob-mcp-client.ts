@@ -315,6 +315,7 @@ export function fetchViaTorobMcpServer(opts: {
   sku?: string | null;
   category?: string | null;
   anchorPriceToman?: number | null;
+  confidentialNumbers?: number[];
   matchConfig?: SourceMatchConfig;
   mode?: "interactive" | "extended";
   cache?: TorobDiscoveryCache;

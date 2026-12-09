@@ -266,6 +266,20 @@ export interface TorobCoverageDiagnostics {
 export type PanelCoverageStatus = "complete_within_scope" | "partial" | "uncertain" | "unavailable";
 export type PanelGroupRole = "primary" | "compatible_secondary" | "self_only" | "review_required" | "rejected";
 
+export interface TorobPanelIdentityEvidence {
+  prk: string;
+  status: "confirmed" | "rejected" | "ambiguous";
+  noul: number | null;
+  reason: string;
+  local: {
+    score: number | null;
+    matchedModels: string[];
+    matchedSpecs: string[];
+    blockers: string[];
+    hardVeto?: string;
+  };
+}
+
 export interface PanelCompetitiveEvidence {
   prk: string;
   identityStatus: "MATCH_CONFIRMED" | "REVIEW_REQUIRED" | "IDENTITY_MISMATCH";
@@ -369,6 +383,7 @@ export interface TorobSourceAssessment {
   offerIdentityEvaluated?: true;
   coverage?: TorobCoverageDiagnostics;
   panelEvidence?: PanelCompetitiveEvidence[];
+  torobEvidence?: TorobPanelIdentityEvidence[];
   discoveryDiagnostics?: TorobPrkDiagnostic[];
   selectedPanelPrks?: string[];
   selfOnlyPanelPrks?: string[];
@@ -404,6 +419,7 @@ export interface TorobInquiryAudit extends TorobInquiryReport {
   search?: TorobSearchTrace;
   candidate?: TorobCandidateTrace;
   titleOrigin?: TorobTitleOrigin;
+  torob_evidence?: TorobPanelIdentityEvidence[];
 }
 
 export interface TorobLinkConfirmation {
@@ -419,6 +435,7 @@ export interface TorobOfferEvidence {
   observedAt: string;
   inStock: boolean | null;
   identity?: TorobOfferIdentity;
+  panelIdentity?: TorobPanelIdentityEvidence;
   imageUrls?: string[];
 }
 

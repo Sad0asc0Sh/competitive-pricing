@@ -1,5 +1,5 @@
 import type { DescriptorPolicyConfig } from "@/lib/pricing/match/descriptors";
-import type { SourceResult, SupplierQuote, TorobLinkConfirmation } from "@/lib/pricing/types";
+import type { SourceResult, SupplierQuote, SystemOneSupervisorConfig, TorobLinkConfirmation } from "@/lib/pricing/types";
 
 export interface KnownPrkHint {
   prk: string;
@@ -16,6 +16,7 @@ export interface SourceMatchConfig {
   approveAbovePct?: number;
   minSellerCount?: number;
   aiIdentityEnabled?: boolean;
+  subqSupervisor?: SystemOneSupervisorConfig;
   discoveryMode?: "interactive" | "extended";
   ownShopNames?: string[];
   ownShopIds?: string[];
