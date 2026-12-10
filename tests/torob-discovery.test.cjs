@@ -4,13 +4,14 @@ const assert = require('node:assert/strict')
 const { loadTsModule } = require('./helpers/ts-loader.cjs')
 const { mcpOffer } = require('./helpers/fake-torob-mcp.cjs')
 const fixture = require('./fixtures/torob-discovery-regression.json')
+const ktm = require('./fixtures/torob-ktm-board.json')
 
 const { evaluateTorobCandidate } = loadTsModule('src/lib/pricing/matcher.ts')
 const { parseTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
 const { runPricingPipeline } = loadTsModule('src/lib/pricing/engine.ts')
 const { DEFAULT_PROFILE_CONFIG } = loadTsModule('src/lib/pricing/types.ts')
 const { fetchViaTorobMcpServer } = loadTsModule('src/lib/sources/torob-mcp-client.ts')
-const { buildSearchQueryPlan, decomposeTargetProduct } = loadTsModule('src/lib/sources/torob-query.ts')
+const { buildSearchQueryPlan, decomposeTargetProduct, extractVocabularyExpansions } = loadTsModule('src/lib/sources/torob-query.ts')
 const { TorobDiscoveryCache } = loadTsModule('src/lib/sources/torob-cache.ts')
 
 const NOW = new Date(fixture.observedAt)
@@ -109,6 +110,116 @@ const CARD_A = fixture.cards.cardA_bazar
 const CARD_B = fixture.cards.cardB_jahan
 const CARD_C = fixture.cards.cardC_volta
 const CARD_D_VERIFIED = fixture.cards.cardD_verified_volta
+
+test('KTM query plan anchors the board and transliterations to the manufacturer', () => {
+  const plan = buildSearchQueryPlan(ktm.target)
+  assert.ok(plan.every(({ query }) => parseTitle(query).brands.includes('ktm')))
+  assert.ok(plan.some(({ query, phase }) => query === ktm.panels[1].title && phase === 'fast'))
+  assert.ok(plan.some(({ query }) => query.includes('توبلار')))
+  assert.ok(plan.some(({ query }) => query.includes('توبولار')))
+  assert.ok(!plan.some(({ query }) => query === 'برد ساده'))
+  assert.deepEqual(buildSearchQueryPlan('برد ساده'), [])
+
+  const expansions = extractVocabularyExpansions(decomposeTargetProduct(ktm.target), [], [
+    'برد ساده', 'مدار فرمان موتور کرکره برقی', 'KTM', 'برد توبولار کرکره برقی کی‌تی‌ام',
+  ], new Set())
+  assert.deepEqual(expansions.map(({ query }) => query), ['برد توبولار کرکره برقی کی تی ام'])
+})
+
+test('local matching recognizes KTM boards and receiver synonyms while distinguishing explicit variants', () => {
+  const panels = [...ktm.panels, { prk: 'tubular-spelling', title: 'مدار فرمان موتور توبولار کرکره برقی کی‌تی‌ام' }]
+  for (const { prk, title } of panels) {
+    const result = evaluateTorobCandidate({ productName: ktm.target }, { prk, titleFa: title })
+    assert.equal(result.status, 'MATCH_CONFIRMED', title)
+    assert.ok(result.score >= 90, `${title} scored ${result.score}`)
+  }
+
+  const receiver = evaluateTorobCandidate({ productName: 'رسیور کرکره برقی KTM' }, {
+    prk: 'receiver', titleFa: 'گیرنده کرکره برقی کی‌تی‌ام',
+  })
+  assert.equal(receiver.status, 'MATCH_CONFIRMED')
+  for (const title of [
+    'مدار فرمان موتور ساید کرکره برقی کی تی ام',
+    'برد تیوبلار ساده بتا',
+    'مدار فرمان موتور توبلار کرکره برقی بتا',
+    'مدار فرمان موتور توبلار کرکره برقی برند آزمونک',
+    'برد دوربین مداربسته KTM',
+    'گیرنده کرکره برقی کی تی ام',
+  ]) {
+    const result = evaluateTorobCandidate({ productName: ktm.target }, { prk: 'incompatible', titleFa: title })
+    assert.equal(result.status, 'IDENTITY_MISMATCH', title)
+    assert.ok(result.identityVeto, title)
+  }
+})
+
+test('KTM discovery spends detail requests only on the two matching panels', async (t) => {
+  const [primary, secondary] = ktm.panels
+  const [noticeBoard, cameraBoard, genericBoard, ...broadNoise] = ktm.noise
+  const wrongBrand = { prk: 'beta-shutter-board', title: 'مدار فرمان موتور کرکره برقی بتا', sellers: 5 }
+  const wrongMotor = { prk: 'ktm-side-board', title: 'برد ساید کرکره برقی کی تی ام', sellers: 4 }
+  const wrongType = { prk: 'ktm-shutter-receiver', title: 'گیرنده کرکره برقی کی تی ام', sellers: 4 }
+  const searchNoise = [noticeBoard, cameraBoard, genericBoard, wrongBrand, wrongMotor]
+  const toCard = ({ prk, title, sellers }) => ({ prk, name_fa: title, shop_count: sellers, price_toman: 600000 })
+  const fake = makeMcpHarness({
+    searchFn: ({ query }) => {
+      if (query === ktm.target) return [primary, ...searchNoise].map(toCard)
+      if (query === secondary.title) return [toCard(secondary)]
+      if (query === 'برد ساده') return broadNoise.map(toCard)
+      return []
+    },
+    similarFn: () => [toCard(wrongType)],
+    detailsMap: Object.fromEntries(ktm.panels.map((panel) => [panel.prk, {
+      ...toCard(panel),
+      offers: Array.from({ length: panel.sellers }, (_, i) => ({
+        ...mcpOffer({ shop: `${panel.prk}-${i}`, price: 600000 + i * 10000 }), product_title: panel.title,
+      })),
+    }])),
+  })
+  t.after(fake.restore)
+
+  const { torob } = await fetchViaTorobMcpServer({
+    mcpUrl: 'http://ktm-fixture.invalid/mcp', productName: ktm.target, anchorPriceToman: 600000, now: NOW,
+    knownPrks: [noticeBoard.prk, cameraBoard.prk, genericBoard.prk],
+    matchConfig: { subqSupervisor: { ...DEFAULT_PROFILE_CONFIG.supervisor, enabled: true, mode: 'hybrid_subq_and_local' } },
+  })
+  const found = ktm.panels.map(({ prk }) => prk).sort()
+  assert.ok(fake.calls.some(({ name, args }) => name === 'search_products' && args.query === secondary.title))
+  assert.ok(!fake.calls.some(({ name, args }) => name === 'search_products' && args.query === 'برد ساده'))
+  assert.deepEqual(fake.calls.filter(({ name }) => name === 'product_details').map(({ args }) => args.prk).sort(), found)
+  assert.deepEqual([...torob.selectedPanelPrks].sort(), found)
+  assert.equal(torob.status, 'MATCH_CONFIRMED')
+  assert.deepEqual(torob.reviewPanelPrks, [])
+  assert.equal(torob.subqReview.eligiblePanels, 0)
+  assert.equal(torob.subqReview.requests, 0)
+  for (const { prk } of [...searchNoise, wrongType]) {
+    const card = torob.search.candidates.find((candidate) => candidate.prk === prk)
+    assert.equal(card?.status, 'IDENTITY_MISMATCH', prk)
+    assert.equal(card.extraction, 'not_requested', prk)
+    assert.ok(torob.rejectedPanelPrks.includes(prk), prk)
+    assert.equal(torob.torobEvidence.find((evidence) => evidence.prk === prk)?.status, 'rejected', prk)
+  }
+})
+
+test('a PRK without a search title stays out of review and SubQ if the details lack relevance', async (t) => {
+  const prk = 'stale-board'
+  const title = 'برد ساده'
+  const fake = makeMcpHarness({
+    searchFn: () => [],
+    detailsMap: { [prk]: {
+      prk, name_fa: title, offers: [{ ...mcpOffer({ shop: 'Fixture shop', price: 600000 }), product_title: title }],
+    } },
+  })
+  t.after(fake.restore)
+  const { torob } = await fetchViaTorobMcpServer({
+    mcpUrl: 'http://ktm-fixture.invalid/mcp', productName: ktm.target, prk, now: NOW,
+    matchConfig: { subqSupervisor: { ...DEFAULT_PROFILE_CONFIG.supervisor, enabled: true, mode: 'hybrid_subq_and_local' } },
+  })
+  assert.deepEqual(fake.calls.map(({ name }) => name), ['product_details'])
+  assert.equal(torob.status, 'IDENTITY_MISMATCH')
+  assert.deepEqual(torob.rejectedPanelPrks, [prk])
+  assert.deepEqual(torob.reviewPanelPrks, [])
+  assert.equal(torob.subqReview.eligiblePanels, 0)
+})
 
 test('0. target decomposition & multi-strategy query planning generalize across categories', () => {
   const remoteProfile = decomposeTargetProduct(TARGET.productName, TARGET.sku)

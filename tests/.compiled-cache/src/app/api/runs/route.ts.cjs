@@ -3,11 +3,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.maxDuration = exports.dynamic = void 0;
 exports.GET = GET;
 exports.POST = POST;
-const index_ts_1 = require("../../../db/index.ts");
-const schema_1 = require("../../../db/schema");
 const auth_1 = require("../../../lib/auth");
+const run_history_1 = require("../../../lib/services/run-history");
 const runner_1 = require("../../../lib/services/runner");
-const drizzle_orm_1 = require("drizzle-orm");
 const server_1 = require("next/server");
 exports.dynamic = "force-dynamic";
 exports.maxDuration = 300;
@@ -16,7 +14,7 @@ async function GET(req) {
     if (denied)
         return denied;
     try {
-        const rows = await index_ts_1.db.select().from(schema_1.priceRuns).orderBy((0, drizzle_orm_1.desc)(schema_1.priceRuns.startedAt)).limit(50);
+        const rows = await (0, run_history_1.listRunsWithDecisionCounts)();
         return server_1.NextResponse.json(rows);
     }
     catch (e) {

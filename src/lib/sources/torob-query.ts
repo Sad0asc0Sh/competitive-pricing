@@ -1,5 +1,5 @@
 import { classifyDescriptorToken, type DescriptorPolicyConfig } from "@/lib/pricing/match/descriptors";
-import { brandDisplayAliases, isAccessoryClass } from "@/lib/pricing/match/lexicon";
+import { brandDisplayAliases, CONTROL_PRODUCT_ALIASES, isAccessoryClass, SHUTTER_MOTOR_ALIASES } from "@/lib/pricing/match/lexicon";
 import { isAliasPrefix, parseTitle, type AttrValue, type ParsedCode, type ParsedTitle } from "@/lib/pricing/match/parse";
 import { normalizeText, NUMBER_WORDS } from "@/lib/pricing/match/text";
 
@@ -191,6 +191,14 @@ function tokenBagKey(normalized: string): string {
   return normalized.split(" ").filter(Boolean).sort().join(" ");
 }
 
+const GENERIC_QUERY_QUALIFIERS = new Set(["ساده", "وارداتی", "درجه", "معمولی"]);
+
+function hasSearchEvidence(title: ParsedTitle): boolean {
+  return Boolean(title.family || title.brands.length || title.codes.some(({ inCompat }) => !inCompat) ||
+    Object.keys(title.attrs).length || title.words.some((word) =>
+      !GENERIC_QUERY_QUALIFIERS.has(word) && classifyDescriptorToken(word, title.head?.cls).group !== "marketing"));
+}
+
 export function buildSearchQueryPlan(productName: string, sku?: string | null): PlannedSearchQuery[] {
   const profile = decomposeTargetProduct(productName, sku);
   const plan: PlannedSearchQuery[] = [];
@@ -200,7 +208,7 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null): 
   const add = (query: string, strategy: QueryStrategy, phase: "fast" | "expand", priority: number, allowReordered = false) => {
     const text = query.replace(/[\u200c\u200d\s]+/g, " ").trim().slice(0, 180);
     const normalized = normalizeText(text);
-    if (normalized.length < 3 || seenExact.has(normalized)) return;
+    if (normalized.length < 3 || seenExact.has(normalized) || !hasSearchEvidence(parseTitle(text))) return;
     const bag = tokenBagKey(normalized);
     if (!allowReordered && seenBag.has(bag)) return;
     seenExact.add(normalized);
@@ -216,6 +224,29 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null): 
     .sort((a, b) => b.canon.length - a.canon.length)[0];
 
   add(coreName || productName, "exact", "fast", 100, true);
+
+  const aliases = profile.productClass ? CONTROL_PRODUCT_ALIASES[profile.productClass] : undefined;
+  if (aliases) {
+    const alternative = aliases.find((alias) => alias !== headTokens.join(" ")) ?? aliases[0];
+    const model = profile.modelCodes[0];
+    const label = model ?? brandEn;
+    const alternateLabel = model ?? brandFa ?? brandEn;
+    if (parsed.attrs.control_application?.includes("shutter")) {
+      const motorAliases = SHUTTER_MOTOR_ALIASES[String(parsed.attrs.shutter_motor?.[0])];
+      const motor = motorAliases?.find((alias) => parsed.tokens.includes(alias)) ?? motorAliases?.[0];
+      add([...headTokens, motor ?? "کرکره برقی", label].filter(Boolean).join(" "), "technical", "fast", 96);
+      add([alternative, "موتور", alternateLabel ? undefined : motor, "کرکره برقی", alternateLabel].filter(Boolean).join(" "), "alternative_wording", "fast", 94);
+      if (motorAliases) {
+        for (const spelling of motorAliases.filter((alias) => alias !== motor && /[\u0600-\u06ff]/u.test(alias))) {
+          add([alternative, "موتور", spelling, "کرکره برقی", alternateLabel].filter(Boolean).join(" "), "alternative_wording", "expand", 83);
+        }
+      }
+      if (!model) return plan;
+    } else {
+      const specs = technicalSpecs.slice(0, 2).map(({ display }) => display);
+      add([alternative, ...specs, alternateLabel].filter(Boolean).join(" "), "alternative_wording", "fast", 94);
+    }
+  }
 
   const rawCodeFromTitle = parseTitle(coreName).codes.some((item) => !item.inCompat && item.canon.length >= 5);
   if (rawCode) {
@@ -424,10 +455,20 @@ export function extractVocabularyExpansions(
   const candidates: PlannedSearchQuery[] = [];
   const seenBag = new Set([...alreadyNormalized].map(tokenBagKey));
   const seenNorm = new Set(alreadyNormalized);
+  const controlWithIdentity = profile.productClass && CONTROL_PRODUCT_ALIASES[profile.productClass] &&
+    (profile.brands.length > 0 || profile.modelCodes.length > 0);
   const add = (query: string, strategy: QueryStrategy, priority: number) => {
     const text = query.replace(/[\u200c\u200d\s]+/g, " ").trim().slice(0, 180);
     const normalized = normalizeText(text);
     if (normalized.length < 3 || seenNorm.has(normalized)) return;
+    const parsed = parseTitle(text);
+    if (!hasSearchEvidence(parsed)) return;
+    if (controlWithIdentity) {
+      const sameBrandedType = parsed.head?.cls === profile.productClass && profile.brands.some((brand) => parsed.brands.includes(brand));
+      const sameModel = parsed.codes.some((code) => !code.inCompat &&
+        profile.parsed.codes.some((target) => !target.inCompat && code.canon === target.canon));
+      if (!sameBrandedType && !sameModel) return;
+    }
     const bag = tokenBagKey(normalized);
     if (seenBag.has(bag)) return;
     seenNorm.add(normalized);

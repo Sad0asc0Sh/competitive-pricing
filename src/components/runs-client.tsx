@@ -1,11 +1,13 @@
 "use client";
 
 import type { ListingPanel } from "@/lib/pricing/listing";
+import { countRunDecisions, runDecisionBucket, type RunDecisionBucket } from "@/lib/pricing/run-decision-counts";
 import type { PanelCompetitiveEvidence } from "@/lib/pricing/types";
 import { ListingLinks } from "./listing-links";
 import { TorobPanelComparison } from "./torob-evidence";
 import Link from "next/link";
-import { Fragment, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { campaignLabel, faDate, faNum, pct, statusColor, statusLabel, toman } from "@/lib/format";
 import { IconChevronDown, IconChevronLeft, IconChevronRight, IconSearch } from "./icons";
 import { EmptyState, ModalSheet } from "./ui";
@@ -63,7 +65,7 @@ export interface SerializedRunLog {
   createdAt: string;
 }
 
-type DecisionStatusFilter = "all" | "applied" | "pending_review" | "failed";
+type DecisionStatusFilter = "all" | RunDecisionBucket;
 
 function triggerLabel(trigger: string) {
   if (trigger === "schedule") return "زمان‌بندی";
@@ -82,6 +84,7 @@ export function RunsClient({
   decisions: SerializedRunDecision[];
   runLogs?: SerializedRunLog[];
 }) {
+  const router = useRouter();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [runSearch, setRunSearch] = useState("");
   const [decisionSearch, setDecisionSearch] = useState("");
@@ -96,6 +99,16 @@ export function RunsClient({
   const selectedRun = selectedIndex >= 0 ? runs[selectedIndex] : runs[0] ?? null;
   const newerRun = selectedIndex > 0 ? runs[selectedIndex - 1] : null;
   const olderRun = selectedIndex >= 0 && selectedIndex < runs.length - 1 ? runs[selectedIndex + 1] : null;
+  const decisionCounts = useMemo(() => countRunDecisions(decisions), [decisions]);
+  const isRunning = selectedRun?.status === "running" || selectedRun?.status === "in_progress";
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") router.refresh();
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, router, selectedRun?.id]);
 
   const filteredRuns = useMemo(() => {
     const q = runSearch.trim().toLowerCase();
@@ -112,11 +125,7 @@ export function RunsClient({
     const q = decisionSearch.trim().toLowerCase();
     return decisions.filter((d) => {
       if (panelSize && !d.panels.some((p) => p.sellerCount === panelSize)) return false;
-      if (statusFilter === "applied" && d.status !== "applied") return false;
-      if (statusFilter === "pending_review" && d.status !== "pending_review") return false;
-      if (statusFilter === "failed" && !["rejected", "failed", "sync_failed", "pending_sync"].includes(d.status)) {
-        return false;
-      }
+      if (statusFilter !== "all" && runDecisionBucket(d.status) !== statusFilter) return false;
       if (q && !d.name.toLowerCase().includes(q) && !d.sku.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -141,7 +150,8 @@ export function RunsClient({
       <ul className="space-y-1.5">
         {filteredRuns.map((r) => {
           const active = selectedRun?.id === r.id;
-          const hasErr = r.failed > 0 || Boolean(r.error);
+          const counts = active ? decisionCounts : r;
+          const hasErr = counts.failed > 0 || Boolean(r.error);
           return (
             <li key={r.id}>
               <Link
@@ -171,7 +181,7 @@ export function RunsClient({
                 <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-xs text-slate-500">
                   <span>{faDate(r.startedAt)}</span>
                   <span className="num">
-                    {faNum(r.totalProducts)} کالا · {faNum(r.applied)}✓ {faNum(r.pendingReview)}⏳ {faNum(r.failed)}✗
+                    {faNum(r.totalProducts)} کالا · {faNum(counts.applied)}✓ {faNum(counts.pendingReview)}⏳ {faNum(counts.failed)}✗
                   </span>
                 </div>
               </Link>
@@ -212,7 +222,7 @@ export function RunsClient({
                 اجرای #{faNum(selectedRun.id)} · {triggerLabel(selectedRun.trigger)}
               </div>
               <div className="flex items-center gap-1.5">
-                {(selectedRun.failed > 0 || selectedRun.error) && (
+                {(decisionCounts.failed > 0 || selectedRun.error) && (
                   <span className="badge bg-rose-100 text-[11px] text-rose-800">دارای خطا</span>
                 )}
                 <span className={`badge ${statusColor[selectedRun.status] ?? "bg-slate-100"}`}>
@@ -223,8 +233,8 @@ export function RunsClient({
             <div className="mt-1 text-xs text-slate-600">{faDate(selectedRun.startedAt)}</div>
             <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-indigo-200/70 pt-2">
               <div className="num text-xs text-slate-700">
-                {faNum(selectedRun.totalProducts)} کالا · {faNum(selectedRun.applied)} اعمال ·{" "}
-                {faNum(selectedRun.pendingReview)} بازبینی · {faNum(selectedRun.failed)} خطا
+                {faNum(selectedRun.totalProducts)} کالا · {faNum(decisionCounts.applied)} اعمال ·{" "}
+                {faNum(decisionCounts.pendingReview)} بازبینی · {faNum(decisionCounts.failed)} خطا
               </div>
               <div className="flex items-center gap-1">
                 {newerRun && (
@@ -265,9 +275,9 @@ export function RunsClient({
           {selectedRun && (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <RunStat label="کل محصولات اجرا" value={faNum(selectedRun.totalProducts)} />
-              <RunStat label="اعمال‌شده" value={faNum(selectedRun.applied)} tone="emerald" />
-              <RunStat label="در انتظار بازبینی" value={faNum(selectedRun.pendingReview)} tone="amber" />
-              <RunStat label="رد / خطا" value={faNum(selectedRun.failed)} tone="rose" />
+              <RunStat label="اعمال‌شده" value={faNum(decisionCounts.applied)} tone="emerald" />
+              <RunStat label="در انتظار بازبینی" value={faNum(decisionCounts.pendingReview)} tone="amber" />
+              <RunStat label="رد / خطا" value={faNum(decisionCounts.failed)} tone="rose" />
             </div>
           )}
 
@@ -336,17 +346,9 @@ export function RunsClient({
               {(
                 [
                   { key: "all", label: "همه", count: decisions.length },
-                  { key: "applied", label: "اعمال‌شده", count: decisions.filter((d) => d.status === "applied").length },
-                  {
-                    key: "pending_review",
-                    label: "بازبینی",
-                    count: decisions.filter((d) => d.status === "pending_review").length,
-                  },
-                  {
-                    key: "failed",
-                    label: "رد / خطا",
-                    count: decisions.filter((d) => ["rejected", "failed", "sync_failed", "pending_sync"].includes(d.status)).length,
-                  },
+                  { key: "applied", label: "اعمال‌شده", count: decisionCounts.applied },
+                  { key: "pendingReview", label: "بازبینی", count: decisionCounts.pendingReview },
+                  { key: "failed", label: "رد / خطا", count: decisionCounts.failed },
                 ] as const
               ).map((c) => (
                 <button

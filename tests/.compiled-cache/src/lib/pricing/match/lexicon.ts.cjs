@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.VARIANT_WORDS = exports.GENERIC_WORDS = exports.STOPWORDS = exports.DEFECTIVE_PHRASES = exports.COUNTERFEIT_PHRASES = exports.USED_PHRASES = exports.QTY_UNIT_WORDS = exports.PACK_WORDS = exports.COMPANION_MARKERS = exports.COMPAT_MARKERS = exports.isAccessoryClass = void 0;
+exports.VARIANT_WORDS = exports.GENERIC_WORDS = exports.STOPWORDS = exports.DEFECTIVE_PHRASES = exports.COUNTERFEIT_PHRASES = exports.USED_PHRASES = exports.QTY_UNIT_WORDS = exports.PACK_WORDS = exports.COMPANION_MARKERS = exports.COMPAT_MARKERS = exports.SHUTTER_MOTOR_ALIASES = exports.CONTROL_PRODUCT_ALIASES = exports.isAccessoryClass = void 0;
 exports.brandInfo = brandInfo;
 exports.brandDisplayAliases = brandDisplayAliases;
 exports.expandBrands = expandBrands;
@@ -11,6 +11,7 @@ exports.scanBrands = scanBrands;
 exports.catalogBrandIds = catalogBrandIds;
 exports.brandForCodePrefix = brandForCodePrefix;
 exports.brandFromCodeShape = brandFromCodeShape;
+exports.shutterMotorType = shutterMotorType;
 exports.scanClasses = scanClasses;
 exports.scanFeatures = scanFeatures;
 /**
@@ -96,6 +97,7 @@ const BRAND_DEFS = {
     kavian: { aliases: ["کاویان", "kavian"] },
     // ── ریموت، جک، کرکره و آیفون
     beta: { aliases: ["بتا", "beta"] },
+    ktm: { aliases: ["کی تی ام", "کیتیام", "ktm"] },
     hsp: { aliases: ["اچ اس پی", "اچاسپی", "hsp"] },
     simaran: { aliases: ["سیماران", "simaran"] },
     taba: { aliases: ["تابا الکترونیک", "تابا", "taba electronics", "taba"] },
@@ -191,7 +193,7 @@ function areKnownBrandSetsCompatible(a, b) {
 function scanBrands(tokens) {
     const ids = new Set();
     const consumed = new Set();
-    const hasRemoteContext = tokens.some((token) => ["ریموتگ", "ریموت", "جک", "کرکره", "ایفون", "remote"].includes(token));
+    const hasRemoteContext = tokens.some((token) => ["ریموتگ", "ریموت", "جک", "کرکره", "ایفون", "remote"].includes(token) || shutterMotorType(token) === "tubular");
     for (let i = 0; i < tokens.length; i++) {
         const bucket = BRAND_INDEX.get(tokens[i]);
         if (!bucket)
@@ -256,6 +258,19 @@ function brandFromCodeShape(canonLower) {
 /** رده‌های «لوازم جانبی/قطعه» با پیشوند acc: — اگر محصول سایت از این رده‌ها نباشد، کارت ترب از رده acc: رد می‌شود */
 const isAccessoryClass = (cls) => Boolean(cls && cls.startsWith("acc:"));
 exports.isAccessoryClass = isAccessoryClass;
+exports.CONTROL_PRODUCT_ALIASES = {
+    "acc:board": ["برد", "مدار فرمان"],
+    "acc:receiver": ["رسیور", "گیرنده"],
+};
+exports.SHUTTER_MOTOR_ALIASES = {
+    tubular: ["تیوبلار", "توبلار", "توبولار", "tubular"],
+    side: ["ساید"],
+    central: ["سانترال"],
+};
+const SHUTTER_MOTOR_BY_WORD = new Map(Object.entries(exports.SHUTTER_MOTOR_ALIASES).flatMap(([type, aliases]) => (aliases ?? []).map((word) => [(0, text_1.normalizeText)(word), type])));
+function shutterMotorType(word) {
+    return SHUTTER_MOTOR_BY_WORD.get(word);
+}
 const CLASS_DEFS = [
     // ── دوربین
     { cls: "camera", phrase: "دوربین" },
@@ -503,7 +518,10 @@ const CLASS_DEFS = [
     { cls: "acc:bag", phrase: "کیف" },
     { cls: "acc:rack", phrase: "رک" },
     { cls: "acc:rack", phrase: "rack" },
-    { cls: "acc:board", phrase: "برد" },
+    ...Object.entries(exports.CONTROL_PRODUCT_ALIASES).flatMap(([cls, aliases]) => (aliases ?? []).map((phrase) => ({ cls, phrase }))),
+    { cls: "notice_board", phrase: "تابلو اعلانات" },
+    { cls: "notice_board", phrase: "تابلو اعلان" },
+    { cls: "notice_board", phrase: "bulletin board" },
     { cls: "acc:manual", phrase: "دفترچه" },
     { cls: "acc:box", phrase: "کارتن" },
     { cls: "acc:box", phrase: "جعبه خالی" },

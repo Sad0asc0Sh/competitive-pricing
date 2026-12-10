@@ -93,6 +93,7 @@ const BRAND_DEFS: Record<string, BrandDef> = {
   kavian: { aliases: ["کاویان", "kavian"] },
   // ── ریموت، جک، کرکره و آیفون
   beta: { aliases: ["بتا", "beta"] },
+  ktm: { aliases: ["کی تی ام", "کیتیام", "ktm"] },
   hsp: { aliases: ["اچ اس پی", "اچاسپی", "hsp"] },
   simaran: { aliases: ["سیماران", "simaran"] },
   taba: { aliases: ["تابا الکترونیک", "تابا", "taba electronics", "taba"] },
@@ -198,7 +199,8 @@ export function areKnownBrandSetsCompatible(a: string[], b: string[]): boolean {
 export function scanBrands(tokens: string[]): { ids: string[]; consumed: Set<number> } {
   const ids = new Set<string>();
   const consumed = new Set<number>();
-  const hasRemoteContext = tokens.some((token) => ["ریموتگ", "ریموت", "جک", "کرکره", "ایفون", "remote"].includes(token));
+  const hasRemoteContext = tokens.some((token) =>
+    ["ریموتگ", "ریموت", "جک", "کرکره", "ایفون", "remote"].includes(token) || shutterMotorType(token) === "tubular");
   for (let i = 0; i < tokens.length; i++) {
     const bucket = BRAND_INDEX.get(tokens[i]);
     if (!bucket) continue;
@@ -268,6 +270,26 @@ export interface ClassDef {
 
 /** رده‌های «لوازم جانبی/قطعه» با پیشوند acc: — اگر محصول سایت از این رده‌ها نباشد، کارت ترب از رده acc: رد می‌شود */
 export const isAccessoryClass = (cls: string | null | undefined): boolean => Boolean(cls && cls.startsWith("acc:"));
+
+export const CONTROL_PRODUCT_ALIASES: Readonly<Partial<Record<string, readonly string[]>>> = {
+  "acc:board": ["برد", "مدار فرمان"],
+  "acc:receiver": ["رسیور", "گیرنده"],
+};
+
+export const SHUTTER_MOTOR_ALIASES: Readonly<Partial<Record<string, readonly string[]>>> = {
+  tubular: ["تیوبلار", "توبلار", "توبولار", "tubular"],
+  side: ["ساید"],
+  central: ["سانترال"],
+};
+
+const SHUTTER_MOTOR_BY_WORD = new Map(
+  Object.entries(SHUTTER_MOTOR_ALIASES).flatMap(([type, aliases]) =>
+    (aliases ?? []).map((word): [string, string] => [normalizeText(word), type])),
+);
+
+export function shutterMotorType(word: string): string | undefined {
+  return SHUTTER_MOTOR_BY_WORD.get(word);
+}
 
 const CLASS_DEFS: ClassDef[] = [
   // ── دوربین
@@ -516,7 +538,10 @@ const CLASS_DEFS: ClassDef[] = [
   { cls: "acc:bag", phrase: "کیف" },
   { cls: "acc:rack", phrase: "رک" },
   { cls: "acc:rack", phrase: "rack" },
-  { cls: "acc:board", phrase: "برد" },
+  ...Object.entries(CONTROL_PRODUCT_ALIASES).flatMap(([cls, aliases]) => (aliases ?? []).map((phrase) => ({ cls, phrase }))),
+  { cls: "notice_board", phrase: "تابلو اعلانات" },
+  { cls: "notice_board", phrase: "تابلو اعلان" },
+  { cls: "notice_board", phrase: "bulletin board" },
   { cls: "acc:manual", phrase: "دفترچه" },
   { cls: "acc:box", phrase: "کارتن" },
   { cls: "acc:box", phrase: "جعبه خالی" },

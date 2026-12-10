@@ -2,13 +2,14 @@ import type { PanelCompetitiveEvidence, TorobInquiryReport } from "@/lib/pricing
 import { decisionPanels } from "@/lib/pricing/listing";
 import { parsePositiveInt, toIsoString } from "@/lib/format";
 import { db } from "@/db";
-import { activityLogs, priceDecisions, priceRuns, products } from "@/db/schema";
+import { activityLogs, priceDecisions, products } from "@/db/schema";
 import {
   RunsClient,
   type SerializedRunDecision,
   type SerializedRunItem,
   type SerializedRunLog,
 } from "@/components/runs-client";
+import { listRunsWithDecisionCounts } from "@/lib/services/run-history";
 import { desc, eq, sql } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
@@ -41,8 +42,9 @@ function extractErrorSummary(
 
 export default async function RunsPage({ searchParams }: { searchParams: Promise<{ run?: string }> }) {
   const { run } = await searchParams;
-  const runs = await db.select().from(priceRuns).orderBy(desc(priceRuns.startedAt)).limit(50);
-  const selected = (run ? parsePositiveInt(run) : null) ?? runs[0]?.id ?? null;
+  const requested = run ? parsePositiveInt(run) : null;
+  const runs = await listRunsWithDecisionCounts(requested);
+  const selected = runs.find(({ id }) => id === requested)?.id ?? runs[0]?.id ?? null;
 
   const [decisions, rawRunLogs] = await Promise.all([
     selected

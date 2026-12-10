@@ -22,10 +22,10 @@ const REL_RANK = { equal: 8, alias: 7, tail: 6, ext_seg: 5, stem: 4, ext_chars: 
 const PRIMARY_ATTRS = new Set([
     "mp", "ch", "cap", "ram", "ports", "volt", "amp", "watt", "va", "ah", "uf", "kvar", "ka",
     "poles", "curve", "phase", "ingress", "len", "cm", "mm2", "dim", "cat", "ctype", "rg", "speed", "poe", "inch", "cabletype", "lens", "gen",
-    "access_model", "frequency", "buttons", "bluetooth", "encoding",
+    "access_model", "frequency", "buttons", "bluetooth", "encoding", "control_application", "shutter_motor",
 ]);
 const SOFT_ATTRS = new Set(["wifi", "res"]);
-const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding"]);
+const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding", "control_application", "shutter_motor"]);
 const ATTR_LABEL = {
     mp: "رزولوشن (مگاپیکسل)",
     ch: "تعداد کانال",
@@ -38,6 +38,8 @@ const ATTR_LABEL = {
     buttons: "تعداد دکمه",
     bluetooth: "بلوتوث",
     access_model: "مدل کنترل دسترسی",
+    control_application: "کاربرد برد یا گیرنده",
+    shutter_motor: "نوع موتور کرکره",
     amp: "جریان (آمپر)",
     watt: "توان (وات)",
     va: "توان ظاهری (VA)",
@@ -475,6 +477,7 @@ function compareParsed(t, c, opt) {
     const bothRemotes = t.head?.cls === "acc:remote" && c.head?.cls === "acc:remote";
     const sameRemoteFrequency = bothRemotes && t.attrs.frequency?.length === 1 && c.attrs.frequency?.length === 1 &&
         t.attrs.frequency[0] === c.attrs.frequency[0];
+    const sameShutterApplication = t.attrs.control_application?.includes("shutter") && c.attrs.control_application?.includes("shutter");
     let attrMatches = 0;
     let primaryUnverified = 0;
     let primaryExtra = 0;
@@ -512,6 +515,9 @@ function compareParsed(t, c, opt) {
         }
         else if (key === "buttons" && sameRemoteFrequency) {
             continue; // تعداد دکمهٔ ذکرنشده را با فرکانس مشترک می‌توان نادیده گرفت.
+        }
+        else if (key === "shutter_motor" && sameShutterApplication) {
+            continue; // برخی فروشندگان نوع موتور را در عنوان پنل کرکره ذکر نمی‌کنند.
         }
         else if (tv?.length && !cv?.length) {
             // رزولوشن: mp سایت در برابر 1080p ترب

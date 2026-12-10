@@ -144,9 +144,11 @@ function inspectDetails(target, targetTitle, card, read, confirmation, observati
     });
     const { sellerCorroborated, sellerAssessments, offers, ambiguousPack, sellerMatches, subqCorroboratableOffers } = inspection;
     let result = inspection.result;
-    if (hardVeto) {
+    const gateEligibility = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result);
+    const rejection = hardVeto ?? (gateEligibility.eligible ? undefined : gateEligibility.reason);
+    if (rejection) {
         result = { ...cardResult, status: "IDENTITY_MISMATCH", verdict: "reject", rejected: true, needsReview: false,
-            rejectReason: hardVeto, hasConflict: true };
+            rejectReason: rejection, hasConflict: Boolean(hardVeto) || cardResult.hasConflict };
     }
     else if (result.rejected) {
         result = (0, torob_identity_1.reviewCard)(result, target, result.rejectReason ?? "شواهد محلی برای احراز هویت کافی نیست");
@@ -154,10 +156,9 @@ function inspectDetails(target, targetTitle, card, read, confirmation, observati
     const sellerTitle = !hasDetailTitle && !hasSearchTitle
         ? details?.offers.find((offer) => (0, text_1.normalizeText)(offer.listingTitle))?.listingTitle ?? undefined : undefined;
     const adminConfirmed = confirmation?.prk === card.prk && confirmation.origin === "admin_review" &&
-        result.titleState === "present" && !hardVeto && !result.hasConflict &&
+        result.titleState === "present" && !rejection && !result.hasConflict &&
         (!ambiguousPack || result.status === "MATCH_CONFIRMED");
     // §4 سند رخداد — دروازهٔ کارت والد از مرحلهٔ A به پنل منتقل می‌شود (منبع یگانهٔ طبقه‌بندی).
-    const gateEligibility = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result);
     return {
         result,
         read,
@@ -172,7 +173,7 @@ function inspectDetails(target, targetTitle, card, read, confirmation, observati
         sellerMatches,
         offers,
         subqCorroboratableOffers,
-        identityEvidence: (0, torob_identity_1.localPanelIdentityEvidence)(result, gateEligibility, hardVeto, {
+        identityEvidence: (0, torob_identity_1.localPanelIdentityEvidence)(result, gateEligibility, rejection, {
             complete: !read.blocked && (extraction === "extracted" || extraction === "empty"), adminConfirmed, issue: read.issue,
         }),
     };
@@ -274,19 +275,11 @@ function hasDescriptorOverlap(targetTitle, parsed) {
         softMatched: descCmp.matchedSoft.length,
     };
 }
-function isHighAlignmentReviewCandidate(target, targetTitle, result, meta) {
+function isHighAlignmentReviewCandidate(target, result, elig, meta) {
     if (result.status === "MATCH_CONFIRMED")
         return true;
     if (result.titleState !== "present")
         return true;
-    const elig = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result, {
-        fromSimilarOrKnown: meta?.retrievalOrigin === "similar_products" || meta?.retrievalOrigin === "known_prk" || meta?.retrievalOrigin === "hybrid_index",
-    });
-    if (!elig.eligible)
-        return false;
-    const parsed = result.parsed;
-    if (!parsed)
-        return false;
     const targetAnchor = target.anchorPriceToman;
     const cardPrice = result.candidate.priceToman;
     const plausiblePrice = !(targetAnchor && targetAnchor > 0 && cardPrice && cardPrice > 0) ||
@@ -300,16 +293,18 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         meta?.retrievalOrigin === "similar_products" ||
         meta?.retrievalOrigin === "known_prk" ||
         meta?.retrievalOrigin === "hybrid_index";
-    const eligibility = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result, { fromSimilarOrKnown });
-    // §12 سند رخداد — fail-closed hint: hint ذخیره‌شده گیت مرحلهٔ A را فقط وقتی دور می‌زند که راستی‌آزمایی تازه
-    // هیچ تعارض ساختاری نیافته باشد؛ hint با تعارض تازه (خانواده/انکودینگ/ساختار) از گیت عبور نمی‌کند.
-    if (!eligibility.eligible && !(knownPrkSet.has(result.candidate.prk) && eligibility.hardContradictions.length === 0)) {
+    const assessed = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result, { fromSimilarOrKnown });
+    const veto = (0, torob_identity_1.panelIdentityVeto)(target, targetTitle, result, assessed);
+    const eligibility = assessed.eligible && veto
+        ? { ...assessed, eligible: false, probe: false, hardContradictions: [veto], reason: veto }
+        : assessed;
+    if (!eligibility.eligible) {
         return { priority: -100, probe: false, highAlignment: false, eligibility };
     }
-    const probe = Boolean(eligibility.probe || (codeless && result.rejected && eligibility.eligible));
-    const highAlignment = isHighAlignmentReviewCandidate(target, targetTitle, result, meta);
+    const probe = eligibility.probe || (codeless && result.rejected);
+    const highAlignment = isHighAlignmentReviewCandidate(target, result, eligibility, meta);
     let score = 0;
-    if (knownPrkSet.has(result.candidate.prk) && eligibility.hardContradictions.length === 0) {
+    if (knownPrkSet.has(result.candidate.prk)) {
         const hint = knownPrkHints?.get(result.candidate.prk);
         if (hint && hint.identityStatus === "MATCH_CONFIRMED" && (hint.externalCompetitorCount ?? 0) >= 2) {
             score += 150;
@@ -329,10 +324,8 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         score += 52;
     else if (!result.rejected)
         score += 58;
-    else if (eligibility.eligible)
-        score += 38;
     else
-        return { priority: -100, probe: false, highAlignment: false, eligibility };
+        score += 38;
     const parsed = result.parsed;
     if (parsed) {
         const desc = hasDescriptorOverlap(targetTitle, parsed);
@@ -556,9 +549,19 @@ async function resolveTorobSource(options) {
     const candidates = new Map();
     const inspected = [];
     const inspectedPrks = new Set();
-    const priorityMap = new Map();
+    const inspectionRanks = new Map();
     let ranked = [];
     let aiIdentityCheck = null;
+    const canInspect = (card) => {
+        const known = inspectionRanks.get(card.prk);
+        if (known)
+            return known.eligibility.eligible;
+        const result = (0, matcher_1.evaluateTorobCandidate)(target, card);
+        const rank = scoreInspectionPriority(target, targetTitle, result, candidates.get(card.prk), codeless, knownPrkSet, knownPrkHints);
+        inspectionRanks.set(card.prk, rank);
+        return rank.eligibility.eligible;
+    };
+    const rejectedBeforeDetails = () => [...inspectionRanks].flatMap(([prk, { eligibility }]) => !eligibility.eligible && !inspectedPrks.has(prk) ? [prk] : []);
     const buildIdentityEvidence = () => {
         const decisions = new Map(inspected.map((item) => [item.result.candidate.prk, item.identityEvidence]));
         const rankedByPrk = new Map(ranked.map((result) => [result.candidate.prk, result]));
@@ -566,8 +569,8 @@ async function resolveTorobSource(options) {
             if (decisions.has(prk))
                 continue;
             const result = rankedByPrk.get(prk) ?? (0, matcher_1.evaluateTorobCandidate)(target, card);
-            const eligibility = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result);
-            decisions.set(prk, (0, torob_identity_1.localPanelIdentityEvidence)(result, eligibility, (0, torob_identity_1.panelIdentityVeto)(target, targetTitle, result, eligibility), { complete: false }));
+            const eligibility = inspectionRanks.get(prk)?.eligibility ?? (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result);
+            decisions.set(prk, (0, torob_identity_1.localPanelIdentityEvidence)(result, eligibility, eligibility.eligible ? undefined : eligibility.reason, { complete: false }));
         }
         return [...decisions.values()];
     };
@@ -620,7 +623,7 @@ async function resolveTorobSource(options) {
                 technicalAttributeMatches: ev.technicalAttributeMatches ?? [],
                 missingIdentityEvidence: ev.missingIdentityEvidence ?? [],
                 hardContradictions: ev.hardContradictions ?? [],
-                candidateInspectionPriority: priorityMap.get(prk) ?? null,
+                candidateInspectionPriority: inspectionRanks.get(prk)?.priority ?? null,
                 inspectionCompleted: item.extraction !== "incomplete" && item.extraction !== "unavailable",
                 confirmedSellerCount: item.offers.filter((o) => o.torobIdentity?.status === "MATCH_CONFIRMED").length,
                 reviewRequiredSellerCount: item.offers.filter((o) => !o.torobIdentity || o.torobIdentity.status === "REVIEW_REQUIRED").length,
@@ -638,9 +641,7 @@ async function resolveTorobSource(options) {
             seen.add(prk);
             const metaInfo = candidates.get(prk);
             const retrievalOrigin = metaInfo?.retrievalOrigin ?? (knownPrkSet.has(prk) ? "known_prk" : "search");
-            const elig = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, r, {
-                fromSimilarOrKnown: retrievalOrigin === "similar_products" || retrievalOrigin === "known_prk" || retrievalOrigin === "hybrid_index",
-            });
+            const { eligibility: elig, priority } = inspectionRanks.get(prk);
             const classification = elig.eligible ? "NOT_YET_INSPECTED" : "CONFIRMED_INCOMPATIBLE";
             const adminState = elig.eligible ? "discovered_not_inspected" : "confirmed_incompatible";
             diagnostics.push({
@@ -656,7 +657,7 @@ async function resolveTorobSource(options) {
                     ? [...new Set([...(r.blockers ?? []), "جزئیات کارت در محدودهٔ فعلی استعلام دریافت نشد"])]
                     : [],
                 hardContradictions: elig.hardContradictions,
-                candidateInspectionPriority: priorityMap.get(prk) ?? null,
+                candidateInspectionPriority: priority,
                 inspectionCompleted: false,
                 confirmedSellerCount: 0,
                 reviewRequiredSellerCount: 0,
@@ -674,7 +675,12 @@ async function resolveTorobSource(options) {
             const metaEntry = candidates.get(result.candidate.prk);
             const observations = metaEntry?.observations ?? [];
             const item = inspected.find((entry) => entry.result.candidate.prk === result.candidate.prk);
-            const trace = candidateTrace(result, item?.extraction ?? "not_requested", observations.map(({ query }) => query), priorityMap.get(result.candidate.prk));
+            const { eligibility, priority } = inspectionRanks.get(result.candidate.prk);
+            const trace = candidateTrace(result, item?.extraction ?? "not_requested", observations.map(({ query }) => query), priority);
+            if (!item && !eligibility.eligible) {
+                trace.status = "IDENTITY_MISMATCH";
+                trace.reasons = [...new Set([eligibility.reason, ...trace.reasons])].slice(0, 10);
+            }
             const diag = diagMap.get(result.candidate.prk);
             if (metaEntry) {
                 trace.retrievalOrigin = metaEntry.retrievalOrigin;
@@ -692,22 +698,16 @@ async function resolveTorobSource(options) {
             if (!candidates.has(item.result.candidate.prk)) {
                 const diag = diagMap.get(item.result.candidate.prk);
                 search.candidates.push({
-                    ...candidateTrace(item.result, item.extraction, [], priorityMap.get(item.result.candidate.prk)),
+                    ...candidateTrace(item.result, item.extraction, [], inspectionRanks.get(item.result.candidate.prk)?.priority),
                     origin: item.read.origin,
                     retrievalOrigin: options.prk === item.result.candidate.prk ? "direct_prk" : "search",
                     ...(diag ? { classification: diag.classification } : {}),
                 });
             }
         }
-        search.accepted = ranked.filter((result) => result.status === "MATCH_CONFIRMED").length;
-        search.eligible = ranked.filter((result) => {
-            if (result.status === "MATCH_CONFIRMED" || result.status === "REVIEW_REQUIRED")
-                return true;
-            const metaEntry = candidates.get(result.candidate.prk);
-            return (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result, {
-                fromSimilarOrKnown: metaEntry?.retrievalOrigin === "similar_products" || metaEntry?.retrievalOrigin === "known_prk" || metaEntry?.retrievalOrigin === "hybrid_index",
-            }).eligible;
-        }).length;
+        const eligible = ranked.filter(({ candidate }) => inspectionRanks.get(candidate.prk)?.eligibility.eligible);
+        search.accepted = eligible.filter((result) => result.status === "MATCH_CONFIRMED").length;
+        search.eligible = eligible.length;
         if (coverage)
             search.coverage = coverage;
         search.discoveryDiagnostics = diagnostics;
@@ -723,8 +723,8 @@ async function resolveTorobSource(options) {
         const uninspected = ranked.filter((r) => !inspectedPrks.has(r.candidate.prk));
         const promisingUninspectedCount = uninspected.filter((r) => {
             const metaEntry = candidates.get(r.candidate.prk);
-            const p = scoreInspectionPriority(target, targetTitle, r, metaEntry, codeless, knownPrkSet, knownPrkHints);
-            return p.highAlignment || p.probe || (p.eligibility.eligible && metaEntry?.retrievalOrigin === "similar_products");
+            const p = inspectionRanks.get(r.candidate.prk);
+            return p && (p.highAlignment || p.probe || (p.eligibility.eligible && metaEntry?.retrievalOrigin === "similar_products"));
         }).length;
         const evaluatedOffers = offers ?? inspected.flatMap((i) => i.offers);
         const confirmedSellerListings = evaluatedOffers.filter((o) => o.torobIdentity?.status === "MATCH_CONFIRMED").length;
@@ -831,6 +831,7 @@ async function resolveTorobSource(options) {
                 search: searchTrace,
                 coverage,
                 torobEvidence: buildIdentityEvidence(),
+                rejectedPanelPrks: rejectedBeforeDetails(),
                 ...(subqReview ? { subqReview } : {}),
                 ...(searchTrace?.discoveryDiagnostics ? { discoveryDiagnostics: searchTrace.discoveryDiagnostics } : {}),
                 ...(status === "IDENTITY_MISMATCH" || status === "REVIEW_REQUIRED" ? { identityStatus: status } : {}),
@@ -1007,7 +1008,7 @@ async function resolveTorobSource(options) {
         explanation = outcome.explanation;
         for (const r of ranked) {
             const p = scoreInspectionPriority(target, targetTitle, r, candidates.get(r.candidate.prk), codeless, knownPrkSet, knownPrkHints);
-            priorityMap.set(r.candidate.prk, p.priority);
+            inspectionRanks.set(r.candidate.prk, p);
         }
         return outcome;
     };
@@ -1049,7 +1050,7 @@ async function resolveTorobSource(options) {
             !(item.parentGate === "PARENT_AMBIGUOUS" && (item.familyMarkers?.length ?? 0) > 0));
         const highAlignTitles = [
             ...ranked
-                .filter((r) => isHighAlignmentReviewCandidate(target, targetTitle, r, candidates.get(r.candidate.prk)))
+                .filter(({ candidate }) => inspectionRanks.get(candidate.prk)?.highAlignment)
                 .slice(0, 6)
                 .map((r) => `${r.candidate.titleFa ?? ""} ${r.candidate.titleEn ?? ""}`.trim()),
             ...vocabEligibleInspected.flatMap((item) => item.offers.map((o) => o.listingTitle).filter((t) => Boolean(t))),
@@ -1149,16 +1150,7 @@ async function resolveTorobSource(options) {
                     const bestHint = knownPrkHints.get(bestCard.prk);
                     const knownSelfOnly = Boolean(bestHint && bestHint.ownStorePresent && (bestHint.externalCompetitorCount ?? 0) === 0);
                     const otherPromising = ranked.some((r) => {
-                        if (r.candidate.prk === bestCard.prk)
-                            return false;
-                        if (!r.rejected)
-                            return true;
-                        const metaEntry = candidates.get(r.candidate.prk);
-                        return (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, r, {
-                            fromSimilarOrKnown: metaEntry?.retrievalOrigin === "similar_products" ||
-                                metaEntry?.retrievalOrigin === "known_prk" ||
-                                metaEntry?.retrievalOrigin === "hybrid_index",
-                        }).eligible;
+                        return r.candidate.prk !== bestCard.prk && inspectionRanks.get(r.candidate.prk)?.eligibility.eligible;
                     });
                     const lastDecoded = outcomes.find((o) => o.decoded)?.decoded;
                     const hasExpansionSignals = Boolean(options.matchConfig?.preferBroadDiscovery) ||
@@ -1178,7 +1170,8 @@ async function resolveTorobSource(options) {
             }
             // Phase 2: Selective adaptive expansion when signals show additional PRKs may exist.
             const bestOutcome = recomputeRanking();
-            const confirmedCards = ranked.filter((r) => r.status === "MATCH_CONFIRMED");
+            const eligibleCards = ranked.filter(({ candidate }) => inspectionRanks.get(candidate.prk)?.eligibility.eligible);
+            const confirmedCards = eligibleCards.filter((r) => r.status === "MATCH_CONFIRMED");
             const fragmentedConfirmed = confirmedCards.some((r) => (r.candidate.sellerCount ?? 1) <= 2 ||
                 Boolean(knownPrkHints.get(r.candidate.prk)?.ownStorePresent && (knownPrkHints.get(r.candidate.prk)?.externalCompetitorCount ?? 0) === 0));
             const needsExpansion = budgetExhaustedReason === "none" &&
@@ -1187,7 +1180,7 @@ async function resolveTorobSource(options) {
                     Boolean(options.matchConfig?.preferBroadDiscovery) ||
                     !bestOutcome.confident ||
                     fragmentedConfirmed ||
-                    ranked.some((r) => !r.rejected && r.status !== "MATCH_CONFIRMED") ||
+                    eligibleCards.some((r) => !r.rejected && r.status !== "MATCH_CONFIRMED") ||
                     [...streamLastPage.values()].some((s) => s.hasNextPage));
             if (!needsExpansion)
                 return undefined;
@@ -1211,7 +1204,7 @@ async function resolveTorobSource(options) {
             // ۲/۳ استخر continuation ادامه می‌دهیم؛ نخستین موجِ بدون PRK تازه آن را می‌بندد. ۱/۳ باقی استخر
             // برای پروب‌های similar و واژگان فروشنده محفوظ است (بدون خزندگی بی‌کران و بدون تغییر دروازه‌های هویت).
             const continuationCapPhase2 = Math.max(1, Math.floor(budgets.searchContinuationRequests * 2 / 3));
-            const continuationEligible = () => ranked.some((r) => !inspectedPrks.has(r.candidate.prk) &&
+            const continuationEligible = () => ranked.some((r) => !inspectedPrks.has(r.candidate.prk) && inspectionRanks.get(r.candidate.prk)?.eligibility.eligible &&
                 (r.status === "REVIEW_REQUIRED" || (!r.rejected && (r.candidate.sellerCount ?? 1) <= 1))) ||
                 [...streamLastPage.values()].some((s) => s.hasNextPage);
             const effectiveSearchCap = Math.max(loopSearchCap, budgets.maxSearchRequests + continuationCapPhase2);
@@ -1281,13 +1274,11 @@ async function resolveTorobSource(options) {
                 hasHighPriorityLeft: () => false,
             };
         }
-        const remaining = ranked.filter((result) => !inspectedPrks.has(result.candidate.prk));
-        const scored = remaining
-            .map((result) => ({
-            result,
-            ...scoreInspectionPriority(target, targetTitle, result, candidates.get(result.candidate.prk), codeless, knownPrkSet, knownPrkHints),
-        }))
-            .filter((item) => item.priority > -50)
+        const scored = ranked
+            .flatMap((result) => {
+            const rank = inspectionRanks.get(result.candidate.prk);
+            return !inspectedPrks.has(result.candidate.prk) && rank?.eligibility.eligible ? [{ result, ...rank }] : [];
+        })
             .sort((a, b) => b.priority - a.priority);
         const picked = new Set();
         const shortlist = [];
@@ -1323,8 +1314,8 @@ async function resolveTorobSource(options) {
                 break;
             if (inspectedPrks.has(prk))
                 continue;
-            const known = candidates.get(prk)?.card ?? { prk, titleFa: "", detailsUrl: options.detailsUrl };
-            if (addCard(known, false))
+            const known = candidates.get(prk)?.card ?? { prk, titleFa: knownPrkHints.get(prk)?.title ?? "", detailsUrl: options.detailsUrl };
+            if (canInspect(known) && addCard(known, false))
                 knownAdded++;
         }
         // 2. Top MATCH_CONFIRMED candidates (never starved, but sharing the quota fairly).
@@ -1374,14 +1365,15 @@ async function resolveTorobSource(options) {
             hasHighPriorityLeft: (doneSet) => [...highPriorityPrks].some((prk) => !doneSet.has(prk)),
         };
     };
-    const confirmedSearchCount = ranked.filter((r) => r.status === "MATCH_CONFIRMED").length;
+    const eligibleInSearch = ranked.filter(({ candidate }) => inspectionRanks.get(candidate.prk)?.eligibility.eligible);
+    const confirmedSearchCount = eligibleInSearch.filter((r) => r.status === "MATCH_CONFIRMED").length;
     const reserveDetailCount = (!directLookup &&
         options.similar &&
         budgets.maxDetails >= 6 &&
         budgets.maxSearchRequests >= 8 &&
-        candidates.size >= budgets.maxDetails &&
-        ranked.some((r) => !r.rejected && ((r.candidate.sellerCount ?? 1) <= 2 || Boolean(knownPrkHints.get(r.candidate.prk)?.ownStorePresent) || codeless)))
-        ? (budgets.maxDetails >= 8 && (confirmedSearchCount === 0 || (codeless && fastQueries.length <= 4 && confirmedSearchCount <= 1)) && ranked.length > budgets.maxDetails ? 2 : 1)
+        eligibleInSearch.length >= budgets.maxDetails &&
+        eligibleInSearch.some((r) => !r.rejected && ((r.candidate.sellerCount ?? 1) <= 2 || Boolean(knownPrkHints.get(r.candidate.prk)?.ownStorePresent) || codeless)))
+        ? (budgets.maxDetails >= 8 && (confirmedSearchCount === 0 || (codeless && fastQueries.length <= 4 && confirmedSearchCount <= 1)) && eligibleInSearch.length > budgets.maxDetails ? 2 : 1)
         : 0;
     const reserveDetailSlotForSimilar = reserveDetailCount > 0;
     const initialPlan = buildInspectionOrder(budgets.maxDetails - reserveDetailCount);
@@ -1391,14 +1383,15 @@ async function resolveTorobSource(options) {
         if (!completedSearch && unavailable)
             return fail("SOURCE_UNAVAILABLE", "پاسخی از جستجوی ترب دریافت نشد");
         if (ranked.length && !search.queries.some(({ issue }) => issue)) {
-            return fail("IDENTITY_MISMATCH", explanation, { rejectedInSearch: true });
+            const reason = inspectionRanks.get(ranked[0].candidate.prk)?.eligibility.reason ?? explanation;
+            return fail("IDENTITY_MISMATCH", reason, { rejectedInSearch: true });
         }
         return fail("REVIEW_REQUIRED", "کارت قابل بررسی در محدودهٔ جستجوی انجام‌شده پیدا نشد");
     }
     const verifyStart = Date.now();
     const detailsDeadline = verifyStart + budgets.detailsBudgetMs;
     const inspectOne = async (card) => {
-        if (inspectedPrks.has(card.prk))
+        if (inspectedPrks.has(card.prk) || !canInspect(card))
             return undefined;
         const remaining = detailsDeadline - Date.now();
         if (remaining <= 0) {
@@ -1919,7 +1912,7 @@ async function resolveTorobSource(options) {
     const panelEvidence = [];
     const selectedPanelPrks = [];
     const reviewPanelPrks = [];
-    const rejectedPanelPrks = [];
+    const rejectedPanelPrks = rejectedBeforeDetails();
     for (const item of inspectedRanked) {
         const prk = item.result.candidate.prk;
         const initialEvidence = rawEvidenceByPrk.get(prk);
@@ -2000,7 +1993,7 @@ async function resolveTorobSource(options) {
     }
     const hybridIndexHintsUsed = [...candidates.values()].filter((m) => m.retrievalOrigin === "hybrid_index" || m.retrievalOrigin === "known_prk").length;
     const selected = {
-        ...candidateTrace(primary.result, primary.extraction, candidates.get(candidate.prk)?.observations.map(({ query }) => query) ?? [], priorityMap.get(candidate.prk)),
+        ...candidateTrace(primary.result, primary.extraction, candidates.get(candidate.prk)?.observations.map(({ query }) => query) ?? [], inspectionRanks.get(candidate.prk)?.priority),
         origin: primary.read.origin,
         ...(panelEvidenceMap.get(candidate.prk) ? { panelEvidence: panelEvidenceMap.get(candidate.prk) } : {}),
     };

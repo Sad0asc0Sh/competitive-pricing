@@ -10,6 +10,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { loadTsModule, pricingRoot } = require('./helpers/ts-loader.cjs')
+const { countRunDecisions } = loadTsModule('src/lib/pricing/run-decision-counts.ts')
 
 test('P1. @/db در زمان import بدون DATABASE_URL کرش نمی‌کند ولی هنگام کوئری صریحاً خطا می‌دهد', async () => {
   const prevUrl = process.env.DATABASE_URL
@@ -106,5 +107,75 @@ test('P4. صفحات error.tsx و global-error.tsx بدون eval/Function/script
     const src = fs.readFileSync(full, 'utf8')
     assert.match(src, /^"use client";/m)
     assert.ok(!/\beval\s*\(|new\s+Function\s*\(|<script\b/i.test(src), `${rel} نباید eval یا اسکریپت تزریقی داشته باشد`)
+  }
+})
+
+test('run summary cards and tab filters share the recorded decision buckets', () => {
+  const decisions = [
+    ...Array.from({ length: 23 }, () => ({ status: 'pending_review' })),
+    ...['applied', 'applied', 'rejected', 'failed', 'pending_sync', 'sync_failed', 'superseded', 'skipped']
+      .map((status) => ({ status })),
+  ]
+  assert.deepEqual(countRunDecisions(decisions), { applied: 2, pendingReview: 23, failed: 4 })
+  assert.deepEqual(countRunDecisions([]), { applied: 0, pendingReview: 0, failed: 0 })
+})
+
+const runTestDatabase = process.env.TOROB_TEST_DATABASE_URL
+test('GET /api/runs reads recorded decisions during a run and after completion', { skip: !runTestDatabase }, async (t) => {
+  const { randomBytes } = require('node:crypto')
+  const { eq, inArray } = require('drizzle-orm')
+  const url = new URL(runTestDatabase)
+  assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.pathname.endsWith('_test'))
+  const testEnv = {
+    DATABASE_URL: runTestDatabase,
+    ADMIN_PASSWORD: randomBytes(24).toString('hex'),
+    SESSION_SECRET: randomBytes(32).toString('hex'),
+    NODE_ENV: 'production',
+  }
+  const previousEnv = Object.fromEntries(Object.keys(testEnv).map((key) => [key, process.env[key]]))
+  Object.assign(process.env, testEnv)
+  t.after(() => {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+
+  const { db, pool } = loadTsModule('src/db/index.ts')
+  t.after(() => pool.end())
+  const { priceRuns, priceDecisions, products } = loadTsModule('src/db/schema.ts')
+  const { createSessionToken, SESSION_COOKIE } = loadTsModule('src/lib/auth.ts')
+  const { GET } = loadTsModule('src/app/api/runs/route.ts')
+  const [run, emptyRun] = await db.insert(priceRuns).values([
+    { trigger: 'api', status: 'in_progress', totalProducts: 31 },
+    { trigger: 'api', status: 'running' },
+  ]).returning()
+  let productId
+
+  try {
+    const [product] = await db.insert(products).values({ sku: `runs-test-${randomBytes(8).toString('hex')}`, name: 'Run summary fixture' }).returning()
+    productId = product.id
+    const statuses = [...Array(23).fill('pending_review'), 'applied', 'applied', 'rejected', 'failed', 'pending_sync', 'sync_failed', 'superseded', 'skipped']
+    const [review] = await db.insert(priceDecisions).values(statuses.map((status) => ({
+      runId: run.id, productId, source: 'manual', status,
+    }))).returning()
+    const token = await createSessionToken()
+    const getRuns = async () => {
+      const response = await GET(new Request('http://localhost/api/runs', { headers: { Cookie: `${SESSION_COOKIE}=${token}` } }))
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    const summary = ({ status, applied, pendingReview, failed }) => ({ status, applied, pendingReview, failed })
+    const running = await getRuns()
+    assert.deepEqual(summary(running.find(({ id }) => id === run.id)), { status: 'in_progress', applied: 2, pendingReview: 23, failed: 4 })
+    assert.deepEqual(summary(running.find(({ id }) => id === emptyRun.id)), { status: 'running', applied: 0, pendingReview: 0, failed: 0 })
+
+    await db.update(priceRuns).set({ status: 'done', applied: 2, pendingReview: 23, failed: 4, finishedAt: new Date() }).where(eq(priceRuns.id, run.id))
+    await db.update(priceDecisions).set({ status: 'applied' }).where(eq(priceDecisions.id, review.id))
+    const finished = (await getRuns()).find(({ id }) => id === run.id)
+    assert.deepEqual(summary(finished), { status: 'done', applied: 3, pendingReview: 22, failed: 4 })
+  } finally {
+    if (productId) await db.delete(products).where(eq(products.id, productId))
+    await db.delete(priceRuns).where(inArray(priceRuns.id, [run.id, emptyRun.id]))
   }
 })

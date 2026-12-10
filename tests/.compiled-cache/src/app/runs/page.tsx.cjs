@@ -8,6 +8,7 @@ const format_1 = require("../../lib/format");
 const index_ts_1 = require("../../db/index.ts");
 const schema_1 = require("../../db/schema");
 const runs_client_1 = require("@/components/runs-client");
+const run_history_1 = require("../../lib/services/run-history");
 const drizzle_orm_1 = require("drizzle-orm");
 exports.dynamic = "force-dynamic";
 function extractErrorSummary(status, pushError, steps) {
@@ -31,8 +32,9 @@ function extractErrorSummary(status, pushError, steps) {
 }
 async function RunsPage({ searchParams }) {
     const { run } = await searchParams;
-    const runs = await index_ts_1.db.select().from(schema_1.priceRuns).orderBy((0, drizzle_orm_1.desc)(schema_1.priceRuns.startedAt)).limit(50);
-    const selected = (run ? (0, format_1.parsePositiveInt)(run) : null) ?? runs[0]?.id ?? null;
+    const requested = run ? (0, format_1.parsePositiveInt)(run) : null;
+    const runs = await (0, run_history_1.listRunsWithDecisionCounts)(requested);
+    const selected = runs.find(({ id }) => id === requested)?.id ?? runs[0]?.id ?? null;
     const [decisions, rawRunLogs] = await Promise.all([
         selected
             ? index_ts_1.db

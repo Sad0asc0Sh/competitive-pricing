@@ -30,6 +30,7 @@ export function SettingsClient({
 }) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [restoreEpoch, setRestoreEpoch] = useState(0);
+  const activeProfile = profiles.find((profile) => profile.isDefault) ?? profiles[0];
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -95,6 +96,18 @@ export function SettingsClient({
           <h2 className="text-base font-bold text-slate-900 sm:text-lg">
             هوش مصنوعی و توکن‌های API (ذخیره امن در دیتابیس)
           </h2>
+          {activeProfile?.config.supervisor?.mode === "local_instant_only" && (
+            <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-6 text-amber-950 sm:text-sm">
+              <p>
+                پروفایل «{activeProfile.name}» در حالت فقط محلی است. برای استفاده از SubQ، در پروفایل ناظر را فعال کنید،
+                حالت «ترکیبی SubQ API + موتور آنی محلی» را انتخاب کنید و پروفایل را ذخیره کنید.
+                {!aiStatus.subq.configured && " کلید API ناظر را در همین صفحه ثبت کنید."}
+              </p>
+              <button type="button" onClick={() => setTab("profiles")} className="font-semibold underline underline-offset-2">
+                رفتن به پروفایل‌های موتور
+              </button>
+            </div>
+          )}
           <AISettingsPanel key={`ai-${restoreEpoch}-${aiStatus.ai.apiKeyHint}-${aiStatus.subq.apiKeyHint}`} initial={aiStatus} />
         </section>
       )}

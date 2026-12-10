@@ -11,6 +11,7 @@ import {
 import {
   COMPANION_MARKERS,
   COMPAT_MARKERS,
+  CONTROL_PRODUCT_ALIASES,
   COUNTERFEIT_PHRASES,
   DEFECTIVE_PHRASES,
   GENERIC_WORDS,
@@ -26,6 +27,7 @@ import {
   scanBrands,
   scanClasses,
   scanFeatures,
+  shutterMotorType,
   type ClassHit,
 } from "./lexicon";
 import { isInternalOrDatabaseId, normalizeText, numberFromToken, readWordNumber, tokenize } from "./text";
@@ -189,6 +191,8 @@ const UNIT_MAP = new Map<string, string>();
 for (const [unit, words] of Object.entries(UNIT_SOURCE)) for (const w of words) UNIT_MAP.set(normalizeText(w), unit);
 
 const WORD_NUMBERS_FA_PERSIAN_RE = /^\d+(?:\.\d+)?$/;
+
+const SHUTTER_DESCRIPTION_WORDS = new Set(["موتور", "کرکره", "برقی", "motor", "roller", "shutter", "electric", "ساده", "وارداتی"]);
 
 function addAttr(attrs: Record<string, AttrValue[]>, key: string, value: AttrValue): void {
   const arr = (attrs[key] ??= []);
@@ -844,9 +848,26 @@ export function parseTitle(text: string | null | undefined, opts: ParseOptions =
   else if (companionStart >= 0) attrEnd = companionStart;
   const body = tokens.slice(0, attrEnd);
   const family = body.includes("ریموتگ") ? "remotag" : null;
-  const brandScan = scanBrands(family ? body : tokens);
+  const controlProduct = head && CONTROL_PRODUCT_ALIASES[head.cls];
+  const brandScan = scanBrands(family || controlProduct ? body : tokens);
   for (const k of brandScan.consumed) consumed.add(k);
   const attrs = extractAttrs(tokens, attrEnd, consumed);
+  if (controlProduct) {
+    const motorTypes = body.map(shutterMotorType);
+    const otherApplication = hits.find(({ cls, at }) => at < attrEnd && (cls === "camera" || cls === "notice_board"))?.cls;
+    if (otherApplication) {
+      addAttr(attrs, "control_application", otherApplication);
+    } else if (body.includes("کرکره") || body.includes("shutter") || motorTypes.includes("tubular")) {
+      addAttr(attrs, "control_application", "shutter");
+      body.forEach((token, i) => {
+        const motorType = motorTypes[i];
+        if (motorType) addAttr(attrs, "shutter_motor", motorType);
+        if (motorType || SHUTTER_DESCRIPTION_WORDS.has(token) || (token === "درجه" && ["یک", "1"].includes(body[i + 1]))) {
+          consumed.add(i);
+        }
+      });
+    }
+  }
   const accessControl = family != null || head?.cls === "access_control";
   const remote = head?.cls === "acc:remote";
   if (accessControl) addAccessControlModel(body, attrs, consumed);

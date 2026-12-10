@@ -1,0 +1,16 @@
+{
+  "target": "برد تیوبلار ساده وارداتی درجه یک مدل KTM",
+  "panels": [
+    { "prk": "ktm-tubular-board", "title": "مدار فرمان موتور توبلار کرکره برقی کی تی ام KTM", "sellers": 3 },
+    { "prk": "ktm-shutter-board", "title": "مدار فرمان موتور کرکره برقی کی تی ام", "sellers": 2 }
+  ],
+  "noise": [
+    { "prk": "notice-board", "title": "تابلو اعلانات پارسیان برد", "sellers": 9 },
+    { "prk": "h4p-camera-board", "title": "برد دوربین مداربسته H4P", "sellers": 8 },
+    { "prk": "generic-board", "title": "برد ساده", "sellers": 6 },
+    { "prk": "washer-board", "title": "برد ساده ماشین لباسشویی", "sellers": 4 },
+    { "prk": "traffic-board", "title": "برد ساده چراغ چشمک زن", "sellers": 3 },
+    { "prk": "toy-board", "title": "برد ساده اسباب بازی", "sellers": 4 },
+    { "prk": "heater-board", "title": "برد ساده بخاری", "sellers": 5 }
+  ]
+}

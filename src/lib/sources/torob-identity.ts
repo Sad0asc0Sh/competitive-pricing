@@ -1,7 +1,7 @@
 import { compareNamedFamilies, compareTitleDescriptors, familyNounExplained } from "@/lib/pricing/match/descriptors";
 import { areCompatibleConfirmedIdentities, evaluateTorobCandidate, type ProductMatchTarget, type ScoredCandidateResult } from "@/lib/pricing/matcher";
 import { conflictingPrimarySpec, relateCodes } from "@/lib/pricing/match/compare";
-import { areKnownBrandSetsCompatible, isAccessoryClass, PACK_WORDS, VARIANT_WORDS } from "@/lib/pricing/match/lexicon";
+import { areKnownBrandSetsCompatible, CONTROL_PRODUCT_ALIASES, isAccessoryClass, PACK_WORDS, VARIANT_WORDS } from "@/lib/pricing/match/lexicon";
 import { parseIdentityTitle, parseTitle, type ParsedTitle } from "@/lib/pricing/match/parse";
 import { normalizeText } from "@/lib/pricing/match/text";
 import type { RawOffer, SellerIdentityAssessment, TorobDataOrigin, TorobOfferIdentity, TorobPanelIdentityEvidence } from "@/lib/pricing/types";
@@ -207,11 +207,11 @@ export function assessDiscoveryEligibility(
 
   const targetCodes = targetTitle.codes.filter((c) => !c.inCompat);
   const cardCodes = card.codes.filter((c) => !c.inCompat);
+  const sharedModel = targetCodes.some((tc) =>
+    cardCodes.some((cc) => ["equal", "alias", "tail", "ext_seg", "stem"].includes(relateCodes(tc, cc))),
+  );
   if (targetCodes.length > 0 && cardCodes.length > 0) {
-    const hasCompatibleCode = targetCodes.some((tc) =>
-      cardCodes.some((cc) => ["equal", "alias", "tail", "ext_seg", "stem"].includes(relateCodes(tc, cc))),
-    );
-    if (!hasCompatibleCode) hardContradictions.push("کد مدل فنی غیرمرتبط");
+    if (!sharedModel) hardContradictions.push("کد مدل فنی غیرمرتبط");
   } else if (!targetCodes.length && cardCodes.length > 0 && (card.pack || ambiguousPack)) {
     hardContradictions.push("کارت دارای کد مدل و برچسب پک است در حالی که محصول هدف بی‌کد است");
   }
@@ -281,19 +281,22 @@ export function assessDiscoveryEligibility(
   }
 
   const sameClass = Boolean(targetTitle.head && card.head && targetTitle.head.cls === card.head.cls);
-  const missingHeadOnCard = Boolean(!card.head && (matchedTechnicalAttrs.length > 0 || sharedBrand || sharedDescriptors.length > 0));
+  const controlProduct = targetTitle.head && CONTROL_PRODUCT_ALIASES[targetTitle.head.cls];
+  const sharedDetails = sharedModel || matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0;
+  const brandAnchor = sharedBrand && (!controlProduct || !targetTitle.attrs.control_application?.length || sharedDetails);
+  const missingHeadOnCard = Boolean(!card.head && (sharedDetails || brandAnchor));
   const genericClassOnlyCard = Boolean(
     sameClass &&
+    !controlProduct &&
     !cardCodes.length &&
     descCmp.unmatchedCandHard.length === 0 &&
     (card.words.length <= 1 || matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0 || sharedBrand),
   );
   const hasOverlap =
-    matchedTechnicalAttrs.length > 0 ||
-    sharedBrand ||
-    sharedDescriptors.length > 0 ||
+    sharedDetails ||
+    brandAnchor ||
     genericClassOnlyCard ||
-    Boolean(opts?.fromSimilarOrKnown && (sameClass || missingHeadOnCard));
+    Boolean(opts?.fromSimilarOrKnown && !controlProduct && sameClass);
 
   const alienRejectedCodeOnCodeless = Boolean(
     !opts?.fromSimilarOrKnown &&
@@ -306,8 +309,8 @@ export function assessDiscoveryEligibility(
     !opts?.fromSimilarOrKnown &&
     result.rejected &&
     !ambiguousPack &&
-    !sharedBrand &&
-    !sharedDescriptors.length &&
+    !brandAnchor &&
+    !sharedDetails &&
     (result.rawScore ?? result.score) < 28,
   );
   const eligible =
@@ -318,7 +321,7 @@ export function assessDiscoveryEligibility(
   const probe = Boolean(
     eligible &&
     result.rejected &&
-    (ambiguousPack || genericClassOnlyCard || matchedTechnicalAttrs.length > 0 || sharedBrand || sharedDescriptors.length > 0),
+    (ambiguousPack || genericClassOnlyCard || sharedDetails || brandAnchor),
   );
 
   return {

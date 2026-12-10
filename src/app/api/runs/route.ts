@@ -1,9 +1,7 @@
-import { db } from "@/db";
-import { priceRuns } from "@/db/schema";
 import { requireAdminAuth } from "@/lib/auth";
 import type { RawOffer } from "@/lib/pricing/types";
+import { listRunsWithDecisionCounts } from "@/lib/services/run-history";
 import { runPricing, type RunOptions } from "@/lib/services/runner";
-import { desc } from "drizzle-orm";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +12,7 @@ export async function GET(req: Request) {
   if (denied) return denied;
 
   try {
-    const rows = await db.select().from(priceRuns).orderBy(desc(priceRuns.startedAt)).limit(50);
+    const rows = await listRunsWithDecisionCounts();
     return NextResponse.json(rows);
   } catch (e) {
     return NextResponse.json(

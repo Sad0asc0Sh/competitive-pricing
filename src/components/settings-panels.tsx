@@ -509,6 +509,11 @@ export function ProfileEditor({ profiles }: { profiles: PricingProfile[] }) {
                         <option value="subq_api_only">فقط SubQ SystemOne API (/v1/systemone)</option>
                         <option value="local_instant_only">فقط موتور آنی محلی (بدون تاخیر شبکه)</option>
                       </select>
+                      {cfg.supervisor.mode === "local_instant_only" && (
+                        <p className="mt-1 text-xs leading-5 text-amber-800">
+                          برای استفاده از SubQ، ناظر را فعال کنید، حالت ترکیبی را انتخاب کنید و پروفایل را ذخیره کنید.
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="label">مدل SubQ (model)</label>

@@ -120,6 +120,7 @@ for (const [unit, words] of Object.entries(UNIT_SOURCE))
     for (const w of words)
         UNIT_MAP.set((0, text_1.normalizeText)(w), unit);
 const WORD_NUMBERS_FA_PERSIAN_RE = /^\d+(?:\.\d+)?$/;
+const SHUTTER_DESCRIPTION_WORDS = new Set(["موتور", "کرکره", "برقی", "motor", "roller", "shutter", "electric", "ساده", "وارداتی"]);
 function addAttr(attrs, key, value) {
     const arr = (attrs[key] ??= []);
     if (!arr.includes(value))
@@ -771,10 +772,29 @@ function parseTitle(text, opts = {}) {
         attrEnd = companionStart;
     const body = tokens.slice(0, attrEnd);
     const family = body.includes("ریموتگ") ? "remotag" : null;
-    const brandScan = (0, lexicon_1.scanBrands)(family ? body : tokens);
+    const controlProduct = head && lexicon_1.CONTROL_PRODUCT_ALIASES[head.cls];
+    const brandScan = (0, lexicon_1.scanBrands)(family || controlProduct ? body : tokens);
     for (const k of brandScan.consumed)
         consumed.add(k);
     const attrs = extractAttrs(tokens, attrEnd, consumed);
+    if (controlProduct) {
+        const motorTypes = body.map(lexicon_1.shutterMotorType);
+        const otherApplication = hits.find(({ cls, at }) => at < attrEnd && (cls === "camera" || cls === "notice_board"))?.cls;
+        if (otherApplication) {
+            addAttr(attrs, "control_application", otherApplication);
+        }
+        else if (body.includes("کرکره") || body.includes("shutter") || motorTypes.includes("tubular")) {
+            addAttr(attrs, "control_application", "shutter");
+            body.forEach((token, i) => {
+                const motorType = motorTypes[i];
+                if (motorType)
+                    addAttr(attrs, "shutter_motor", motorType);
+                if (motorType || SHUTTER_DESCRIPTION_WORDS.has(token) || (token === "درجه" && ["یک", "1"].includes(body[i + 1]))) {
+                    consumed.add(i);
+                }
+            });
+        }
+    }
     const accessControl = family != null || head?.cls === "access_control";
     const remote = head?.cls === "acc:remote";
     if (accessControl)
