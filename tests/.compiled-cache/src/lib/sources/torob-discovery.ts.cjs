@@ -342,8 +342,12 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         meta?.retrievalOrigin === "similar_products" ||
         meta?.retrievalOrigin === "known_prk" ||
         meta?.retrievalOrigin === "hybrid_index";
-    const assessed = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result, { fromSimilarOrKnown });
-    const veto = (0, torob_identity_1.panelIdentityVeto)(target, targetTitle, result, assessed);
+    const hint = knownPrkHints?.get(result.candidate.prk);
+    const resultForEligibility = meta && result.titleState !== "present" && hint?.title
+        ? (0, matcher_1.evaluateTorobCandidate)(target, { ...result.candidate, titleFa: hint.title })
+        : result;
+    const assessed = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, resultForEligibility, { fromSimilarOrKnown });
+    const veto = (0, torob_identity_1.panelIdentityVeto)(target, targetTitle, resultForEligibility, assessed);
     const eligibility = assessed.eligible && veto
         ? { ...assessed, eligible: false, probe: false, hardContradictions: [veto], reason: veto }
         : assessed;
@@ -354,7 +358,6 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
     const highAlignment = isHighAlignmentReviewCandidate(target, result, eligibility, meta);
     let score = 0;
     if (knownPrkSet.has(result.candidate.prk)) {
-        const hint = knownPrkHints?.get(result.candidate.prk);
         if (hint && hint.identityStatus === "MATCH_CONFIRMED" && (hint.externalCompetitorCount ?? 0) >= 2) {
             score += 150;
         }
@@ -1330,6 +1333,16 @@ async function resolveTorobSource(options) {
         if (searchFailure)
             return searchFailure;
     }
+    const isDirectOrAdminConfirmed = (prk) => {
+        const hint = knownPrkHints.get(prk);
+        return prk === options.prk ||
+            (options.confirmation?.origin === "admin_review" && options.confirmation.prk === prk) ||
+            (hint != null && "adminConfirmed" in hint && hint.adminConfirmed === true);
+    };
+    const blockedByKnownPrkHint = (prk) => {
+        const status = knownPrkHints.get(prk)?.identityStatus?.toUpperCase();
+        return (status === "CONFIRMED_INCOMPATIBLE" || status === "IDENTITY_MISMATCH") && !isDirectOrAdminConfirmed(prk);
+    };
     const buildInspectionOrder = (detailCapOverride) => {
         if (directLookup && options.prk) {
             return {
@@ -1339,8 +1352,11 @@ async function resolveTorobSource(options) {
         }
         const scored = ranked
             .flatMap((result) => {
-            const rank = inspectionRanks.get(result.candidate.prk);
-            return !inspectedPrks.has(result.candidate.prk) && rank?.eligibility.eligible ? [{ result, ...rank }] : [];
+            const { prk } = result.candidate;
+            if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
+                return [];
+            const rank = inspectionRanks.get(prk);
+            return rank?.eligibility.eligible ? [{ result, ...rank }] : [];
         })
             .sort((a, b) => b.priority - a.priority);
         const picked = new Set();
@@ -1375,9 +1391,13 @@ async function resolveTorobSource(options) {
         for (const prk of knownPrkSet) {
             if (knownAlreadyInspected + knownAdded >= preferenceSlotCap)
                 break;
-            if (inspectedPrks.has(prk))
+            if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
                 continue;
-            const known = candidates.get(prk)?.card ?? { prk, titleFa: knownPrkHints.get(prk)?.title ?? "", detailsUrl: options.detailsUrl };
+            const current = candidates.get(prk)?.card;
+            const hintTitle = knownPrkHints.get(prk)?.title ?? "";
+            if (!current && !(0, text_1.normalizeText)(hintTitle) && !isDirectOrAdminConfirmed(prk))
+                continue;
+            const known = current ?? { prk, titleFa: hintTitle, detailsUrl: options.detailsUrl };
             if (canInspect(known) && addCard(known, false))
                 knownAdded++;
         }
@@ -1428,7 +1448,7 @@ async function resolveTorobSource(options) {
             hasHighPriorityLeft: (doneSet) => [...highPriorityPrks].some((prk) => !doneSet.has(prk)),
         };
     };
-    const eligibleInSearch = ranked.filter(({ candidate }) => inspectionRanks.get(candidate.prk)?.eligibility.eligible);
+    const eligibleInSearch = ranked.filter(({ candidate: { prk } }) => !blockedByKnownPrkHint(prk) && inspectionRanks.get(prk)?.eligibility.eligible);
     const confirmedSearchCount = eligibleInSearch.filter((r) => r.status === "MATCH_CONFIRMED").length;
     const reserveDetailCount = (!directLookup &&
         options.similar &&

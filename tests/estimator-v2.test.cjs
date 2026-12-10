@@ -207,6 +207,31 @@ test('V5. ورودی خالی/تک‌پیشنهاد/بدون تاریخ و تا�
   assert.ok(Number.isFinite(r.sigma) && Number.isFinite(r.driftPerDay))
 })
 
+test('V6. dispersed three-seller market uses the median and retains the two higher offers', () => {
+  const offers = [mkOffer('a', 1900000, 59), mkOffer('b', 2400000, 45), mkOffer('c', 2992500, 3)]
+  const r = assessValidity(offers, now, vopts)
+  assert.equal(r.ref, 2400000)
+  assert.equal(r.anchorPrice, 2400000)
+  assert.equal(r.sigma, 0.08)
+  assert.equal(offers[1].included, true)
+  assert.equal(offers[2].included, true)
+})
+
+test('V7. two isolated offers use the median with the prior dispersion', () => {
+  const r = assessValidity([mkOffer('a', 1900000, 59), mkOffer('b', 2992500, 3)], now, vopts)
+  assert.equal(r.ref, 2446250)
+  assert.equal(r.sigma, 0.025)
+})
+
+test('V8. a two-offer modal cluster keeps the modal reference and prior dispersion', () => {
+  const offers = [mkOffer('a', 2480000, 0.2), mkOffer('b', 2500000, 0.2), mkOffer('bait', 1500000, 0.3)]
+  const r = assessValidity(offers, now, vopts)
+  assert.equal(r.ref, 2490000)
+  assert.equal(r.sigma, 0.025)
+  assert.equal(r.anchorPrice, 2480000)
+  assert.equal(offers[2].included, false)
+})
+
 // ---------------------------------------------------------------------------------------------
 // ۵) تحلیل پایداری تصمیم (robustness)
 // ---------------------------------------------------------------------------------------------

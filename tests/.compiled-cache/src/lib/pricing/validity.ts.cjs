@@ -43,14 +43,16 @@ const logit = (p) => {
     const cp = clamp(p, 1e-6, 1 - 1e-6);
     return Math.log(cp / (1 - cp));
 };
-function robustSigma(depths, P) {
+function robustSigma(depths, P, dispersed) {
     // MAD روی عمق‌های نزدیک بدنه (±۱۲٪) تا آلودگی پراکندگی را باد نکند
-    const near = depths.filter((d) => Number.isFinite(d) && Math.abs(d) <= 0.12);
-    if (near.length < 3)
+    const finiteDepths = depths.filter(Number.isFinite);
+    const near = finiteDepths.filter((d) => Math.abs(d) <= 0.12);
+    const sample = dispersed && near.length < 3 ? finiteDepths : near;
+    if (sample.length < 3)
         return clamp(P.sigmaPrior, P.sigmaMin, P.sigmaMax);
-    const m = (0, stats_1.median)(near);
-    const madVal = (0, stats_1.median)(near.map((d) => Math.abs(d - m))) * 1.4826;
-    const n = near.length;
+    const m = (0, stats_1.median)(sample);
+    const madVal = (0, stats_1.median)(sample.map((d) => Math.abs(d - m))) * 1.4826;
+    const n = sample.length;
     const priorW = Math.max(0, Number.isFinite(P.sigmaPriorWeight) ? P.sigmaPriorWeight : 4);
     const denom = Math.max(1e-6, n + priorW);
     const blended = Math.sqrt((n * madVal * madVal + priorW * P.sigmaPrior * P.sigmaPrior) / denom);
@@ -145,11 +147,17 @@ function assessValidity(offers, now, opts) {
         return Math.max(0.1, Math.pow(0.5, a / 3)) * (o.shopScore != null && o.shopScore >= 4.5 ? 1.15 : 1);
     };
     const forBody = live.map((o) => ({ ...o, weight: tmpWeight(o) }));
-    const ref = live.length === 1 ? live[0].price : (0, aggregate_1.computeModalConsensusPrice)(forBody, P.bodyModalRadiusPct);
-    if (ref == null || !(ref > 0))
+    const modalRef = (0, aggregate_1.computeModalConsensusPrice)(forBody, P.bodyModalRadiusPct);
+    if (modalRef == null || !(modalRef > 0))
         return empty;
+    const modalRadius = Math.max(0.5, P.bodyModalRadiusPct) / 100;
+    const modalMin = modalRef * (1 - modalRadius);
+    const modalMax = modalRef * (1 + modalRadius);
+    const clusterCount = live.filter(({ price }) => price >= modalMin && price <= modalMax).length;
+    const dispersed = live.length >= 2 && clusterCount < 2;
+    const ref = dispersed ? (0, stats_1.median)(live.map((o) => o.price)) : modalRef;
     const depths = live.map((o) => Math.log(ref / o.price)); // مثبت = زیر بدنه
-    const sigma = live.length >= 3 ? robustSigma(depths, P) : clamp(P.sigmaPrior, P.sigmaMin, P.sigmaMax);
+    const sigma = robustSigma(depths, P, dispersed);
     // ---- رانش
     const driftRows = live
         .map((o, i) => ({ age: ageOf(o), depth: -depths[i], w: tmpWeight(o) }))

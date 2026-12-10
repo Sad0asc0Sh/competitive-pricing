@@ -412,7 +412,12 @@ test('a cached codeless id is a discovery hint and duplicate confirmed sellers c
     },
   })
   t.after(fake.restore)
-  const source = await fetchViaTorobMcpServer({ ...opts, ...remoteTarget, cachedPrk: bazarCard.prk })
+  const source = await fetchViaTorobMcpServer({
+    ...opts,
+    ...remoteTarget,
+    cachedPrk: bazarCard.prk,
+    knownPrkHints: [{ prk: bazarCard.prk, title: bazarCard.name_fa }],
+  })
   assert.ok(fake.calls.some(({ name }) => name === 'search_products'))
   assert.deepEqual(new Set(source.meta.mergedPanelPrks), new Set([bazarCard.prk, jahanCard.prk]))
   assert.equal(source.offers.filter(({ shopName }) => shopName === 'بازار قفل').length, 1)

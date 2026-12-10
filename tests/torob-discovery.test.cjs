@@ -215,6 +215,7 @@ test('a PRK without a search title stays out of review and SubQ if the details l
   t.after(fake.restore)
   const { torob } = await fetchViaTorobMcpServer({
     mcpUrl: 'http://ktm-fixture.invalid/mcp', productName: ktm.target, prk, now: NOW,
+    knownPrkHints: [{ prk, title: 'برد دوربین مداربسته KTM', identityStatus: 'confirmed_incompatible' }],
     matchConfig: { subqSupervisor: { ...DEFAULT_PROFILE_CONFIG.supervisor, enabled: true, mode: 'hybrid_subq_and_local' } },
   })
   assert.deepEqual(fake.calls.map(({ name }) => name), ['product_details'])
@@ -545,7 +546,7 @@ test('17. Single confirmed card does NOT stop discovery of additional fragmented
   assert.equal(res.offers.filter((o) => o.torobIdentity.status === 'MATCH_CONFIRMED').length, 2)
 })
 
-test('19. Previously known PRKs remain discoverable even if omitted from search results', async (t) => {
+test('19. Previously known PRKs with compatible titles remain discoverable when omitted from search results', async (t) => {
   const fake = makeMcpHarness({
     searchFn: () => [CARD_A],
     detailsMap: {
@@ -558,9 +559,54 @@ test('19. Previously known PRKs remain discoverable even if omitted from search 
     mcpUrl: 'http://fixture.invalid/mcp',
     ...TARGET,
     knownPrks: [CARD_C.prk],
+    knownPrkHints: [{ prk: CARD_C.prk, title: CARD_C.name_fa }],
     now: NOW,
   })
   assert.ok(res.offers.some((o) => o.shopName === 'ولتاتک' && o.torobIdentity.status === 'MATCH_CONFIRMED'))
+})
+
+test('Untitled known PRKs absent from search leave detail slots for a fresh match and an admin-confirmed PRK', async (t) => {
+  const fake = makeMcpHarness({
+    searchFn: () => [CARD_A],
+    detailsMap: {
+      [CARD_A.prk]: cardPayload(CARD_A),
+      [CARD_C.prk]: cardPayload(CARD_D_VERIFIED, CARD_C.prk),
+    },
+  })
+  t.after(fake.restore)
+
+  await fetchViaTorobMcpServer({
+    mcpUrl: 'http://fixture.invalid/mcp',
+    ...TARGET,
+    knownPrks: ['stale-untitled', CARD_C.prk],
+    knownPrkHints: [{ prk: CARD_C.prk, adminConfirmed: true, identityStatus: 'confirmed_incompatible' }],
+    budgets: { maxDetails: 2 },
+    now: NOW,
+  })
+  assert.deepEqual(fake.calls.filter(({ name }) => name === 'product_details').map(({ args }) => args.prk).sort(), [CARD_A.prk, CARD_C.prk].sort())
+})
+
+test('Cached incompatibility and conflicting hint titles block detail requests', async (t) => {
+  const incompatible = { ...CARD_A, prk: 'cached-incompatible' }
+  const conflictingTitle = CARD_A.name_fa.replace('315', '433')
+  const fake = makeMcpHarness({
+    searchFn: () => [incompatible, { prk: 'untitled-search-card', shop_count: 1 }, CARD_A],
+    detailsMap: { [CARD_A.prk]: cardPayload(CARD_A) },
+  })
+  t.after(fake.restore)
+
+  await fetchViaTorobMcpServer({
+    mcpUrl: 'http://fixture.invalid/mcp',
+    ...TARGET,
+    knownPrkHints: [
+      { prk: incompatible.prk, identityStatus: 'confirmed_incompatible' },
+      { prk: 'cached-mismatch', identityStatus: 'IDENTITY_MISMATCH', title: CARD_A.name_fa },
+      { prk: 'cached-conflicting-title', title: conflictingTitle },
+      { prk: 'untitled-search-card', title: conflictingTitle },
+    ],
+    now: NOW,
+  })
+  assert.deepEqual(fake.calls.filter(({ name }) => name === 'product_details').map(({ args }) => args.prk), [CARD_A.prk])
 })
 
 test('20. Large result sets (200+ unique cards) stay bounded and complete quickly', async (t) => {
