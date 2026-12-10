@@ -148,10 +148,28 @@ function decomposeTargetProduct(productName, sku) {
 function tokenBagKey(normalized) {
     return normalized.split(" ").filter(Boolean).sort().join(" ");
 }
-const GENERIC_QUERY_QUALIFIERS = new Set(["ساده", "وارداتی", "درجه", "معمولی"]);
+const GENERIC_QUERY_QUALIFIERS = new Set(["ساده", "وارداتی", "درجه", "معمولی", "صنعتی", "متغیر", "طرح"]);
+function isLowSignalQualifier(word, productClass) {
+    return GENERIC_QUERY_QUALIFIERS.has(word) || Object.hasOwn(text_1.NUMBER_WORDS, word) ||
+        (productClass === "acc:remote" && word === "میت");
+}
+function isSearchModelCode({ canon, inCompat }) {
+    return !inCompat && (canon.length >= 5 || (canon.length >= 3 && /[a-z]/i.test(canon) && /\d/.test(canon)));
+}
 function hasSearchEvidence(title) {
-    return Boolean(title.family || title.brands.length || title.codes.some(({ inCompat }) => !inCompat) ||
-        Object.keys(title.attrs).length || title.words.some((word) => !GENERIC_QUERY_QUALIFIERS.has(word) && (0, descriptors_1.classifyDescriptorToken)(word, title.head?.cls).group !== "marketing"));
+    if (title.tokens.some((token, index) => {
+        if (token !== "طرح")
+            return false;
+        const next = title.tokens[index + 1];
+        return !next || next === "طرح" || /^\d+(?:\.\d+)?$/.test(next);
+    }))
+        return false;
+    if (title.family || title.brands.length || title.codes.some(isSearchModelCode) ||
+        Object.keys(title.attrs).length || title.designFamily)
+        return true;
+    if (title.head?.cls === "acc:receiver" && title.hits.some(({ cls, at }) => cls === "relay" && (0, text_1.numberFromToken)(title.tokens[at - 1]) != null))
+        return true;
+    return title.words.some((word) => !isLowSignalQualifier(word, title.head?.cls) && (0, descriptors_1.classifyDescriptorToken)(word, title.head?.cls).group !== "marketing");
 }
 function buildSearchQueryPlan(productName, sku) {
     const profile = decomposeTargetProduct(productName, sku);
@@ -174,8 +192,11 @@ function buildSearchQueryPlan(productName, sku) {
     const brand = brands[0];
     const brandFa = brandAliases.fa && brandAliases.fa !== brand ? brandAliases.fa : undefined;
     const brandEn = brandAliases.en ?? brand;
-    const rawCode = parsed.codes.filter((item) => !item.inCompat && item.canon.length >= 5)
-        .sort((a, b) => b.canon.length - a.canon.length)[0];
+    const titleCodes = (0, parse_1.parseTitle)(coreName).codes.filter(isSearchModelCode);
+    const rawCodeFromTitle = titleCodes.length > 0;
+    const searchCodes = rawCodeFromTitle && titleCodes.every(({ canon }) => canon.length < 5)
+        ? titleCodes : parsed.codes.filter(isSearchModelCode);
+    const rawCode = searchCodes.sort((a, b) => b.canon.length - a.canon.length)[0];
     add(coreName || productName, "exact", "fast", 100, true);
     const aliases = profile.productClass ? lexicon_1.CONTROL_PRODUCT_ALIASES[profile.productClass] : undefined;
     if (aliases) {
@@ -188,8 +209,12 @@ function buildSearchQueryPlan(productName, sku) {
             const motor = motorAliases?.find((alias) => parsed.tokens.includes(alias)) ?? motorAliases?.[0];
             add([...headTokens, motor ?? "کرکره برقی", label].filter(Boolean).join(" "), "technical", "fast", 96);
             add([alternative, "موتور", alternateLabel ? undefined : motor, "کرکره برقی", alternateLabel].filter(Boolean).join(" "), "alternative_wording", "fast", 94);
+            if (motor && brandEn)
+                add([alternative, motor, brandEn].join(" "), "alternative_wording", "fast", 93);
             if (motorAliases) {
                 for (const spelling of motorAliases.filter((alias) => alias !== motor && /[\u0600-\u06ff]/u.test(alias))) {
+                    if (brandEn)
+                        add([alternative, spelling, brandEn].join(" "), "alternative_wording", "expand", 85);
                     add([alternative, "موتور", spelling, "کرکره برقی", alternateLabel].filter(Boolean).join(" "), "alternative_wording", "expand", 83);
                 }
             }
@@ -201,23 +226,31 @@ function buildSearchQueryPlan(productName, sku) {
             add([alternative, ...specs, alternateLabel].filter(Boolean).join(" "), "alternative_wording", "fast", 94);
         }
     }
-    const rawCodeFromTitle = (0, parse_1.parseTitle)(coreName).codes.some((item) => !item.inCompat && item.canon.length >= 5);
     if (rawCode) {
         const original = productName.split(/[\s،,;()[\]]+/)
             .find((word) => (0, text_1.normalizeText)(word).replace(/[^0-9a-z]/g, "").toUpperCase() === rawCode.canon) ?? rawCode.raw;
-        add(original, "model_code", "fast", 95);
-        if (brand && !original.toLowerCase().startsWith(brand)) {
-            add(`${brand} ${original}`, "brand", "fast", 90);
+        if (rawCode.canon.length < 5) {
+            const context = brandEn ?? descriptors.find((word) => !isLowSignalQualifier(word, profile.productClass));
+            if (context)
+                add([...headTokens, context, original].join(" "), "model_code", "fast", 95);
+            if (headTokens.length)
+                add([...headTokens, original].join(" "), "model_code", "fast", 92);
         }
-        const stripped = stripLeadingBrandPrefix(rawCode);
-        if (stripped) {
-            add(brandFa ? `${brandFa} ${stripped}` : brand ? `${brand} ${stripped}` : stripped, "model_code", "expand", 84);
-            add(stripped, "model_code", "expand", 80);
+        else {
+            add(original, "model_code", "fast", 95);
+            if (brand && !original.toLowerCase().startsWith(brand)) {
+                add(`${brand} ${original}`, "brand", "fast", 90);
+            }
+            const stripped = stripLeadingBrandPrefix(rawCode);
+            if (stripped) {
+                add(brandFa ? `${brandFa} ${stripped}` : brand ? `${brand} ${stripped}` : stripped, "model_code", "expand", 84);
+                add(stripped, "model_code", "expand", 80);
+            }
+            if (brandFa)
+                add(`${brandFa} ${original}`, "alternative_wording", "expand", 78);
+            if (headTokens.length)
+                add([...headTokens, brandFa ?? brandEn, original].filter(Boolean).join(" "), "alternative_wording", "expand", 75);
         }
-        if (brandFa)
-            add(`${brandFa} ${original}`, "alternative_wording", "expand", 78);
-        if (headTokens.length)
-            add([...headTokens, brandFa ?? brandEn, original].filter(Boolean).join(" "), "alternative_wording", "expand", 75);
         if (rawCodeFromTitle)
             return plan;
     }
@@ -258,12 +291,13 @@ function buildSearchQueryPlan(productName, sku) {
             const colorWords = classified.filter((d) => d.group === "color").map((d) => d.token);
             const marketingWords = classified.filter((d) => d.group === "marketing").map((d) => d.token);
             const softStyleWords = classified.filter((d) => ["cosmetic_style", "shape", "material"].includes(d.group)).map((d) => d.token);
-            const functionalDescriptors = words.filter((w) => w !== styleToken && !marketingWords.includes(w) && !colorWords.includes(w) && !softStyleWords.includes(w));
+            const functionalDescriptors = words.filter((w) => w !== styleToken && !isLowSignalQualifier(w, "acc:remote") &&
+                !marketingWords.includes(w) && !colorWords.includes(w) && !softStyleWords.includes(w));
             const primaryDesc = functionalDescriptors[0] ?? colorWords[0] ?? softStyleWords[0] ?? words[0];
             const secondaryDesc = functionalDescriptors[1] ?? (functionalDescriptors[0] ? colorWords[0] ?? softStyleWords[0] : colorWords[1] ?? softStyleWords[1]);
             const pairedDesc = functionalDescriptors.slice(0, 2).join(" ");
             // فقط وقتی واژهٔ اصلی توصیف طرح/مدل واقعی است (نه صفت تبلیغاتی مثل «لوکس» یا رنگ/جنس) عبارت «طرح ...» بساز.
-            const designCandidate = functionalDescriptors.find((w) => w !== "لرن" && w !== "دیواری");
+            const designCandidate = functionalDescriptors.find((w) => w !== "لرن" && w !== "دیواری" && !w.startsWith("طرح "));
             const altStyle = parsed.designStyle ?? (designCandidate ? `طرح ${designCandidate}` : undefined);
             const colorDesc = colorWords[0];
             const marketingDesc = marketingWords[0];
@@ -306,10 +340,10 @@ function buildSearchQueryPlan(productName, sku) {
             // Phase 2 expansion queries: catch brandless consolidated cards, «طرح <style>», learn-code synonyms, Persian brands, and frequency units.
             if (primaryDesc && rf) {
                 add([...head, hasBt ? "بلوتوثی" : undefined, primaryDesc, rf].filter(Boolean).join(" "), "technical", "expand", 89);
-                if (altStyle) {
-                    add([...head, hasBt ? "بلوتوثی" : undefined, secondaryDesc && secondaryDesc !== styleToken ? secondaryDesc : undefined, altStyle, rf].filter(Boolean).join(" "), "alternative_wording", "expand", 87);
-                    add([...head, altStyle, rf].filter(Boolean).join(" "), "alternative_wording", "expand", 80);
-                }
+            }
+            if (altStyle && rf) {
+                add([...head, hasBt ? "بلوتوثی" : undefined, secondaryDesc && secondaryDesc !== styleToken ? secondaryDesc : undefined, altStyle, rf].filter(Boolean).join(" "), "alternative_wording", "expand", 87);
+                add([...head, altStyle, rf].filter(Boolean).join(" "), "alternative_wording", "expand", 80);
             }
             if (functionalDescriptors.includes("لرن") && rf) {
                 add([...head, "کد لرن", rf].join(" "), "alternative_wording", "expand", 88);
@@ -473,7 +507,7 @@ function extractVocabularyExpansions(profile, observedTitles, suggestedQueries, 
             add([...head, profile.descriptors[0], freqSpec.alternatives[0], profile.brands[0]].filter(Boolean).join(" "), "vocabulary_expansion", 75);
         }
         for (const w of parsed.descriptorWords ?? parsed.words) {
-            if (targetDescWords.has(w))
+            if (targetDescWords.has(w) || isLowSignalQualifier(w, profile.productClass))
                 continue;
             const cls = (0, descriptors_1.classifyDescriptorToken)(w, profile.productClass, descriptorPolicy);
             if (["cosmetic_style", "material", "shape", "color", "marketing", "unknown"].includes(cls.group)) {

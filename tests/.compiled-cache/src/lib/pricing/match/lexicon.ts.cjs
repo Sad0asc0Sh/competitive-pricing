@@ -189,20 +189,25 @@ function areKnownBrandSetsCompatible(a, b) {
     return !a.length || !b.length ||
         (a.every((id) => areBrandSetsCompatible([id], b)) && b.every((id) => areBrandSetsCompatible([id], a)));
 }
-/** اسکن برندهای صریح در توکن‌ها؛ شاخص توکن‌های مصرف‌شده را هم برمی‌گرداند */
+/** اسکن برندهای صریح و ثبت نام‌های تجاری که در عبارت «طرح ...» آمده‌اند */
 function scanBrands(tokens) {
     const ids = new Set();
     const consumed = new Set();
+    const designAliasLengths = new Map();
     const hasRemoteContext = tokens.some((token) => ["ریموتگ", "ریموت", "جک", "کرکره", "ایفون", "remote"].includes(token) || shutterMotorType(token) === "tubular");
     for (let i = 0; i < tokens.length; i++) {
         const bucket = BRAND_INDEX.get(tokens[i]);
         if (!bucket)
             continue;
+        const isDesign = tokens[i - 1] === "طرح";
         for (const cand of bucket) {
-            if (cand.id === "beta" && !hasRemoteContext && !["برند", "brand"].includes(tokens[i - 1]))
+            if (cand.id === "beta" && !isDesign && !hasRemoteContext && !["برند", "brand"].includes(tokens[i - 1]))
                 continue;
             if (cand.tokens.every((t, k) => tokens[i + k] === t)) {
-                ids.add(cand.id);
+                if (isDesign)
+                    designAliasLengths.set(i, cand.tokens.length);
+                else
+                    ids.add(cand.id);
                 for (let k = 0; k < cand.tokens.length; k++)
                     consumed.add(i + k);
                 i += cand.tokens.length - 1;
@@ -210,7 +215,7 @@ function scanBrands(tokens) {
             }
         }
     }
-    return { ids: [...ids], consumed };
+    return { ids: [...ids], consumed, designAliasLengths };
 }
 /** A catalog brand field may name a manufacturer outside the alias dictionary. */
 function catalogBrandIds(value, expected = []) {
@@ -732,7 +737,7 @@ exports.DEFECTIVE_PHRASES = phraseSet([
 ]);
 /** واژه‌های توقف/بی‌اثر (هیچ اطلاعات هویتی ندارند) */
 exports.STOPWORDS = new Set([
-    "و", "یا", "در", "به", "از", "با", "تا", "برای", "که", "این", "آن", "را", "هم", "یک", "دارای", "بدون", "مدل", "کد", "برند", "نوع",
+    "و", "یا", "در", "به", "از", "با", "تا", "برای", "که", "این", "آن", "را", "هم", "یک", "دارای", "بدون", "مدل", "کد", "برند", "نوع", "طرح",
     "مشخصات", "قیمت", "خرید", "فروش", "فروشگاه", "ارسال", "فوری", "رایگان", "موجود", "پیش", "تحویل", "همراه", "بهمراه",
     "اصلی", "اصل", "اورجینال", "اصالت", "سلامت", "فیزیکی", "جدید", "جدیدترین", "نسخه", "نو", "اکبند", "پلمپ", "گارانتی", "ضمانت", "تضمینی",
     "شرکتی", "رسمی", "ماهه", "ساله", "سال", "ماه", "کیفیت", "عالی", "ظرفیت", "رزولوشن", "فرکانس", "طول", "اندازه", "سایز", "کد", "مناسب", "ویژه", "مخصوص", "جهت", "سازگار",

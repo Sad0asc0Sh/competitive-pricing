@@ -7,7 +7,7 @@ const fixture = require('./fixtures/torob-discovery-regression.json')
 const ktm = require('./fixtures/torob-ktm-board.json')
 
 const { evaluateTorobCandidate } = loadTsModule('src/lib/pricing/matcher.ts')
-const { parseTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
+const { parseIdentityTitle, parseTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
 const { runPricingPipeline } = loadTsModule('src/lib/pricing/engine.ts')
 const { DEFAULT_PROFILE_CONFIG } = loadTsModule('src/lib/pricing/types.ts')
 const { fetchViaTorobMcpServer } = loadTsModule('src/lib/sources/torob-mcp-client.ts')
@@ -117,6 +117,7 @@ test('KTM query plan anchors the board and transliterations to the manufacturer'
   assert.ok(plan.some(({ query, phase }) => query === ktm.panels[1].title && phase === 'fast'))
   assert.ok(plan.some(({ query }) => query.includes('توبلار')))
   assert.ok(plan.some(({ query }) => query.includes('توبولار')))
+  assert.ok(plan.some(({ query }) => query === 'مدار فرمان توبلار ktm'))
   assert.ok(!plan.some(({ query }) => query === 'برد ساده'))
   assert.deepEqual(buildSearchQueryPlan('برد ساده'), [])
 
@@ -162,7 +163,8 @@ test('KTM discovery spends detail requests only on the two matching panels', asy
   const toCard = ({ prk, title, sellers }) => ({ prk, name_fa: title, shop_count: sellers, price_toman: 600000 })
   const fake = makeMcpHarness({
     searchFn: ({ query }) => {
-      if (query === ktm.target) return [primary, ...searchNoise].map(toCard)
+      if (query === ktm.target) return searchNoise.map(toCard)
+      if (query === 'مدار فرمان توبلار ktm') return [toCard(primary)]
       if (query === secondary.title) return [toCard(secondary)]
       if (query === 'برد ساده') return broadNoise.map(toCard)
       return []
@@ -184,6 +186,7 @@ test('KTM discovery spends detail requests only on the two matching panels', asy
   })
   const found = ktm.panels.map(({ prk }) => prk).sort()
   assert.ok(fake.calls.some(({ name, args }) => name === 'search_products' && args.query === secondary.title))
+  assert.ok(fake.calls.some(({ name, args }) => name === 'search_products' && args.query === 'مدار فرمان توبلار ktm'))
   assert.ok(!fake.calls.some(({ name, args }) => name === 'search_products' && args.query === 'برد ساده'))
   assert.deepEqual(fake.calls.filter(({ name }) => name === 'product_details').map(({ args }) => args.prk).sort(), found)
   assert.deepEqual([...torob.selectedPanelPrks].sort(), found)
@@ -250,6 +253,57 @@ test('0b. contextual طرح interpretation separates design style from counterfe
   const cardCEval = evaluateTorobCandidate(TARGET, { prk: 'c', titleFa: CARD_C.name_fa, priceToman: CARD_C.price_toman })
   assert.equal(cardCEval.status, 'REVIEW_REQUIRED')
   assert.notEqual(cardCEval.status, 'IDENTITY_MISMATCH')
+})
+
+test('design aliases stay in طرح phrases while the manufacturer anchors the query plan', () => {
+  const productName = 'ریموت بلوتوثی طرح بتا 433MHz برند HSP'
+  const parsed = parseTitle(productName)
+  assert.deepEqual(parsed.brands, ['hsp'])
+  assert.equal(parsed.counterfeit, null)
+  assert.equal(parsed.designStyle, 'طرح بتا')
+  assert.equal(parsed.designFamily, 'بتا')
+  assert.deepEqual(parseTitle('ریموت طرح بتا برند بتا').brands, ['beta'])
+
+  const multiword = parseIdentityTitle('ریموت 433 طرح کی‌تی‌ام برند HSP', [{ key: 'طرح', value: 'کی تی ام' }])
+  assert.deepEqual(multiword.brands, ['hsp'])
+  assert.equal(multiword.designStyle, 'طرح کی تی ام')
+  assert.equal(multiword.designFamily, 'کی تی ام')
+  assert.deepEqual(multiword.evidenceConflicts, [])
+
+  const plan = buildSearchQueryPlan(productName)
+  assert.ok(plan.some(({ query }) => query === 'ریموت طرح بتا 433'))
+  assert.ok(plan.every(({ query }) => !parseTitle(query).brands.includes('beta')))
+  assert.ok(plan.every(({ query }) => !/طرح (?:طرح|433)(?: |$)|طرح$/u.test(query)))
+  const expansions = extractVocabularyExpansions(decomposeTargetProduct(productName), [], [
+    'ریموت بلوتوثی طرح طرح 433', 'ریموت بلوتوثی طرح 433', 'ریموت بلوتوثی طرح', 'ریموت بلوتوثی طرح بتا 433',
+  ], new Set())
+  assert.deepEqual(expansions.map(({ query }) => query), ['ریموت بلوتوثی طرح بتا 433'])
+})
+
+test('query evidence keeps receiver relay counts and drops isolated generic qualifiers', () => {
+  for (const title of ['رسیور سه رله صنعتی', 'رسیور ۳ رله صنعتی']) {
+    assert.deepEqual(buildSearchQueryPlan(title).map(({ query }) => query), [title])
+  }
+  for (const title of ['رسیور سه', 'رسیور صنعتی', 'ریموت متغیر', 'ریموت میت', 'ریموت طرح']) {
+    assert.deepEqual(buildSearchQueryPlan(title), [], title)
+  }
+  for (const title of ['رسیور سه کانال', 'رسیور صنعتی HSP', 'ریموت 433', 'گوشی میت']) {
+    assert.ok(buildSearchQueryPlan(title).some(({ query }) => query === title), title)
+  }
+})
+
+test('short alphanumeric model searches include the product class or brand', () => {
+  const productName = 'ریموت دزدگیر استیل میت مدل H56 آنتن دار'
+  const plan = buildSearchQueryPlan(productName)
+  assert.ok(plan.some(({ query, phase }) => query === 'ریموت H56' && phase === 'fast'))
+  assert.ok(plan.some(({ query, phase }) => query === 'ریموت دزدگیر H56' && phase === 'fast'))
+  assert.ok(plan.every(({ query }) => query.includes('H56') && query !== 'H56'))
+  assert.ok(buildSearchQueryPlan('ریموت مدل H562 برند HSP').some(({ query, strategy }) =>
+    query === 'ریموت hsp H562' && strategy === 'model_code'))
+  assert.ok(buildSearchQueryPlan(productName, 'CATALOG-123').some(({ query }) => query === 'ریموت H56'))
+  assert.ok(buildSearchQueryPlan('ریموت دیواری', 'H56').some(({ query }) => query.toLowerCase() === 'ریموت h56'))
+  assert.ok(!buildSearchQueryPlan('ریموت 12V').some(({ strategy }) => strategy === 'model_code'))
+  assert.ok(!buildSearchQueryPlan('قاب ریموت مناسب برای H56').some(({ strategy }) => strategy === 'model_code'))
 })
 
 test('1 & 12 & 18. Regression incident: Cards A, B, and C (ولتاتک) are all discovered, reviewable offers stay REVIEW_REQUIRED and excluded from pricing', async (t) => {

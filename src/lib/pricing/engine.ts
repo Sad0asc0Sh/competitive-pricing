@@ -586,8 +586,21 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
         ownStoreOnlyOnPrimary: source.torob.ownStoreOnlyOnPrimary,
         target: { name: ctx.productName, sku: ctx.sku } },
     });
-    const subq = source.torob.subqReview;
-    if (subq) {
+    const { subqBatchIdentity: batch, subqReview: subq } = source.torob;
+    if (batch) {
+      const { status, evaluatedCount, latencyMs } = batch;
+      const reason = batch.reason ?? "گزارش داوری دسته‌ای هویت پنل‌های ترب";
+      const confirmedCount = batch.confirmedPrks.length;
+      const downgradedCount = batch.downgradedPrks.length;
+      const warn = status === "not_configured" || status === "error" || (status === "skipped" && batch.mode === "local_instant_only");
+      log({
+        step: "subq_identity_review",
+        title: "داوری هویت پنل‌های ترب با SubQ",
+        message: `${reason} · ${fa(evaluatedCount)} پنل ارزیابی‌شده · ${fa(confirmedCount)} تأییدشده · ${fa(downgradedCount)} ارجاع به بازبینی · ${fa(latencyMs)} میلی‌ثانیه`,
+        level: warn ? "warn" : "info",
+        data: { status, reason, evaluatedCount, confirmedCount, downgradedCount, latencyMs },
+      });
+    } else if (subq) {
       log({
         step: "subq_identity_review",
         title: "داوری هویت پنل‌های ترب با SubQ",

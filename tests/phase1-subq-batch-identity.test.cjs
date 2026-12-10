@@ -87,6 +87,17 @@ const pricingContext = (overrides = {}) => ({
 })
 const legacySupervisor = { ...DEFAULT_PROFILE_CONFIG.supervisor, ...subq }
 
+function assertBatchTimelineStep(result, trace, level) {
+  const steps = result.steps.filter(({ step }) => step === 'subq_identity_review')
+  assert.equal(steps.length, 1)
+  assert.equal(steps[0].level, level)
+  assert.ok(steps[0].message.startsWith(trace.reason))
+  assert.deepEqual(steps[0].data, {
+    status: trace.status, reason: trace.reason, evaluatedCount: trace.evaluatedCount,
+    confirmedCount: trace.confirmedPrks.length, downgradedCount: trace.downgradedPrks.length, latencyMs: trace.latencyMs,
+  })
+}
+
 test('one SubQ request resolves five ranked panels and merges compatible sellers before pricing', async (t) => {
   setEnv(t, 'TOROB_LEGACY_AI_ENABLED', '1')
   const legacyAi = loadTsModule('src/lib/ai/client.ts')
@@ -132,6 +143,7 @@ test('one SubQ request resolves five ranked panels and merges compatible sellers
   assert.ok(panel(source, 'gray-luxury').localScore < subq.approveAbovePct)
   const trace = source.torob.subqBatchIdentity
   assert.equal(trace.status, 'ok')
+  assert.match(trace.reason, /داوری دسته‌ای.*انجام شد/)
   assert.equal(trace.evaluatedCount, 5)
   assert.deepEqual(new Set(trace.confirmedPrks), new Set(source.meta.mergedPanelPrks))
   assert.deepEqual(trace.downgradedPrks, [])
@@ -139,6 +151,7 @@ test('one SubQ request resolves five ranked panels and merges compatible sellers
   assert.ok(trace.latencyMs >= 0)
 
   const result = engine.runPricingPipeline(source, pricingContext())
+  assertBatchTimelineStep(result, trace, 'info')
   assert.equal(result.offersUsed, 7)
   assert.equal(result.supervisor.gates.identity_match.subqScorePct, 93)
   assert.equal(result.supervisor.apiStatus, 'ok')
@@ -194,7 +207,7 @@ test('hard conflicts found in search or hydrated details stay outside the batch'
     listing('verified-a', productName), verified, wrongFrequency, wrongButtons, accessory, parent,
   ], { productName })
   assert.equal(fetch.mock.callCount(), 1)
-  assert.deepEqual(source.torob.subqBatchIdentity.confirmedPrks.toSorted(), ['verified-a', 'verified-b'])
+  assert.deepEqual([...source.torob.subqBatchIdentity.confirmedPrks].sort(), ['verified-a', 'verified-b'])
   assert.equal(source.torob.subqBatchIdentity.evaluatedCount, 2)
   for (const { prk } of [wrongFrequency, wrongButtons, accessory, parent]) {
     assert.ok(source.torob.rejectedPanelPrks.includes(prk), prk)
@@ -217,7 +230,10 @@ test('hard mismatch, exact coded identity, and a single admin link make zero Sub
   const local = await discover([listing('coded', exact)], { productName: exact, sku: 'RTG-A12' })
   assert.equal(local.torob.status, 'MATCH_CONFIRMED')
   assert.equal(local.torob.subqBatchIdentity.status, 'skipped')
-  const report = engine.runPricingPipeline(local, pricingContext({ productName: exact })).supervisor
+  assert.match(local.torob.subqBatchIdentity.reason, /شرایط اجرای داوری/)
+  const result = engine.runPricingPipeline(local, pricingContext({ productName: exact }))
+  assertBatchTimelineStep(result, local.torob.subqBatchIdentity, 'info')
+  const { supervisor: report } = result
   assert.equal(await enrichSupervisorWithSubqApi(report, legacySupervisor), report)
 
   const confirmed = await discover([gray('saved')], {
@@ -239,12 +255,16 @@ test('hard mismatch, exact coded identity, and a single admin link make zero Sub
 test('disabled, unconfigured, incomplete and challenged discovery skip the batch', async (t) => {
   const fetch = mockSubq(t)
   const cards = [gray('gray-a'), gray('gray-b', 'شیک')]
-  for (const [patch, expected] of [
-    [{ mode: 'local_instant_only' }, 'skipped'], [{ enabled: false }, 'skipped'], [{ apiKey: '  ' }, 'not_configured'],
+  for (const [patch, expected, reason, level] of [
+    [{ mode: 'local_instant_only' }, 'skipped', /فقط محلی/, 'warn'],
+    [{ enabled: false }, 'skipped', /غیرفعال/, 'info'],
+    [{ apiKey: '  ' }, 'not_configured', /کلید API.*تنظیم نشده/, 'warn'],
   ]) {
     const source = await discover(cards, { matchConfig: { subqIdentityConfig: { ...subq, ...patch } } })
     assert.equal(source.torob.subqBatchIdentity.status, expected)
     assert.equal(source.torob.subqBatchIdentity.evaluatedCount, 0)
+    assert.match(source.torob.subqBatchIdentity.reason, reason)
+    assertBatchTimelineStep(engine.runPricingPipeline(source, pricingContext()), source.torob.subqBatchIdentity, level)
   }
   const incomplete = await discover(cards, { details: async () => ({ issue: 'details_timeout' }) })
   assert.equal(incomplete.torob.status, 'EXTRACTION_INCOMPLETE')
@@ -257,6 +277,35 @@ test('disabled, unconfigured, incomplete and challenged discovery skip the batch
   assert.equal(fetch.mock.callCount(), 0)
 })
 
+test('local-only batch timeline preserves panel vetoes and takes precedence over a legacy review', async (t) => {
+  const fetch = mockSubq(t)
+  const wrongFrequency = listing('frequency', target.replace('315', '433'))
+  const source = await discover([wrongFrequency], {
+    prk: wrongFrequency.prk,
+    matchConfig: { subqIdentityConfig: { ...subq, mode: 'local_instant_only' } },
+  })
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(source.torob.status, 'IDENTITY_MISMATCH')
+  const evidence = source.torob.torobEvidence.find(({ prk }) => prk === wrongFrequency.prk)
+  assert.match(evidence.local.hardVeto, /فرکانس/)
+  assert.equal(panel(source, wrongFrequency.prk).exclusionReason, evidence.reason)
+  assert.match(evidence.reason, /فرکانس/)
+
+  const subqReview = {
+    status: 'ok', eligiblePanels: 1, requests: 1, answeredPanels: 1, reason: 'گزارش داوری قدیمی',
+  }
+  const { subqBatchIdentity, ...legacyAssessment } = source.torob
+  const withBoth = { ...source, torob: { ...source.torob, subqReview } }
+  assertBatchTimelineStep(engine.runPricingPipeline(withBoth, pricingContext()), subqBatchIdentity, 'warn')
+
+  const legacy = { ...source, torob: { ...legacyAssessment, subqReview } }
+  const steps = engine.runPricingPipeline(legacy, pricingContext()).steps.filter(({ step }) => step === 'subq_identity_review')
+  assert.equal(steps.length, 1)
+  assert.equal(steps[0].level, 'info')
+  assert.ok(steps[0].message.startsWith(subqReview.reason))
+  assert.deepEqual(steps[0].data, subqReview)
+})
+
 test('the asymmetric thresholds retain local scores and prevent borderline promotions', async (t) => {
   const [localLow, localMid, softBelow, softAt] = [
     listing('low', target), listing('mid', `${target} تکی`), gray('below'), gray('at', 'شیک'),
@@ -266,7 +315,7 @@ test('the asymmetric thresholds retain local scores and prevent borderline promo
   const cards = [localLow, localMid, softBelow, softAt]
   const source = await discover(cards)
   assert.equal(fetch.mock.callCount(), 1)
-  assert.deepEqual(source.torob.subqBatchIdentity.downgradedPrks.toSorted(), ['low', 'mid'])
+  assert.deepEqual([...source.torob.subqBatchIdentity.downgradedPrks].sort(), ['low', 'mid'])
   assert.deepEqual(source.torob.selectedPanelPrks, ['at'])
   assert.equal(panel(source, 'low').localScore, 100)
   assert.equal(panel(source, 'low').subqScorePct, 20)
@@ -275,8 +324,26 @@ test('the asymmetric thresholds retain local scores and prevent borderline promo
   assert.ok(source.offers.filter((offer) => offer.torobIdentity.prk !== 'at').every((offer) => offer.torobIdentity.status !== 'MATCH_CONFIRMED'))
 
   const apiOnly = await discover(cards, { matchConfig: { subqIdentityConfig: { ...subq, mode: 'subq_api_only' } } })
-  assert.deepEqual(apiOnly.torob.subqBatchIdentity.downgradedPrks, ['low'])
-  assert.deepEqual(new Set(apiOnly.torob.selectedPanelPrks), new Set(['mid', 'at']))
+  assert.deepEqual([...apiOnly.torob.subqBatchIdentity.downgradedPrks].sort(), ['low', 'mid'])
+  assert.deepEqual(apiOnly.torob.selectedPanelPrks, ['at'])
+})
+
+test('API-only review-band scores downgrade a confirmed panel even when the hybrid blend approves', async (t) => {
+  const approved = listing('approved', target)
+  const borderline = listing('borderline', `${target} تکی`)
+  const fetch = mockSubq(t, (request) => votes(request, ({ TitleFa }) => TitleFa === borderline.titleFa ? 0.799 : 0.8))
+  const hybrid = await discover([approved, borderline])
+  assert.equal(panel(hybrid, borderline.prk).identityStatus, 'MATCH_CONFIRMED')
+
+  const source = await discover([approved, borderline], { matchConfig: { subqIdentityConfig: { ...subq, mode: 'subq_api_only' } } })
+  assert.equal(fetch.mock.callCount(), 2)
+  assert.equal(panel(source, borderline.prk).localScore, 100)
+  assert.equal(panel(source, borderline.prk).subqScorePct, 79.9)
+  assert.equal(panel(source, borderline.prk).identityStatus, 'REVIEW_REQUIRED')
+  assert.deepEqual(source.torob.subqBatchIdentity.downgradedPrks, [borderline.prk])
+  assert.deepEqual(source.torob.selectedPanelPrks, [approved.prk])
+  assert.equal(source.offers.find((offer) => offer.torobIdentity.prk === borderline.prk).torobIdentity.status, 'REVIEW_REQUIRED')
+  assertBatchTimelineStep(engine.runPricingPipeline(source, pricingContext()), source.torob.subqBatchIdentity, 'info')
 })
 
 test('a high SubQ score cannot merge a soft panel with specifications that conflict with the confirmed primary', async (t) => {
@@ -316,7 +383,7 @@ test('SubQ failures retain local decisions, record safe errors and are never ret
     ['timeout', (_, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })), /مهلت/],
     ['HTTP 500', () => new Response('private upstream details', { status: 500 }), /HTTP 500/],
     ['HTTP 429', () => new Response('private upstream details', { status: 429 }), /HTTP 429/],
-    ['network', () => { throw new Error('private upstream details') }, /ارتباط/],
+    ['network', () => { throw new Error(`private upstream details ${subq.apiKey}`) }, /ارتباط/],
     ['missing response envelope', () => Response.json({}), /ناقص/],
     ['missing answer', () => Response.json({ answers: { panel_0: { noul: 0.99 } } }), /ناقص/, 0.99],
     ['non-finite noul', () => ({ ok: true, json: async () => ({ answers: { panel_0: { noul: 0.99 }, panel_1: { noul: Infinity } } }) }), /ناقص/, 0.99],
@@ -338,11 +405,15 @@ test('SubQ failures retain local decisions, record safe errors and are never ret
       assert.equal(source.torob.subqBatchIdentity.evaluatedCount, 2)
       assert.match(source.torob.subqBatchIdentity.apiError, message)
       assert.doesNotMatch(source.torob.subqBatchIdentity.apiError, /private upstream details/)
+      assert.match(source.torob.subqBatchIdentity.reason, /^داوری دسته‌ای/)
+      assert.match(source.torob.subqBatchIdentity.reason, message)
+      assert.doesNotMatch(source.torob.subqBatchIdentity.reason, /private upstream details|phase1-fixture-key/)
       assert.deepEqual(source.torob.selectedPanelPrks, [])
       assert.ok(source.torob.panelEvidence.every(({ identityStatus }) => identityStatus === 'REVIEW_REQUIRED'))
       assert.equal(source.torob.panelEvidence.find(({ subqNoul }) => subqNoul != null)?.subqNoul, rawScore)
       assert.equal(source.torob.panelEvidence.filter(({ subqNoul }) => subqNoul != null).length, rawScore == null ? 0 : 1)
       const result = engine.runPricingPipeline(source, pricingContext())
+      assertBatchTimelineStep(result, source.torob.subqBatchIdentity, 'warn')
       assert.equal(result.finalPrice, null)
       assert.equal(result.supervisor.apiStatus, 'error')
       assert.equal(result.supervisor.gates.identity_match.subqNoul, undefined)

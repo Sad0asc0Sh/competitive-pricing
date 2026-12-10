@@ -223,8 +223,12 @@ function applySubqBatchDecisions(ranked, target, config) {
         if (resolveIdentity(item) !== "MATCH_CONFIRMED")
             continue;
         const { subqScorePct } = item.subqScore;
+        const subqVerdict = classify(subqScorePct);
         const blended = Math.round(((item.identityEvidence.local.score ?? 0) + subqScorePct) / 2);
-        if (classify(subqScorePct) === "reject" || (config.mode === "hybrid_subq_and_local" && classify(blended) !== "approve")) {
+        const requiresReview = config.mode === "subq_api_only"
+            ? subqVerdict !== "approve"
+            : subqVerdict === "reject" || (config.mode === "hybrid_subq_and_local" && classify(blended) !== "approve");
+        if (requiresReview) {
             reviewInspectedPanel(item, target, `تطبیق محلی و امتیاز SubQ (${subqScorePct}٪) برای تأیید هویت هم‌سو نیستند`);
             downgradedPrks.push(item.result.candidate.prk);
         }
@@ -437,6 +441,11 @@ async function resolveTorobSource(options) {
     const subqApiKey = subqIdentityConfig?.apiKey?.trim();
     let subqBatchIdentity = subqIdentityConfig && {
         status: subqApiEnabled && !subqApiKey ? "not_configured" : "skipped",
+        mode: subqIdentityConfig.mode,
+        reason: subqIdentityConfig.mode === "local_instant_only" ? "ناظر در حالت فقط محلی است و داوری SubQ اجرا نشد"
+            : !subqApiEnabled ? "ناظر SubQ غیرفعال است"
+                : !subqApiKey ? "کلید API سرویس SubQ تنظیم نشده است"
+                    : "شرایط اجرای داوری دسته‌ای پنل‌ها با SubQ فراهم نبود",
         evaluatedCount: 0, confirmedPrks: [], downgradedPrks: [], latencyMs: 0,
     };
     const supervisor = subqIdentityConfig ? undefined : options.matchConfig?.subqSupervisor;
@@ -1852,6 +1861,10 @@ async function resolveTorobSource(options) {
             const downgradedPrks = batch.status === "ok" ? applySubqBatchDecisions(inspectedRanked, target, subqIdentityConfig) : [];
             subqBatchIdentity = {
                 status: batch.status,
+                mode: subqIdentityConfig.mode,
+                reason: batch.status === "ok" ? "داوری دسته‌ای هویت پنل‌ها با SubQ انجام شد"
+                    : batch.status === "error" ? ["داوری دسته‌ای هویت پنل‌ها با SubQ ناموفق بود", batch.error].filter(Boolean).join(" · ")
+                        : "شواهد قابل ارسال برای داوری دسته‌ای پنل‌ها با SubQ کافی نبود",
                 evaluatedCount: batch.evaluatedCount,
                 latencyMs: batch.latencyMs,
                 confirmedPrks: [],

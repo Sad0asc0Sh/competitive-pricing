@@ -295,6 +295,8 @@ export interface TorobSubqPanelScore {
 
 export interface TorobSubqBatchIdentity {
   status: "ok" | "skipped" | "error" | "not_configured";
+  reason?: string;
+  mode?: SystemOneSupervisorConfig["mode"];
   evaluatedCount: number;
   confirmedPrks: string[];
   downgradedPrks: string[];

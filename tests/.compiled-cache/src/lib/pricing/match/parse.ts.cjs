@@ -699,7 +699,7 @@ function addRemoteButtons(tokens, attrs, consumed) {
 }
 const COUNTERFEIT_TARH_WORDS = new Set([
     "اصل", "اصلی", "اورجینال", "شرکتی", "فیک", "کپی", "تقلبی", "درجه",
-    "ایفون", "آیفون", "گلکسی", "ایرپاد", "ایرپادز", "اپل", "واچ",
+    "ایفون", "آیفون", "گلکسی", "ایرپاد", "ایرپادز", "اپل", "apple", "واچ", "سامسونگ", "samsung",
 ].map((word) => (0, text_1.normalizeText)(word)));
 const NEUTRAL_STYLE_WORDS = new Set([
     // دستی فعلی (رفتار تاریخی حفظ می‌شود) ∪ گروه‌های نرم توصیف‌گر (بازاریابی/ظاهر/رنگ/جنس) از سیاست رده‌محور.
@@ -717,15 +717,18 @@ function normalizeChipEncoding(value) {
     const cleaned = (0, text_1.normalizeText)(value).toLowerCase().replace(/[\s\-_.]/g, "");
     return /^[a-z0-9]{3,20}$/.test(cleaned) ? cleaned : null;
 }
-/** استخراج خانوادهٔ نام‌دار از مقدار spec «طرح»: واژهٔ «طرح» حذف و واژهٔ خنثی/کانترفیت پرش می‌شود. */
+/** استخراج خانوادهٔ نام‌دار از مقدار مشخصهٔ «طرح» */
 function designFamilyFromValue(value) {
     const tokens = (0, text_1.tokenize)(value);
-    const next = tokens.find((t) => t !== "طرح" && t.length >= 2) ?? "";
-    if (!next || next === "طرح")
+    const start = tokens.findIndex((t) => t !== "طرح" && t.length >= 2);
+    if (start === -1)
         return null;
+    const familyTokens = tokens.slice(start);
+    const [next] = familyTokens;
     if (COUNTERFEIT_TARH_WORDS.has(next) || NEUTRAL_STYLE_WORDS.has(next))
         return null;
-    return next;
+    const { designAliasLengths } = (0, lexicon_1.scanBrands)(["طرح", ...familyTokens]);
+    return familyTokens.slice(0, designAliasLengths.get(1) ?? 1).join(" ");
 }
 const SINGLE_UNIT_PHRASES = [
     ["تکی"], ["تک", "عددی"], ["1", "عددی"], ["یک", "عددی"],
@@ -957,18 +960,20 @@ function parseTitle(text, opts = {}) {
             if (tokens[kTarh] !== "طرح")
                 continue;
             const next = tokens[kTarh + 1] ?? "";
-            if (!next || brandScan.consumed.has(kTarh + 1) || COUNTERFEIT_TARH_WORDS.has(next)) {
-                counterfeit = next ? `طرح ${next}` : "طرح";
-                break;
-            }
-            if (NEUTRAL_STYLE_WORDS.has(next)) {
-                consumed.add(kTarh);
+            if (next === "طرح")
                 continue;
+            const aliasLength = brandScan.designAliasLengths.get(kTarh + 1);
+            if (!next || COUNTERFEIT_TARH_WORDS.has(next)) {
+                counterfeit = next ? `طرح ${next}` : "طرح";
+                if (!aliasLength)
+                    break;
             }
-            designStyle = `طرح ${next}`;
-            // §5 سند رخداد: توکن پس از «طرح» نام خانوادهٔ نام‌دار است (مثل پرلا/بنزی) — جدا از توصیف ظاهری.
-            designFamily = next;
-            consumed.add(kTarh);
+            if (NEUTRAL_STYLE_WORDS.has(next))
+                continue;
+            designFamily = tokens.slice(kTarh + 1, kTarh + 1 + (aliasLength ?? 1)).join(" ");
+            designStyle = `طرح ${designFamily}`;
+            if (counterfeit)
+                break;
         }
     }
     const defective = findPhrase(tokens, lexicon_1.DEFECTIVE_PHRASES);
