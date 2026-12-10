@@ -10,6 +10,7 @@ exports.parseTorobJson = parseTorobJson;
 exports.fetchTorobPriceTrendV4 = fetchTorobPriceTrendV4;
 const filters_1 = require("../pricing/filters");
 const text_1 = require("../pricing/match/text");
+const sourcing_1 = require("../pricing/sourcing");
 const config_1 = require("../torob-relay/config");
 const crypto_1 = require("../torob-relay/crypto");
 const humanize_1 = require("./humanize");
@@ -325,10 +326,11 @@ exports.torobAdapter = {
     label: "ترب (مجهز به Torob MCP)",
     async fetchOffers(product) {
         const now = new Date();
+        const { matchConfig } = product;
         const prk = extractPrk(product.torobUrl, product.torobPrk);
-        const preferBroadDiscovery = Boolean(product.matchConfig?.preferBroadDiscovery);
+        const preferBroadDiscovery = Boolean(matchConfig?.preferBroadDiscovery);
         const directConfirmedLock = Boolean(product.torobLinkConfirmation);
-        const discoveryMode = product.matchConfig?.discoveryMode ?? "interactive";
+        const discoveryMode = matchConfig?.discoveryMode ?? "interactive";
         // گذر توسعه‌یافتهٔ پوشش‌محور (زمان‌بند) حتی برای کارت‌های قفل‌شده روی PRK مستقیم، جستجوی بازار را
         // باز می‌کند؛ PRK ذخیره‌شده به‌صورت hint شناخته‌شده می‌ماند و اولویت پنل اصلی حفظ می‌شود.
         const cachedPrk = prk && (preferBroadDiscovery || discoveryMode === "extended" || (!product.torobUrl && !directConfirmedLock)) ? prk : null;
@@ -345,8 +347,11 @@ exports.torobAdapter = {
             confirmation: product.torobLinkConfirmation,
             anchorPriceToman: product.currentFinalPrice && product.currentFinalPrice > 0 ? product.currentFinalPrice
                 : product.costPrice > 0 ? product.costPrice : null,
-            confidentialNumbers: [product.costPrice, ...(product.supplierQuotes ?? []).flatMap((quote) => [Number(quote.rawPrice), quote.buyPriceToman ?? 0, quote.shippingOverheadToman ?? 0])],
-            matchConfig: product.matchConfig,
+            confidentialNumbers: [product.costPrice, ...(product.confidentialNumbers ?? []), ...(product.supplierQuotes ?? []).flatMap((quote) => [
+                    Number(quote.rawPrice), (0, sourcing_1.parsePriceToToman)(quote.rawPrice, quote.currency, product.costPrice),
+                    quote.buyPriceToman ?? 0, quote.shippingOverheadToman ?? 0,
+                ])],
+            matchConfig,
             mode: discoveryMode,
             cache,
             now,

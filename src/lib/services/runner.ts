@@ -9,6 +9,7 @@ import {
   type PriceDecision,
   type Product,
 } from "@/db/schema";
+import { resolveSubqRuntime } from "@/lib/ai/config";
 import { evaluateApproveMargin, evaluateDecisionFloorSafety } from "@/lib/pricing/approval";
 import { pickCampaign } from "@/lib/pricing/campaigns";
 import { calibrateBaseForPct } from "@/lib/pricing/discount";
@@ -701,6 +702,12 @@ async function priceOneProduct(
 
   const { config } = await getProfileConfig(opts?.profileIdOverride ?? product.profileId);
   const supplierQuotes = manualSupplierQuotes ?? product.supplierQuotes ?? [];
+  const supervisor = config.supervisor;
+  const rejectBelowPct = supervisor.gates?.identity_match?.rejectBelowPct ?? supervisor.rejectBelowPct ?? 45;
+  const approveAbovePct = supervisor.gates?.identity_match?.approveAbovePct ?? supervisor.approveAbovePct ?? 80;
+  const subqRuntime = !manualOffers?.length && supervisor.enabled && supervisor.mode !== "local_instant_only"
+    ? await resolveSubqRuntime(supervisor)
+    : undefined;
 
   // مرجع تخفیف own_price_7d (P3): تاریخچه قیمت خودی دوام‌یافته در پنجره ۷ روزی
   const discountContext = await computeOwnDiscountContext(
@@ -741,16 +748,23 @@ async function priceOneProduct(
       torobDetailsUrl: product.torobDetailsUrl,
       torobLinkConfirmation: product.torobLinkConfirmation,
       costPrice: product.costPrice,
+      confidentialNumbers: [product.currentHardFloorPrice ?? 0],
       supplierQuotes,
       currentFinalPrice: product.currentFinalPrice,
       matchConfig: {
-        rejectBelowPct:
-          config.supervisor?.gates?.identity_match?.rejectBelowPct ?? config.supervisor?.rejectBelowPct ?? 45,
-        approveAbovePct:
-          config.supervisor?.gates?.identity_match?.approveAbovePct ?? config.supervisor?.approveAbovePct ?? 80,
+        rejectBelowPct,
+        approveAbovePct,
         minSellerCount: config.filters.minSellerCount,
         aiIdentityEnabled: Boolean(config.ai.enabled && config.ai.torobMatchEnabled === true),
-        subqSupervisor: config.supervisor,
+        subqIdentityConfig: {
+          enabled: supervisor.enabled && !subqRuntime?.providerDisabled,
+          mode: supervisor.mode,
+          apiKey: subqRuntime?.apiKey,
+          baseUrl: subqRuntime?.baseUrl ?? supervisor.baseUrl,
+          model: subqRuntime?.model ?? supervisor.model,
+          rejectBelowPct,
+          approveAbovePct,
+        },
         discoveryMode,
         ownShopNames: config.filters.ownShopNames,
         ownShopIds: config.filters.ownShopIds,
@@ -793,6 +807,15 @@ async function priceOneProduct(
     discountContext,
   };
   const result = runPricingPipeline(source, pricingContext);
+  const subqBatchIdentity = source.torob?.subqBatchIdentity;
+  if (subqBatchIdentity) {
+    const { evaluatedCount, status: apiStatus, latencyMs } = subqBatchIdentity;
+    const metrics = { evaluatedCount, apiStatus, latencyMs };
+    for (const step of result.steps) {
+      if (step.step === "torob_inquiry") step.data = { ...step.data, ...metrics, subqBatchIdentity };
+      if (step.step === "supervisor") step.data = { ...step.data, ...metrics };
+    }
+  }
 
   const sourceExt = source as typeof source & {
     sourceStatus?: string;

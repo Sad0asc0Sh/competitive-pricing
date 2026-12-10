@@ -17,6 +17,15 @@ export interface SourceMatchConfig {
   minSellerCount?: number;
   aiIdentityEnabled?: boolean;
   subqSupervisor?: SystemOneSupervisorConfig;
+  subqIdentityConfig?: {
+    enabled?: boolean;
+    apiKey?: string;
+    baseUrl: string;
+    model: string;
+    mode: SystemOneSupervisorConfig["mode"];
+    rejectBelowPct?: number;
+    approveAbovePct?: number;
+  };
   discoveryMode?: "interactive" | "extended";
   ownShopNames?: string[];
   ownShopIds?: string[];
@@ -40,6 +49,8 @@ export interface SourceProduct {
   torobDetailsUrl?: string | null;
   torobLinkConfirmation?: TorobLinkConfirmation | null;
   costPrice: number;
+  /** Additional amounts to redact from catalog text before the identity request. */
+  confidentialNumbers?: number[];
   supplierQuotes?: SupplierQuote[];
   currentFinalPrice?: number | null;
   matchConfig?: SourceMatchConfig;

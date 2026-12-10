@@ -206,23 +206,24 @@ function decodeMcpDetails(value, now) {
     };
 }
 function fetchViaTorobMcpServer(opts) {
-    const now = opts.now ?? new Date();
+    const { mcpUrl, fallbackSearch, fallbackDetails, fallbackSimilar, ...discoveryOptions } = opts;
+    const now = discoveryOptions.now ?? new Date();
     let endpointUnavailable = false;
     const invokeFallbackSearch = (req, timeoutMs) => {
-        if (!opts.fallbackSearch)
+        if (!fallbackSearch)
             return Promise.resolve({ unavailable: true });
-        if (opts.fallbackSearch.length >= 3) {
-            return opts.fallbackSearch(req.query, req.limit, timeoutMs);
+        if (fallbackSearch.length >= 3) {
+            return fallbackSearch(req.query, req.limit, timeoutMs);
         }
-        return opts.fallbackSearch(req, timeoutMs);
+        return fallbackSearch(req, timeoutMs);
     };
     return (0, torob_discovery_1.resolveTorobSource)({
-        ...opts,
-        mode: opts.mode ?? opts.matchConfig?.discoveryMode ?? "interactive",
+        ...discoveryOptions,
+        mode: discoveryOptions.mode ?? discoveryOptions.matchConfig?.discoveryMode ?? "interactive",
         now,
         via: "torob_mcp_server",
         search: async (req, timeoutMs) => {
-            if (endpointUnavailable && opts.fallbackSearch)
+            if (endpointUnavailable && fallbackSearch)
                 return invokeFallbackSearch(req, timeoutMs);
             const started = Date.now();
             const mcpArgs = {
@@ -234,21 +235,21 @@ function fetchViaTorobMcpServer(opts) {
                 ...(req.minPriceToman && req.minPriceToman > 0 ? { min_price_toman: req.minPriceToman } : {}),
                 ...(req.maxPriceToman && req.maxPriceToman > 0 ? { max_price_toman: req.maxPriceToman } : {}),
             };
-            const out = await callTorobMcpToolWithDiag(opts.mcpUrl, "search_products", mcpArgs, timeoutMs);
+            const out = await callTorobMcpToolWithDiag(mcpUrl, "search_products", mcpArgs, timeoutMs);
             endpointUnavailable ||= out.endpointUnavailable === true && !out.blocked;
             const remaining = timeoutMs - (Date.now() - started);
-            if (endpointUnavailable && opts.fallbackSearch && remaining > 200)
+            if (endpointUnavailable && fallbackSearch && remaining > 200)
                 return invokeFallbackSearch(req, remaining);
             return { ...out, origin: "torob_mcp", data: out.data ?? undefined };
         },
         details: async (card, timeoutMs) => {
-            if (endpointUnavailable && opts.fallbackDetails)
-                return opts.fallbackDetails(card, timeoutMs);
+            if (endpointUnavailable && fallbackDetails)
+                return fallbackDetails(card, timeoutMs);
             const started = Date.now();
             const address = (0, torob_payload_1.safeTorobDetailsUrl)(card.detailsUrl, card.prk, true);
             const discoveredAddress = address && new URL(address).searchParams.has("search_id") ? address : null;
-            const out = await callTorobMcpToolWithDiag(opts.mcpUrl, "product_details", {
-                prk: card.prk, ...(discoveredAddress ? { details_url: discoveredAddress } : { query: (0, torob_discovery_1.buildSearchQueries)(opts.productName, opts.sku)[0] }),
+            const out = await callTorobMcpToolWithDiag(mcpUrl, "product_details", {
+                prk: card.prk, ...(discoveredAddress ? { details_url: discoveredAddress } : { query: (0, torob_discovery_1.buildSearchQueries)(discoveryOptions.productName, discoveryOptions.sku)[0] }),
                 max_offers: 30, max_in_person: 30,
             }, timeoutMs);
             const remaining = timeoutMs - (Date.now() - started);
@@ -257,11 +258,10 @@ function fetchViaTorobMcpServer(opts) {
             };
             const hasTitle = (0, text_1.normalizeText)(decoded.data?.titleFa) || (0, text_1.normalizeText)(decoded.data?.titleEn) ||
                 (0, text_1.normalizeText)(card.titleFa) || (0, text_1.normalizeText)(card.titleEn);
-            const canUseFallback = !out.blocked && remaining > 1000 && opts.fallbackDetails &&
-                (!decoded.data || decoded.issue || !hasTitle) && decoded.issue !== "details_prk_mismatch";
-            if (canUseFallback) {
+            if (!out.blocked && remaining > 1000 && fallbackDetails &&
+                (!decoded.data || decoded.issue || !hasTitle) && decoded.issue !== "details_prk_mismatch") {
                 endpointUnavailable ||= out.endpointUnavailable === true;
-                const fallback = await opts.fallbackDetails(card, remaining);
+                const fallback = await fallbackDetails(card, remaining);
                 if (fallback.blocked)
                     return { ...fallback, data: decoded.data };
                 if (fallback.data && !fallback.issue)
@@ -270,26 +270,26 @@ function fetchViaTorobMcpServer(opts) {
             return decoded;
         },
         similar: async (card, limit, timeoutMs) => {
-            if (endpointUnavailable && opts.fallbackSimilar)
-                return opts.fallbackSimilar(card, limit, timeoutMs);
+            if (endpointUnavailable && fallbackSimilar)
+                return fallbackSimilar(card, limit, timeoutMs);
             const started = Date.now();
             const address = (0, torob_payload_1.safeTorobDetailsUrl)(card.detailsUrl, card.prk, true);
             const discoveredAddress = address && new URL(address).searchParams.has("search_id") ? address : null;
-            const out = await callTorobMcpToolWithDiag(opts.mcpUrl, "similar_products", {
+            const out = await callTorobMcpToolWithDiag(mcpUrl, "similar_products", {
                 prk: card.prk,
                 ...(discoveredAddress ? { details_url: discoveredAddress } : {}),
                 limit,
             }, timeoutMs);
             const remaining = timeoutMs - (Date.now() - started);
-            if (out.endpointUnavailable && opts.fallbackSimilar && remaining > 200) {
-                return opts.fallbackSimilar(card, limit, remaining);
+            if (out.endpointUnavailable && fallbackSimilar && remaining > 200) {
+                return fallbackSimilar(card, limit, remaining);
             }
             return { ...out, origin: "torob_mcp", data: out.data ?? undefined };
         },
         priceTrend: async (card) => {
             if (endpointUnavailable)
                 return null;
-            const history = await callTorobMcpTool(opts.mcpUrl, "price_history", { prk: card.prk, ...(card.detailsUrl ? { details_url: card.detailsUrl } : {}), months: 6 }, 4000);
+            const history = await callTorobMcpTool(mcpUrl, "price_history", { prk: card.prk, ...(card.detailsUrl ? { details_url: card.detailsUrl } : {}), months: 6 }, 4000);
             return history && Array.isArray(history.series) ? analyzeMcpPriceHistory(history) : null;
         },
     });

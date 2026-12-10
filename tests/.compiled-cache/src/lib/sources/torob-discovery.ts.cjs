@@ -11,6 +11,7 @@ const descriptors_1 = require("../pricing/match/descriptors");
 const parse_1 = require("../pricing/match/parse");
 const text_1 = require("../pricing/match/text");
 const own_shop_1 = require("../pricing/own-shop");
+const systemone_supervisor_1 = require("../pricing/systemone-supervisor");
 const torob_cache_1 = require("./torob-cache");
 const torob_identity_1 = require("./torob-identity");
 const torob_payload_1 = require("./torob-payload");
@@ -104,7 +105,7 @@ function mergeCards(target, prev, next) {
 function inspectDetails(target, targetTitle, card, read, confirmation, observations = []) {
     const detailsPrk = read.data?.prk;
     if (detailsPrk && detailsPrk !== card.prk) {
-        read = { issue: "details_prk_mismatch" };
+        read = { ...read, data: undefined, issue: "details_prk_mismatch" };
     }
     const details = read.data;
     const hasDetailTitle = Boolean((0, text_1.normalizeText)(details?.titleFa) || (0, text_1.normalizeText)(details?.titleEn));
@@ -174,7 +175,7 @@ function inspectDetails(target, targetTitle, card, read, confirmation, observati
         offers,
         subqCorroboratableOffers,
         identityEvidence: (0, torob_identity_1.localPanelIdentityEvidence)(result, gateEligibility, rejection, {
-            complete: !read.blocked && (extraction === "extracted" || extraction === "empty"), adminConfirmed, issue: read.issue,
+            complete: !read.blocked && !read.challenged && (extraction === "extracted" || extraction === "empty"), adminConfirmed, issue: read.issue,
         }),
     };
 }
@@ -188,6 +189,60 @@ function resolveIdentity(inspected) {
 function reviewInspectedPanel(item, target, reason) {
     item.identityEvidence = { ...item.identityEvidence, status: "ambiguous", reason };
     item.result = (0, torob_identity_1.reviewCard)(item.result, target, reason);
+}
+function asConfirmedIdentity(result) {
+    return { ...result, status: "MATCH_CONFIRMED", verdict: "approve", rejected: false, needsReview: false };
+}
+function confirmPanelWithSubq(item, confirmed, reason) {
+    item.identityEvidence = { ...item.identityEvidence, status: "confirmed", reason };
+    item.result = confirmed;
+    // Each seller still needs its own local evidence before its offer can enter pricing.
+    if (!confirmed.supportsSubqApproval || item.sellerAssessments.some((assessment) => assessment.conflictingAttributes.length > 0))
+        return;
+    for (const index of item.subqCorroboratableOffers) {
+        const assessment = { ...item.sellerAssessments[index], status: "MATCH_CONFIRMED", confidenceReason: reason };
+        item.sellerAssessments[index] = assessment;
+        const offer = item.offers[index];
+        item.offers[index] = { ...offer, torobIdentity: { ...offer.torobIdentity, status: "MATCH_CONFIRMED", reason, assessment } };
+        item.sellerMatches[index] = asConfirmedIdentity(item.sellerMatches[index]);
+    }
+}
+function confirmedPanelMatches(item, panel = item.result) {
+    return [panel, ...item.sellerMatches.filter((match) => match?.status === "MATCH_CONFIRMED")];
+}
+function compatiblePanelMatches(left, right) {
+    return left.every((a) => right.every((b) => (0, matcher_1.areCompatibleConfirmedIdentities)(a, b)));
+}
+function applySubqBatchDecisions(ranked, target, config) {
+    const rejectBelowPct = config.rejectBelowPct ?? 45;
+    const approveAbovePct = config.approveAbovePct ?? 80;
+    const classify = (score) => (0, systemone_supervisor_1.classifyThreeZoneScore)(score, rejectBelowPct, approveAbovePct);
+    const scored = ranked.filter((item) => item.subqScore != null);
+    const downgradedPrks = [];
+    for (const item of scored) {
+        if (resolveIdentity(item) !== "MATCH_CONFIRMED")
+            continue;
+        const { subqScorePct } = item.subqScore;
+        const blended = Math.round(((item.identityEvidence.local.score ?? 0) + subqScorePct) / 2);
+        if (classify(subqScorePct) === "reject" || (config.mode === "hybrid_subq_and_local" && classify(blended) !== "approve")) {
+            reviewInspectedPanel(item, target, `تطبیق محلی و امتیاز SubQ (${subqScorePct}٪) برای تأیید هویت هم‌سو نیستند`);
+            downgradedPrks.push(item.result.candidate.prk);
+        }
+    }
+    const confirmed = ranked.filter((item) => resolveIdentity(item) === "MATCH_CONFIRMED")
+        .map((item) => confirmedPanelMatches(item, asConfirmedIdentity(item.result)));
+    for (const item of scored) {
+        if (downgradedPrks.includes(item.result.candidate.prk) || resolveIdentity(item) !== "REVIEW_REQUIRED" ||
+            classify(item.identityEvidence.local.score ?? 0) === "reject" || classify(item.subqScore.subqScorePct) !== "approve")
+            continue;
+        const promoted = asConfirmedIdentity(item.result);
+        const promotedMatches = confirmedPanelMatches(item, promoted);
+        if (confirmed.some((other) => !compatiblePanelMatches(other, promotedMatches)))
+            continue;
+        confirmPanelWithSubq(item, promoted, `SubQ تطابق هویت پنل را تأیید کرد (${item.subqScore.subqScorePct}٪)`);
+        confirmed.push(confirmedPanelMatches(item));
+    }
+    return downgradedPrks;
 }
 function applySubqVote(item, vote, target, config) {
     item.identityEvidence.noul = vote.noul;
@@ -203,17 +258,7 @@ function applySubqVote(item, vote, target, config) {
         (item.extraction === "empty" || item.subqCorroboratableOffers.length > 0 ||
             item.offers.some((offer) => offer.torobIdentity?.status === "MATCH_CONFIRMED")) &&
         item.sellerAssessments.every((assessment) => assessment.conflictingAttributes.length === 0)) {
-        const reason = "SubQ تطابق را با پشتوانهٔ شواهد فنی مستقل تأیید کرد";
-        item.identityEvidence = { ...item.identityEvidence, status: "confirmed", reason };
-        item.result = { ...item.result, status: "MATCH_CONFIRMED", verdict: "approve", rejected: false, needsReview: false };
-        for (const index of item.subqCorroboratableOffers) {
-            const assessment = { ...item.sellerAssessments[index], status: "MATCH_CONFIRMED", confidenceReason: reason };
-            item.sellerAssessments[index] = assessment;
-            const offer = item.offers[index];
-            item.offers[index] = { ...offer, torobIdentity: { ...offer.torobIdentity, status: "MATCH_CONFIRMED", reason, assessment } };
-            const match = item.sellerMatches[index];
-            item.sellerMatches[index] = { ...match, status: "MATCH_CONFIRMED", verdict: "approve", rejected: false, needsReview: false };
-        }
+        confirmPanelWithSubq(item, asConfirmedIdentity(item.result), "SubQ تطابق را با پشتوانهٔ شواهد فنی مستقل تأیید کرد");
     }
     else {
         reviewInspectedPanel(item, target, vote.noul >= config.confirmAt
@@ -387,7 +432,14 @@ async function resolveTorobSource(options) {
     const profile = (0, torob_query_1.decomposeTargetProduct)(options.productName, options.sku);
     const codeless = profile.isCodeless;
     const legacyAI = (0, config_1.legacyTorobAIEnabled)();
-    const supervisor = options.matchConfig?.subqSupervisor;
+    const subqIdentityConfig = options.matchConfig?.subqIdentityConfig;
+    const subqApiEnabled = subqIdentityConfig?.enabled !== false && subqIdentityConfig?.mode !== "local_instant_only";
+    const subqApiKey = subqIdentityConfig?.apiKey?.trim();
+    let subqBatchIdentity = subqIdentityConfig && {
+        status: subqApiEnabled && !subqApiKey ? "not_configured" : "skipped",
+        evaluatedCount: 0, confirmedPrks: [], downgradedPrks: [], latencyMs: 0,
+    };
+    const supervisor = subqIdentityConfig ? undefined : options.matchConfig?.subqSupervisor;
     let subqReview = supervisor && {
         status: "skipped", eligiblePanels: 0, requests: 0, answeredPanels: 0,
         reason: "پنل واجد شرایط داوری SubQ در دسترس نیست",
@@ -472,7 +524,7 @@ async function resolveTorobSource(options) {
         const extractedOfferCount = item.offers.length;
         const offersTruncated = Boolean(item.read.data?.offersTruncated ||
             (reportedSellerCount != null && reportedSellerCount > extractedOfferCount));
-        const coverageStatus = item.read.blocked || item.extraction === "unavailable" ? "unavailable"
+        const coverageStatus = item.read.blocked || item.read.challenged || item.extraction === "unavailable" ? "unavailable"
             : item.extraction === "incomplete" ? "uncertain"
                 : offersTruncated ? "partial"
                     : "complete_within_scope";
@@ -520,6 +572,7 @@ async function resolveTorobSource(options) {
             url: (0, torob_payload_1.torobProductUrl)(item.result.candidate.prk),
             matchConfidence: Math.max(0, Math.min(1, (item.result.score ?? 0) / 100)),
             score: item.result.score,
+            ...(item.subqScore ? { ...item.subqScore, localScore: item.identityEvidence.local.score } : {}),
             reportedSellerCount,
             extractedOfferCount,
             ownStoreOfferCount,
@@ -833,6 +886,7 @@ async function resolveTorobSource(options) {
                 torobEvidence: buildIdentityEvidence(),
                 rejectedPanelPrks: rejectedBeforeDetails(),
                 ...(subqReview ? { subqReview } : {}),
+                ...(subqBatchIdentity ? { subqBatchIdentity } : {}),
                 ...(searchTrace?.discoveryDiagnostics ? { discoveryDiagnostics: searchTrace.discoveryDiagnostics } : {}),
                 ...(status === "IDENTITY_MISMATCH" || status === "REVIEW_REQUIRED" ? { identityStatus: status } : {}),
             },
@@ -939,10 +993,10 @@ async function resolveTorobSource(options) {
         }
         const decoded = read.data === undefined ? null : (0, torob_payload_1.decodeTorobSearch)(read.data, req.limit, req.page ?? 1);
         const issue = read.issue ?? decoded?.issue;
-        if (!isCached && options.cache && decoded && !issue && !read.blocked && !read.unavailable) {
+        if (!isCached && options.cache && decoded && !issue && !read.blocked && !read.challenged && !read.unavailable) {
             options.cache.setSearch(key, read, decoded.candidates.length === 0, options.now.getTime());
         }
-        if (read.blocked) {
+        if (read.blocked || read.challenged) {
             accessRestricted = true;
             stoppingReason = "access_restricted";
             search.queries.push({
@@ -1417,7 +1471,7 @@ async function resolveTorobSource(options) {
         else {
             apiRequestsMade++;
             read = await singleFlight("details", cacheKey, () => options.details(card, Math.min(remaining, budgets.detailsTimeoutMs)));
-            if (options.cache && !read.blocked && !read.unavailable && !read.issue && read.data) {
+            if (options.cache && !read.blocked && !read.challenged && !read.unavailable && !read.issue && read.data) {
                 options.cache.setDetails(cacheKey, read, options.now.getTime());
             }
         }
@@ -1444,7 +1498,7 @@ async function resolveTorobSource(options) {
             }
             const batchCards = plan.cards.slice(i, i + Math.min(budgets.detailsConcurrency, budgets.maxDetails - inspected.length));
             const results = (await Promise.all(batchCards.map(inspectOne))).filter((x) => Boolean(x));
-            if (results.some((item) => item.read.blocked)) {
+            if (results.some((item) => item.read.blocked || item.read.challenged)) {
                 accessRestricted = true;
                 stoppingReason = "access_restricted";
                 break;
@@ -1465,7 +1519,7 @@ async function resolveTorobSource(options) {
     await inspectShortlist(initialPlan);
     // Keep the direct card and its evidence while using the remaining discovery budget for an empty listing.
     const directCard = inspected[0];
-    if (directLookup && directCard?.extraction === "empty" && !directCard.read.blocked &&
+    if (directLookup && directCard?.extraction === "empty" && !directCard.read.blocked && !directCard.read.challenged &&
         directCard.identityEvidence.status !== "rejected") {
         directLookup = false;
         stoppingReason = "scope_completed";
@@ -1564,11 +1618,11 @@ async function resolveTorobSource(options) {
             else {
                 apiRequestsMade++;
                 simRead = await singleFlight("similar", simKey, () => options.similar(nextSeed.result.candidate, ROW_LIMIT, Math.min(searchTimeLeft, budgets.searchTimeoutMs)));
-                if (options.cache && !simRead.blocked && !simRead.unavailable && !simRead.issue && simRead.data !== undefined) {
+                if (options.cache && !simRead.blocked && !simRead.challenged && !simRead.unavailable && !simRead.issue && simRead.data !== undefined) {
                     options.cache.setSimilar(simKey, simRead, options.now.getTime());
                 }
             }
-            if (simRead.blocked) {
+            if (simRead.blocked || simRead.challenged) {
                 accessRestricted = true;
                 stoppingReason = "access_restricted";
                 break;
@@ -1601,7 +1655,7 @@ async function resolveTorobSource(options) {
     }
     // Closed-loop search resumption when no independent external offers are verified yet (including self-only panels),
     // OR when inspected card/seller listings reveal unseen market phrasing on fragmented codeless products.
-    const hasExternalVerifiedOffersYet = () => inspected.some((item) => item.read.blocked || verifiedExternalOffers(item).length > 0);
+    const hasExternalVerifiedOffersYet = () => inspected.some((item) => item.read.blocked || item.read.challenged || verifiedExternalOffers(item).length > 0);
     const totalConfirmedExternalSellers = () => inspected.reduce((sum, item) => sum + verifiedExternalOffers(item).length, 0);
     const onlySelfStoreVerifiedSoFar = () => !hasExternalVerifiedOffersYet() &&
         inspected.some((item) => verifiedOwnOffers(item).length > 0 || buildItemPanelEvidence(item).ownStoreOfferCount > 0);
@@ -1671,7 +1725,7 @@ async function resolveTorobSource(options) {
             stoppingReason = "request_budget";
     }
     verifyDurationMs = Date.now() - verifyStart;
-    const blocked = inspected.find((item) => item.read.blocked);
+    const blocked = inspected.find((item) => item.read.blocked || item.read.challenged);
     const reviewConfig = (0, config_1.getTorobSubqReviewConfig)();
     const canSendToSubq = (item) => item.identityEvidence.status !== "rejected" &&
         !item.result.hasConflict && item.result.titleState === "present" &&
@@ -1684,7 +1738,7 @@ async function resolveTorobSource(options) {
         config: reviewConfig,
         legacy,
     });
-    if (!blocked && !legacyAI && supervisor) {
+    if (!blocked && !accessRestricted && !legacyAI && supervisor) {
         const gray = inspected.filter((item) => item.identityEvidence.status === "ambiguous" && canSendToSubq(item));
         const { votes, report } = await requestVotes(supervisor, gray);
         subqReview = report;
@@ -1750,7 +1804,7 @@ async function resolveTorobSource(options) {
             return 3;
         return 2;
     };
-    const inspectedRanked = [...inspected].sort((a, b) => {
+    const rankInspectedPanels = () => [...inspected].sort((a, b) => {
         const ra = rankPanelEntry(a);
         const rb = rankPanelEntry(b);
         if (rb.tier !== ra.tier)
@@ -1763,8 +1817,56 @@ async function resolveTorobSource(options) {
             return rb.utility - ra.utility;
         if (rb.confirmedExt !== ra.confirmedExt)
             return rb.confirmedExt - ra.confirmedExt;
-        return rb.score - ra.score;
+        return rb.score - ra.score || (subqIdentityConfig ? a.result.candidate.prk.localeCompare(b.result.candidate.prk, "en") : 0);
     });
+    let inspectedRanked = rankInspectedPanels();
+    if (subqIdentityConfig && subqApiEnabled && subqApiKey && !blocked && !accessRestricted) {
+        const eligible = inspectedRanked.filter((item) => canSendToSubq(item) && !item.result.rejected &&
+            item.result.status !== "IDENTITY_MISMATCH" && item.parentGate !== "PARENT_HARD_CONFLICT");
+        if (eligible.length > 1 || (eligible.length === 1 && resolveIdentity(eligible[0]) === "REVIEW_REQUIRED")) {
+            const batch = await (0, systemone_supervisor_1.evaluateSubqBatchPanelIdentity)({
+                productName: target.productName,
+                sku: target.sku,
+                category: options.category,
+                targetTitle,
+                panels: eligible.map((item) => ({
+                    prk: item.result.candidate.prk,
+                    titleFa: item.result.candidate.titleFa,
+                    titleEn: item.result.candidate.titleEn,
+                    parsed: item.result.parsed,
+                    sellerTitles: item.offers.filter((offer) => offer.torobIdentity?.status !== "IDENTITY_MISMATCH").map((offer) => offer.listingTitle),
+                    locallyConfirmed: resolveIdentity(item) === "MATCH_CONFIRMED",
+                })),
+                confidentialNumbers: [...(options.confidentialNumbers ?? []), options.anchorPriceToman ?? 0],
+                apiKey: subqApiKey,
+                baseUrl: subqIdentityConfig.baseUrl,
+                model: subqIdentityConfig.model,
+            });
+            for (const item of eligible) {
+                const prk = item.result.candidate.prk;
+                if (!Object.hasOwn(batch.scoresByPrk, prk))
+                    continue;
+                item.subqScore = batch.scoresByPrk[prk];
+                item.identityEvidence.noul = item.subqScore.subqNoul;
+            }
+            const downgradedPrks = batch.status === "ok" ? applySubqBatchDecisions(inspectedRanked, target, subqIdentityConfig) : [];
+            subqBatchIdentity = {
+                status: batch.status,
+                evaluatedCount: batch.evaluatedCount,
+                latencyMs: batch.latencyMs,
+                confirmedPrks: [],
+                downgradedPrks,
+                ...(batch.evaluatedCount > 0 ? { model: subqIdentityConfig.model } : {}),
+                ...(batch.error ? { apiError: batch.error } : {}),
+            };
+            for (const item of eligible) {
+                if (item.subqScore)
+                    rawEvidenceByPrk.set(item.result.candidate.prk, buildItemPanelEvidence(item));
+            }
+            if (batch.status === "ok")
+                inspectedRanked = rankInspectedPanels();
+        }
+    }
     const primary = inspectedRanked[0];
     if (!primary)
         return fail("EXTRACTION_INCOMPLETE", "مهلت دریافت جزئیات کارت ترب پایان یافت");
@@ -1784,7 +1886,8 @@ async function resolveTorobSource(options) {
         reason = searchRank.blockers?.at(-1) ?? "چند کارت هم‌زمان به محصول می‌خورند";
         reviewInspectedPanel(primary, target, reason);
     }
-    if (legacyAI && !blocked && canSendToSubq(primary)) {
+    const batchAttempted = subqBatchIdentity?.status === "ok" || subqBatchIdentity?.status === "error";
+    if (legacyAI && !blocked && !accessRestricted && !batchAttempted && canSendToSubq(primary)) {
         const aiCandidates = [primary, ...inspectedRanked.filter((item) => item !== primary && canSendToSubq(item))];
         if (options.matchConfig?.aiIdentityEnabled && (!primary.adminConfirmed || aiCandidates.length > 1) && await (0, client_1.aiEnabled)()) {
             aiIdentityCheck = await (0, client_1.verifyTorobMatchesWithAI)({
@@ -1823,8 +1926,8 @@ async function resolveTorobSource(options) {
         const confirmed = inspectedRanked.filter((item) => (item.extraction === "extracted" || item.extraction === "empty") &&
             resolveIdentity(item) === "MATCH_CONFIRMED" && !item.result.hasConflict);
         // Seller descriptions can establish decisive attributes that the parent card did not mention.
-        const identities = confirmed.map((item) => [item.result, ...item.sellerMatches.filter((match) => match?.status === "MATCH_CONFIRMED")]);
-        if (identities.some((a, i) => identities.slice(i + 1).some((b) => a.some((left) => b.some((right) => !(0, matcher_1.areCompatibleConfirmedIdentities)(left, right)))))) {
+        const identities = confirmed.map((item) => confirmedPanelMatches(item, subqIdentityConfig ? asConfirmedIdentity(item.result) : item.result));
+        if (identities.some((a, i) => identities.slice(i + 1).some((b) => !compatiblePanelMatches(a, b)))) {
             identityStatus = "REVIEW_REQUIRED";
             reason = "چند کارت با هویت یا مشخصات متفاوت هم‌زمان با محصول سایت منطبق‌اند";
             for (const item of confirmed)
@@ -1998,6 +2101,14 @@ async function resolveTorobSource(options) {
         ...(panelEvidenceMap.get(candidate.prk) ? { panelEvidence: panelEvidenceMap.get(candidate.prk) } : {}),
     };
     const complete = status !== "EXTRACTION_INCOMPLETE" && status !== "SOURCE_UNAVAILABLE";
+    if (subqBatchIdentity?.status === "ok") {
+        subqBatchIdentity.confirmedPrks = inspectedRanked.filter((item) => item.subqScore && resolveIdentity(item) === "MATCH_CONFIRMED")
+            .map((item) => item.result.candidate.prk);
+    }
+    if (subqBatchIdentity && primary.subqScore) {
+        subqBatchIdentity.primarySubqNoul = primary.subqScore.subqNoul;
+        subqBatchIdentity.primarySubqScorePct = primary.subqScore.subqScorePct;
+    }
     return {
         source: "torob",
         prk: candidate.prk,
@@ -2027,6 +2138,7 @@ async function resolveTorobSource(options) {
             panelEvidence,
             torobEvidence: buildIdentityEvidence(),
             ...(subqReview ? { subqReview } : {}),
+            ...(subqBatchIdentity ? { subqBatchIdentity } : {}),
             discoveryDiagnostics,
             hybridIndexHintsUsed,
             selectedPanelPrks,

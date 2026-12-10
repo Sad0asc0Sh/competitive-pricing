@@ -288,7 +288,24 @@ export interface TorobSubqReview {
   reason: string;
 }
 
-export interface PanelCompetitiveEvidence {
+export interface TorobSubqPanelScore {
+  subqNoul: number;
+  subqScorePct: number;
+}
+
+export interface TorobSubqBatchIdentity {
+  status: "ok" | "skipped" | "error" | "not_configured";
+  evaluatedCount: number;
+  confirmedPrks: string[];
+  downgradedPrks: string[];
+  latencyMs: number;
+  model?: string;
+  primarySubqNoul?: number;
+  primarySubqScorePct?: number;
+  apiError?: string;
+}
+
+export interface PanelCompetitiveEvidence extends Partial<TorobSubqPanelScore> {
   prk: string;
   identityStatus: "MATCH_CONFIRMED" | "REVIEW_REQUIRED" | "IDENTITY_MISMATCH";
   classification?: DiscoveryCardClassification;
@@ -296,6 +313,7 @@ export interface PanelCompetitiveEvidence {
   url?: string | null;
   matchConfidence: number;
   score?: number | null;
+  localScore?: number | null;
   reportedSellerCount: number | null;
   extractedOfferCount: number;
   ownStoreOfferCount: number;
@@ -393,6 +411,7 @@ export interface TorobSourceAssessment {
   panelEvidence?: PanelCompetitiveEvidence[];
   torobEvidence?: TorobPanelIdentityEvidence[];
   subqReview?: TorobSubqReview;
+  subqBatchIdentity?: TorobSubqBatchIdentity;
   discoveryDiagnostics?: TorobPrkDiagnostic[];
   selectedPanelPrks?: string[];
   selfOnlyPanelPrks?: string[];
@@ -616,6 +635,7 @@ export interface SystemOneSupervisorReport {
   /** وضعیت اتصال واقعی به API ناظر: غیرفعال | بدون توکن | موفق | خطا */
   apiStatus?: "disabled" | "not_configured" | "ok" | "error" | "skipped";
   apiError?: string;
+  subqBatchIdentity?: TorobSubqBatchIdentity;
   overallNoul: number;
   overallScorePct: number;
   rejectBelowPct: number;
