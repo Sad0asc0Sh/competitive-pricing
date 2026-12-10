@@ -465,7 +465,7 @@ export function inspectSellerOffers(
 
   // لایهٔ مشخصات ساختاری کارت (سطح ۴ در سلسله‌مراتب شواهد) به‌صورت جداگانه حفظ می‌شود تا با عنوان فروشنده قاطی نشود.
   const cardSpecsParsed = candidate.specs?.length
-    ? parseIdentityTitle(contextTitle || candidate.titleFa || "", candidate.specs)
+    ? parseIdentityTitle(contextTitle || candidate.titleFa || "", candidate.specs, targetTitle.brands)
     : undefined;
   const cardSpecsConflictTarget = cardSpecsParsed ? conflictingEvidence(targetTitle, cardSpecsParsed) : undefined;
   const cardTitleConflictTarget = cardResult.parsed ? conflictingEvidence(targetTitle, cardResult.parsed) : undefined;

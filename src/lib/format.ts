@@ -116,4 +116,5 @@ export const strategyLabel: Record<string, string> = {
   reference: "قیمت مرجع بازار",
   cost_plus: "تمام‌شده همکار + سود هدف",
   no_data: "بدون داده",
+  identity_unconfirmed: "نیازمند تأیید هویت",
 };

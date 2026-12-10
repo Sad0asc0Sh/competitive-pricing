@@ -1,0 +1,86 @@
+{
+  "provenance": {
+    "product": "Full catalog title supplied by the user.",
+    "panels": "Eight PRKs and Persian titles captured in the Torob inspection, including the primary card's bilingual brand field.",
+    "offers": "The primary seller count is 36 as reported by the user. Seller IDs, channels and prices are representative test data. The fixture models 51 offers including seven duplicates.",
+    "incompatiblePanels": "Test cards for the reported neighboring models, a memory-card bundle and a different brand."
+  },
+  "observedAt": "2026-12-10T07:18:05.592Z",
+  "product": {
+    "name": "دوربین مداربسته بیسیم(با بهره گیری از سرور های داخلی) برایتون مدل IOT-73P8",
+    "model": "IOT-73P8",
+    "testAnchorPriceToman": 12000000
+  },
+  "primaryPrk": "e1eade33-78dc-4926-8077-fb4569ab7efd",
+  "panels": [
+    {
+      "prk": "e1eade33-78dc-4926-8077-fb4569ab7efd",
+      "titleFa": "دوربین مداربسته بیسیم برایتون مدل IOT-73P8 رزولوشن ۳ مگاپیکسل",
+      "specs": [{ "key": "برند", "value": "Briton (برایتون)" }],
+      "onlineSellerIds": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+      "inPersonSellerIds": [31, 32, 33, 34, 35, 36]
+    },
+    {
+      "prk": "d37ff653-b993-47fc-9184-220bd99e7c0d",
+      "titleFa": "دوربین مداربسته بیسیم و تحت شبکه (WIFI) برایتون مدل IOT-73P8 3M - جهت مشاوره و خرید تماس بگیرید",
+      "onlineSellerIds": [1, 37, 38]
+    },
+    {
+      "prk": "9a31aeec-6365-4437-963d-a6748dd4d6b6",
+      "titleFa": "دوربین مداربسته بی‌سیم برایتون مدل IOT-73P8 سه مگاپیکسل",
+      "onlineSellerIds": [2, 39]
+    },
+    {
+      "prk": "b4ca019d-d344-48d0-bc5f-73a150ac4c71",
+      "titleFa": "دوربین مداربسته وای‌فای ۳ مگاپیکسل برایتون مدل IOT-73P8",
+      "onlineSellerIds": [3, 40]
+    },
+    {
+      "prk": "429b0fc3-0086-4a3e-add9-66a3fd9b03b8",
+      "titleFa": "دوربین مداربسته بیسیم برایتون مدل IOT-73P8",
+      "onlineSellerIds": [4, 41, 42]
+    },
+    {
+      "prk": "6ffae2fe-5618-4bd2-a1b5-601077c616a3",
+      "titleFa": "دوربین مداربسته وای فای چرخشی برایتون مدل IOT-73P8",
+      "onlineSellerIds": [5, 43]
+    },
+    {
+      "prk": "3ed20b17-0fcf-4ae2-a83f-96c46805c5a5",
+      "titleFa": "دوربین مداربسته تحت شبکه بی سیم برایتون مدل IOT-73P8",
+      "onlineSellerIds": [44]
+    },
+    {
+      "prk": "d99b6ec7-616f-4489-83fe-a40318cdf9b9",
+      "titleFa": "دوربین وای‌فای گردان برایتون مدل IOT-73P8",
+      "onlineSellerIds": [6, 7]
+    }
+  ],
+  "incompatiblePanels": [
+    {
+      "prk": "fixture-sibling-73p8-5",
+      "titleFa": "دوربین مداربسته بیسیم برایتون مدل IOT-73P8/5",
+      "onlineSellerIds": [81]
+    },
+    {
+      "prk": "fixture-sibling-73p8m",
+      "titleFa": "دوربین مداربسته بیسیم برایتون مدل IOT-73P8M",
+      "onlineSellerIds": [82]
+    },
+    {
+      "prk": "fixture-sibling-74p8m",
+      "titleFa": "دوربین مداربسته بیسیم برایتون مدل IOT-74P8M",
+      "onlineSellerIds": [83]
+    },
+    {
+      "prk": "fixture-memory-bundle",
+      "titleFa": "دوربین مداربسته بیسیم برایتون مدل IOT-73P8 (به همراه کارت حافظه 64 گیگابایت)",
+      "onlineSellerIds": [84]
+    },
+    {
+      "prk": "fixture-other-brand",
+      "titleFa": "دوربین مداربسته بیسیم داهوا مدل IOT-73P8",
+      "onlineSellerIds": [85]
+    }
+  ]
+}

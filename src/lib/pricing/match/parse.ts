@@ -20,6 +20,8 @@ import {
   USED_PHRASES,
   brandForCodePrefix,
   brandFromCodeShape,
+  brandInfo,
+  catalogBrandIds,
   isAccessoryClass,
   scanBrands,
   scanClasses,
@@ -1103,9 +1105,66 @@ export interface IdentitySpec {
   value: string;
 }
 
+const BRAND_CONTEXT_END = [...COMPAT_MARKERS, ...COMPANION_MARKERS, ["طرح"]];
+
+function isCatalogBrandWord(token: string, productClass?: string): boolean {
+  return /^\p{L}{3,}$/u.test(token) && classifyDescriptorToken(token, productClass).group === "unknown" &&
+    !Object.keys(scanFeatures([token])).length;
+}
+
+function statedCatalogBrand(title: ParsedTitle): string[] {
+  const marker = title.tokens.findIndex((token) => token === "برند" || token === "brand");
+  const end = firstMarker(title.tokens, BRAND_CONTEXT_END);
+  const word = title.tokens[marker + 1];
+  const next = title.tokens[marker + 2];
+  if (marker < 0 || (end >= 0 && marker >= end) || !word || !title.words.includes(word) ||
+      !isCatalogBrandWord(word, title.head?.cls) || (next && !["مدل", "model"].includes(next) && !looksLikeCode(next))) return [];
+  return catalogBrandIds(word);
+}
+
+/** A single unclassified word in the catalog's brand slot beside a complete model code. */
+export function parseMatchTargetTitle(text: string, opts: ParseOptions): ParsedTitle {
+  const title = parseTitle(text, opts);
+  const stated = opts.brand ? catalogBrandIds(opts.brand) : statedCatalogBrand(title);
+  if (stated.length) return { ...title, brands: [...new Set([...title.brands, ...stated])] };
+  if (!title.head || title.brands.length || title.impliedBrands.length) return title;
+  const codes = title.codes.filter((code) => !code.inCompat);
+  if (codes.length !== 1 || codes[0].canon.length < 6) return title;
+  const codeIndex = title.tokens.indexOf(codes[0].raw.toLowerCase());
+  const modelMarker = ["مدل", "model"].includes(title.tokens[codeIndex - 1]);
+  const brandIndex = codeIndex - (modelMarker ? 2 : 1);
+  const word = title.tokens[brandIndex];
+  const isBrandWord = (token: string) => isCatalogBrandWord(token, title.head?.cls);
+  if (brandIndex < title.head.at + title.head.len || !word || !title.words.includes(word) || !isBrandWord(word) ||
+      firstMarker(title.tokens, BRAND_CONTEXT_END) >= 0) return title;
+
+  // Allow a parenthetical description while retaining the full title for identity checks.
+  const outsideParentheses = text.replace(/\([^()]*\)/g, " ");
+  const labelWords = outsideParentheses === text ? title.words : parseTitle(outsideParentheses, opts).words;
+  const brandWords = labelWords.filter(isBrandWord);
+  return brandWords.length === 1 && brandWords[0] === word ? { ...title, brands: catalogBrandIds(word) } : title;
+}
+
+/** Corroborate an unlisted brand in the card's own title, using its exact model as an anchor. */
+export function corroborateCatalogBrand(card: ParsedTitle, target: ParsedTitle): ParsedTitle {
+  const brand = target.brands.length === 1 ? target.brands[0] : undefined;
+  if (!brand || brandInfo(brand) || card.brands.length || card.impliedBrands.length) return card;
+  const sameModel = target.codes.some((code) => !code.inCompat && code.canon.length >= 6 &&
+    card.codes.some((other) => !other.inCompat && other.canon === code.canon));
+  if (!sameModel) return card;
+
+  const end = firstMarker(card.tokens, BRAND_CONTEXT_END);
+  const words = card.tokens.slice(0, end < 0 ? undefined : end);
+  const label = tokenize(brand);
+  if (!words.some((_, i) => label.every((part, j) => words[i + j] === part))) return card;
+  return { ...card, brands: [brand] };
+}
+
 /** Only named identity fields can add evidence to a card title. */
-export function parseIdentityTitle(text: string, specs?: IdentitySpec[]): ParsedTitle {
-  const title = parseTitle(text);
+export function parseIdentityTitle(text: string, specs?: IdentitySpec[], expectedBrands: string[] = []): ParsedTitle {
+  const parsed = parseTitle(text);
+  const stated = statedCatalogBrand(parsed);
+  const title = stated.length ? { ...parsed, brands: [...new Set([...parsed.brands, ...stated])] } : parsed;
   if (!specs?.length) return title;
   const attrs = Object.fromEntries(Object.entries(title.attrs).map(([key, values]) => [key, [...values]]));
   const codes = [...title.codes];
@@ -1132,7 +1191,7 @@ export function parseIdentityTitle(text: string, specs?: IdentitySpec[]): Parsed
     const value = normalizeText(spec.value);
     if (!value || value.length > 100) continue;
     if (/^(?:برند|نام برند|سازنده|نام سازنده|brand|manufacturer)$/.test(key)) {
-      const specBrands = parseTitle(`برند ${value}`).brands;
+      const specBrands = catalogBrandIds(spec.value, expectedBrands);
       if (brands.length && specBrands.some((brand) => !brands.includes(brand))) {
         evidenceConflicts.push("برند در عنوان و مشخصات ترب متفاوت است");
       }

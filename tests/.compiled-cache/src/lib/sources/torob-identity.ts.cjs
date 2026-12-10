@@ -409,7 +409,7 @@ function inspectSellerOffers(target, targetTitle, cardResult, offers, context) {
     const canonicalTitle = candidate.titleFa || candidate.titleEn || "";
     // لایهٔ مشخصات ساختاری کارت (سطح ۴ در سلسله‌مراتب شواهد) به‌صورت جداگانه حفظ می‌شود تا با عنوان فروشنده قاطی نشود.
     const cardSpecsParsed = candidate.specs?.length
-        ? (0, parse_1.parseIdentityTitle)(contextTitle || candidate.titleFa || "", candidate.specs)
+        ? (0, parse_1.parseIdentityTitle)(contextTitle || candidate.titleFa || "", candidate.specs, targetTitle.brands)
         : undefined;
     const cardSpecsConflictTarget = cardSpecsParsed ? conflictingEvidence(targetTitle, cardSpecsParsed) : undefined;
     const cardTitleConflictTarget = cardResult.parsed ? conflictingEvidence(targetTitle, cardResult.parsed) : undefined;

@@ -280,6 +280,14 @@ export interface TorobPanelIdentityEvidence {
   };
 }
 
+export interface TorobSubqReview {
+  status: "skipped" | "disabled" | "not_configured" | "ok" | "error" | "partial";
+  eligiblePanels: number;
+  requests: number;
+  answeredPanels: number;
+  reason: string;
+}
+
 export interface PanelCompetitiveEvidence {
   prk: string;
   identityStatus: "MATCH_CONFIRMED" | "REVIEW_REQUIRED" | "IDENTITY_MISMATCH";
@@ -384,6 +392,7 @@ export interface TorobSourceAssessment {
   coverage?: TorobCoverageDiagnostics;
   panelEvidence?: PanelCompetitiveEvidence[];
   torobEvidence?: TorobPanelIdentityEvidence[];
+  subqReview?: TorobSubqReview;
   discoveryDiagnostics?: TorobPrkDiagnostic[];
   selectedPanelPrks?: string[];
   selfOnlyPanelPrks?: string[];
@@ -407,6 +416,7 @@ export interface TorobInquiryReport {
   offerIdentityCounts?: Record<TorobOfferIdentity["status"], number>;
   coverage?: TorobCoverageDiagnostics;
   panelEvidence?: PanelCompetitiveEvidence[];
+  subqReview?: TorobSubqReview;
   discoveryDiagnostics?: TorobPrkDiagnostic[];
   selectedPanelPrks?: string[];
   selfOnlyPanelPrks?: string[];
@@ -1186,6 +1196,7 @@ export interface CompetitivePositionReport {
     | "market_reference"
     | "cost_plus_target"
     | "no_data"
+    | "identity_unconfirmed"
     | "leader_sole_gap"
     | "provisional_market_percentile";
   /** فاصله قیمت ما از رهبر منفرد بازار (٪) — null = بدون رهبر منفرد */

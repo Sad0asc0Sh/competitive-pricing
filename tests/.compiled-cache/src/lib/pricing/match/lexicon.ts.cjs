@@ -8,6 +8,7 @@ exports.areBrandsCompatible = areBrandsCompatible;
 exports.areBrandSetsCompatible = areBrandSetsCompatible;
 exports.areKnownBrandSetsCompatible = areKnownBrandSetsCompatible;
 exports.scanBrands = scanBrands;
+exports.catalogBrandIds = catalogBrandIds;
 exports.brandForCodePrefix = brandForCodePrefix;
 exports.brandFromCodeShape = brandFromCodeShape;
 exports.scanClasses = scanClasses;
@@ -208,6 +209,22 @@ function scanBrands(tokens) {
         }
     }
     return { ids: [...ids], consumed };
+}
+/** A catalog brand field may name a manufacturer outside the alias dictionary. */
+function catalogBrandIds(value, expected = []) {
+    const label = (0, text_1.normalizeText)(value?.split(/[|/()،,]/, 1)[0]);
+    if (!label || label.length > 70 || !/^[\p{L}\p{N} -]+$/u.test(label) || !/\p{L}/u.test(label) ||
+        /^(?:برند|سازنده|بدون برند|متفرقه|نامشخص|ناشناخته|ندارد|سایر|none|unknown|unbranded|no brand|generic|other)$/.test(label)) {
+        return [];
+    }
+    const known = scanBrands(["برند", ...(0, text_1.tokenize)((0, text_1.normalizeText)(value))]).ids;
+    if (known.length)
+        return known;
+    const alternate = (0, text_1.normalizeText)(/^[^()]+\(([^()]+)\)\s*$/.exec(value ?? "")?.[1]);
+    const latin = /^[a-z\d -]+$/;
+    const persian = /^[\p{Script=Arabic}\d -]+$/u;
+    const bilingual = (latin.test(label) && persian.test(alternate)) || (persian.test(label) && latin.test(alternate));
+    return [bilingual && expected.includes(alternate) ? alternate : label];
 }
 /** پیشوند کد که معمولاً حذف می‌شود ⇒ برند مربوط (DS ⇒ hikvision) */
 const PREFIX_TO_BRAND = new Map();

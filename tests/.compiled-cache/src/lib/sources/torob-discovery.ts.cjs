@@ -390,10 +390,15 @@ async function resolveTorobSource(options) {
         approveAbovePct: options.matchConfig?.approveAbovePct,
         descriptorPolicy: options.matchConfig?.descriptorPolicy,
     };
-    const targetTitle = (0, parse_1.parseTitle)(target.productName, { sku: target.sku });
+    const targetTitle = (0, parse_1.parseMatchTargetTitle)(target.productName, { sku: target.sku });
     const profile = (0, torob_query_1.decomposeTargetProduct)(options.productName, options.sku);
     const codeless = profile.isCodeless;
     const legacyAI = (0, config_1.legacyTorobAIEnabled)();
+    const supervisor = options.matchConfig?.subqSupervisor;
+    let subqReview = supervisor && {
+        status: "skipped", eligiblePanels: 0, requests: 0, answeredPanels: 0,
+        reason: "پنل واجد شرایط داوری SubQ در دسترس نیست",
+    };
     let directLookup = Boolean(options.prk);
     const mode = options.mode ?? options.matchConfig?.discoveryMode ?? "interactive";
     const budgets = resolveDiscoveryBudgets(mode, codeless, options.budgets);
@@ -826,6 +831,7 @@ async function resolveTorobSource(options) {
                 search: searchTrace,
                 coverage,
                 torobEvidence: buildIdentityEvidence(),
+                ...(subqReview ? { subqReview } : {}),
                 ...(searchTrace?.discoveryDiagnostics ? { discoveryDiagnostics: searchTrace.discoveryDiagnostics } : {}),
                 ...(status === "IDENTITY_MISMATCH" || status === "REVIEW_REQUIRED" ? { identityStatus: status } : {}),
             },
@@ -1673,7 +1679,6 @@ async function resolveTorobSource(options) {
     }
     verifyDurationMs = Date.now() - verifyStart;
     const blocked = inspected.find((item) => item.read.blocked);
-    const supervisor = options.matchConfig?.subqSupervisor;
     const reviewConfig = (0, config_1.getTorobSubqReviewConfig)();
     const canSendToSubq = (item) => item.identityEvidence.status !== "rejected" &&
         !item.result.hasConflict && item.result.titleState === "present" &&
@@ -1688,7 +1693,8 @@ async function resolveTorobSource(options) {
     });
     if (!blocked && !legacyAI && supervisor) {
         const gray = inspected.filter((item) => item.identityEvidence.status === "ambiguous" && canSendToSubq(item));
-        const votes = await requestVotes(supervisor, gray);
+        const { votes, report } = await requestVotes(supervisor, gray);
+        subqReview = report;
         for (const item of gray) {
             const vote = votes.get(item.result.candidate.prk);
             if (vote)
@@ -1799,7 +1805,9 @@ async function resolveTorobSource(options) {
             }
         }
         if (supervisor?.enabled && supervisor.mode !== "local_instant_only" && primary.extraction === "extracted") {
-            const vote = (await requestVotes(supervisor, [primary], true)).get(candidate.prk);
+            const { votes, report } = await requestVotes(supervisor, [primary], true);
+            subqReview = report;
+            const vote = votes.get(candidate.prk);
             if (vote?.noul != null) {
                 primary.identityEvidence.noul = vote.noul;
                 const subqPct = Math.round(vote.noul * 100);
@@ -2025,6 +2033,7 @@ async function resolveTorobSource(options) {
             coverage,
             panelEvidence,
             torobEvidence: buildIdentityEvidence(),
+            ...(subqReview ? { subqReview } : {}),
             discoveryDiagnostics,
             hybridIndexHintsUsed,
             selectedPanelPrks,

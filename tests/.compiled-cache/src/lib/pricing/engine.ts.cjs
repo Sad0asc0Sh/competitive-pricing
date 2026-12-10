@@ -496,6 +496,7 @@ function runPricingPipeline(source, ctx) {
             reportedSellers: source.torob.reportedSellers,
             ...(source.torob.coverage ? { coverage: source.torob.coverage } : {}),
             ...(source.torob.panelEvidence ? { panelEvidence: source.torob.panelEvidence } : {}),
+            ...(source.torob.subqReview ? { subqReview: source.torob.subqReview } : {}),
             ...(source.torob.selectedPanelPrks ? { selectedPanelPrks: source.torob.selectedPanelPrks } : {}),
             ...(source.torob.selfOnlyPanelPrks ? { selfOnlyPanelPrks: source.torob.selfOnlyPanelPrks } : {}),
             ...(source.torob.reviewPanelPrks ? { reviewPanelPrks: source.torob.reviewPanelPrks } : {}),
@@ -526,9 +527,22 @@ function runPricingPipeline(source, ctx) {
                 ownStoreOnlyOnPrimary: source.torob.ownStoreOnlyOnPrimary,
                 target: { name: ctx.productName, sku: ctx.sku } },
         });
+        const subq = source.torob.subqReview;
+        if (subq) {
+            log({
+                step: "subq_identity_review",
+                title: "داوری هویت پنل‌های ترب با SubQ",
+                message: `${subq.reason} · ${fa(subq.requests)} درخواست · ${fa(subq.answeredPanels)} پاسخ معتبر برای ${fa(subq.eligiblePanels)} پنل واجد شرایط`,
+                level: subq.status === "ok" || subq.status === "skipped" ? "info" : "warn",
+                data: { ...subq },
+            });
+        }
     }
     const stopWithoutPrice = () => {
-        const emptyPosition = (0, strategy_1.evaluateCompetitivePosition)(0, market, supply, "no_data");
+        const identityUnconfirmed = torobInquiry != null && torobInquiry.extractedOffers > 0 &&
+            (torobInquiry.status === "REVIEW_REQUIRED" || torobInquiry.status === "EXTRACTION_INCOMPLETE");
+        const stopStrategy = identityUnconfirmed ? "identity_unconfirmed" : "no_data";
+        const emptyPosition = (0, strategy_1.evaluateCompetitivePosition)(0, market, supply, stopStrategy);
         const emptyFloorCeiling = {
             monitoredSellersCount: 0,
             excludedOutliersCount: offers.length,
@@ -540,7 +554,7 @@ function runPricingPipeline(source, ctx) {
             appliedDiscountPct: 0,
             exactFloorRestored: 0,
             discoveryModeUsed: cfg.discount.mode ?? cfg.discount.basePriceMode,
-            explanation: "بدون داده کافی برای کشف کف و سقف بازار",
+            explanation: identityUnconfirmed ? "پیشنهادها استخراج شدند و در انتظار تأیید هویت هستند" : "بدون داده کافی برای کشف کف و سقف بازار",
         };
         const supervisor = (0, systemone_supervisor_1.evaluateSystemOneSupervisorSync)({
             productName: ctx.productName, source: marketSource, offers: marketOffers, supply, position: emptyPosition, floorCeiling: emptyFloorCeiling,
@@ -549,8 +563,8 @@ function runPricingPipeline(source, ctx) {
         });
         const rejected = torobInquiry?.status === "IDENTITY_MISMATCH" || (supervisor.enabled && supervisor.verdict === "reject");
         log({
-            step: "no_data",
-            title: "توقف قیمت‌گذاری",
+            step: stopStrategy,
+            title: identityUnconfirmed ? "قیمت‌گذاری در انتظار تأیید هویت" : "توقف قیمت‌گذاری",
             message: torobInquiry?.reason ?? (!source.ok && source.error
                 ? `داده معتبر از منبع دریافت نشد (${source.error}) و قیمت خرید همکار هم صفر است`
                 : `از ${source.offers.length} پیشنهاد دریافتی، هیچ پیشنهاد معتبری باقی نماند و قیمت خرید همکار ثبت نشده است`),
@@ -562,7 +576,7 @@ function runPricingPipeline(source, ctx) {
             lowestValid: market.lowest, marketMedian: market.median, marketMean: market.mean,
             modalConsensusPrice: market.modalConsensus, referencePrice: market.reference,
             supply, position: emptyPosition, floorCeiling: emptyFloorCeiling, supervisor,
-            finalPrice: null, basePrice: null, discountPct: null, strategy: "no_data", confidence: 0,
+            finalPrice: null, basePrice: null, discountPct: null, strategy: stopStrategy, confidence: 0,
             needsReview: true, rejectedBySupervisor: rejected,
             reviewReasons: [...reviewReasons, torobInquiry?.reason ?? "نه داده بازار موجود است و نه قیمت خرید/تامین"], steps,
         };

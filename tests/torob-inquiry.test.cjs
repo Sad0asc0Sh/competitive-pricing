@@ -514,7 +514,7 @@ test('direct API replays 22 rows with a full audit and extracts offers for the r
   assert.equal(result.torobInquiry.extractedOffers, 3)
   assert.equal(result.torobInquiry.validOffers, null)
   assert.equal(result.rejectedBySupervisor, false)
-  assert.equal(result.strategy, 'no_data')
+  assert.equal(result.strategy, 'identity_unconfirmed')
   assert.equal(result.finalPrice, null)
   assert.equal(result.discountPct, null)
   assert.ok(result.offers.every((offer) => !offer.included))

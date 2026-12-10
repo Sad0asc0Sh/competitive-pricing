@@ -1,7 +1,7 @@
 import { getAIConfig, getTorobSubqReviewConfig, resolveSubqRuntime } from "@/lib/ai/config";
 import { buildReviewPayload, buildTorobIdentityState, type ReviewPayloadInput } from "@/lib/ai/review-payload";
 import { callSubqSystemOneApi, SubqRequestError, subqQuestionLimit } from "@/lib/pricing/systemone-supervisor";
-import type { AIIdentityCheckMeta, RawOffer, SystemOneQuestionSpec, SystemOneSupervisorConfig } from "@/lib/pricing/types";
+import type { AIIdentityCheckMeta, RawOffer, SystemOneQuestionSpec, SystemOneSupervisorConfig, TorobSubqReview } from "@/lib/pricing/types";
 
 /**
  * لایه هوش مصنوعی — سازگار با هر API شبیه OpenAI (OpenAI, OpenRouter, Groq, Ollama, ...)
@@ -115,22 +115,34 @@ export async function reviewTorobPanelsWithSubq(input: {
   confidentialNumbers: number[];
   config: ReturnType<typeof getTorobSubqReviewConfig>;
   legacy?: boolean;
-}): Promise<Map<string, TorobSubqVote>> {
+}): Promise<{ votes: Map<string, TorobSubqVote>; report: TorobSubqReview }> {
   const unique = [...new Map(input.panels.map((panel) => [panel.prk, panel])).values()];
   const votes = new Map<string, TorobSubqVote>();
-  if (!unique.length) return votes;
+  let requests = 0;
+  let answeredPanels = 0;
+  const result = (status: TorobSubqReview["status"], reason: string) => ({
+    votes, report: { status, reason, eligiblePanels: unique.length, requests, answeredPanels },
+  });
+  if (!unique.length) return result("skipped", "پنل واجد شرایط داوری SubQ باقی نماند");
 
   const fail = (panels: { prk: string }[], reason: string) => {
     for (const { prk } of panels) votes.set(prk, { noul: null, reason });
   };
   if (!input.supervisor.enabled || input.supervisor.mode === "local_instant_only") {
-    fail(unique, "داوری SubQ در پروفایل استعلام غیرفعال است");
-    return votes;
+    const reason = input.supervisor.enabled ? "پروفایل استعلام روی حالت فقط محلی (local_instant_only) است" : "ناظر SubQ در پروفایل استعلام غیرفعال است";
+    fail(unique, reason);
+    return result("disabled", reason);
   }
   const runtime = await resolveSubqRuntime(input.supervisor);
+  if (runtime.providerDisabled) {
+    const reason = "اتصال SubQ در تنظیمات سرویس خاموش شده است";
+    fail(unique, reason);
+    return result("disabled", reason);
+  }
   if (!runtime.apiKey) {
-    fail(unique, "توکن فعال SubQ برای داوری هویت در دسترس نیست");
-    return votes;
+    const reason = "توکن فعال SubQ برای داوری هویت در دسترس نیست";
+    fail(unique, reason);
+    return result("not_configured", reason);
   }
 
   const maxQuestions = subqQuestionLimit(runtime.model);
@@ -164,6 +176,7 @@ export async function reviewTorobPanelsWithSubq(input: {
       },
     }]));
     try {
+      requests++;
       const answers = await callSubqSystemOneApi({
         ...runtime,
         state: JSON.stringify(state),
@@ -172,11 +185,14 @@ export async function reviewTorobPanelsWithSubq(input: {
       });
       if (!answers) throw new SubqRequestError("پاسخ معتبری از SubQ دریافت نشد");
       for (const { prk, question } of usable) votes.set(prk, { noul: answers[question].noul });
+      answeredPanels += usable.length;
     } catch (error) {
       fail(usable, error instanceof SubqRequestError ? error.message : "داوری هویت SubQ کامل نشد");
     }
   }
-  return votes;
+  if (answeredPanels === unique.length) return result("ok", "پاسخ معتبر SubQ برای همهٔ پنل‌های واجد شرایط دریافت شد");
+  const reason = [...votes.values()].find((vote) => vote.noul == null)?.reason ?? "داوری هویت SubQ کامل نشد";
+  return result(answeredPanels > 0 ? "partial" : requests > 0 ? "error" : "skipped", reason);
 }
 
 function sanitizeAIText(v: string | null | undefined, max = 200): string {

@@ -96,8 +96,8 @@ function evaluateTorobCandidate(target, candidate, _minSellerCount = 1) {
             notes: ["عنوان قابل استفاده برای سنجش هویت کارت دریافت نشد"],
         };
     }
-    const t = (0, parse_1.parseTitle)(target.productName, { sku: target.sku, brand: target.brand });
-    let c = (0, parse_1.parseIdentityTitle)(candText, candidate.specs);
+    const t = (0, parse_1.parseMatchTargetTitle)(target.productName, { sku: target.sku, brand: target.brand });
+    let c = (0, parse_1.corroborateCatalogBrand)((0, parse_1.parseIdentityTitle)(candText, candidate.specs, t.brands), t);
     if ((0, text_1.normalizeText)(candidate.titleFa) && (0, text_1.normalizeText)(candidate.titleEn)) {
         const fa = (0, parse_1.parseTitle)(candidate.titleFa);
         const en = (0, parse_1.parseTitle)(candidate.titleEn);

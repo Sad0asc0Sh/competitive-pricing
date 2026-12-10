@@ -4,6 +4,8 @@ exports.isSpecToken = isSpecToken;
 exports.isAliasPrefix = isAliasPrefix;
 exports.normalizeChipEncoding = normalizeChipEncoding;
 exports.parseTitle = parseTitle;
+exports.parseMatchTargetTitle = parseMatchTargetTitle;
+exports.corroborateCatalogBrand = corroborateCatalogBrand;
 exports.parseIdentityTitle = parseIdentityTitle;
 /**
  * تجزیهٔ ساختاریافتهٔ عنوان محصول: برند، کدهای مدل، رده (head noun)، مشخصات تایپ‌شده، پک/استوک/کپی و واژه‌های توصیفی.
@@ -1050,9 +1052,67 @@ function parseTitle(text, opts = {}) {
     CACHE.set(source, parsed);
     return parsed;
 }
+const BRAND_CONTEXT_END = [...lexicon_1.COMPAT_MARKERS, ...lexicon_1.COMPANION_MARKERS, ["طرح"]];
+function isCatalogBrandWord(token, productClass) {
+    return /^\p{L}{3,}$/u.test(token) && (0, descriptors_1.classifyDescriptorToken)(token, productClass).group === "unknown" &&
+        !Object.keys((0, lexicon_1.scanFeatures)([token])).length;
+}
+function statedCatalogBrand(title) {
+    const marker = title.tokens.findIndex((token) => token === "برند" || token === "brand");
+    const end = firstMarker(title.tokens, BRAND_CONTEXT_END);
+    const word = title.tokens[marker + 1];
+    const next = title.tokens[marker + 2];
+    if (marker < 0 || (end >= 0 && marker >= end) || !word || !title.words.includes(word) ||
+        !isCatalogBrandWord(word, title.head?.cls) || (next && !["مدل", "model"].includes(next) && !looksLikeCode(next)))
+        return [];
+    return (0, lexicon_1.catalogBrandIds)(word);
+}
+/** A single unclassified word in the catalog's brand slot beside a complete model code. */
+function parseMatchTargetTitle(text, opts) {
+    const title = parseTitle(text, opts);
+    const stated = opts.brand ? (0, lexicon_1.catalogBrandIds)(opts.brand) : statedCatalogBrand(title);
+    if (stated.length)
+        return { ...title, brands: [...new Set([...title.brands, ...stated])] };
+    if (!title.head || title.brands.length || title.impliedBrands.length)
+        return title;
+    const codes = title.codes.filter((code) => !code.inCompat);
+    if (codes.length !== 1 || codes[0].canon.length < 6)
+        return title;
+    const codeIndex = title.tokens.indexOf(codes[0].raw.toLowerCase());
+    const modelMarker = ["مدل", "model"].includes(title.tokens[codeIndex - 1]);
+    const brandIndex = codeIndex - (modelMarker ? 2 : 1);
+    const word = title.tokens[brandIndex];
+    const isBrandWord = (token) => isCatalogBrandWord(token, title.head?.cls);
+    if (brandIndex < title.head.at + title.head.len || !word || !title.words.includes(word) || !isBrandWord(word) ||
+        firstMarker(title.tokens, BRAND_CONTEXT_END) >= 0)
+        return title;
+    // Allow a parenthetical description while retaining the full title for identity checks.
+    const outsideParentheses = text.replace(/\([^()]*\)/g, " ");
+    const labelWords = outsideParentheses === text ? title.words : parseTitle(outsideParentheses, opts).words;
+    const brandWords = labelWords.filter(isBrandWord);
+    return brandWords.length === 1 && brandWords[0] === word ? { ...title, brands: (0, lexicon_1.catalogBrandIds)(word) } : title;
+}
+/** Corroborate an unlisted brand in the card's own title, using its exact model as an anchor. */
+function corroborateCatalogBrand(card, target) {
+    const brand = target.brands.length === 1 ? target.brands[0] : undefined;
+    if (!brand || (0, lexicon_1.brandInfo)(brand) || card.brands.length || card.impliedBrands.length)
+        return card;
+    const sameModel = target.codes.some((code) => !code.inCompat && code.canon.length >= 6 &&
+        card.codes.some((other) => !other.inCompat && other.canon === code.canon));
+    if (!sameModel)
+        return card;
+    const end = firstMarker(card.tokens, BRAND_CONTEXT_END);
+    const words = card.tokens.slice(0, end < 0 ? undefined : end);
+    const label = (0, text_1.tokenize)(brand);
+    if (!words.some((_, i) => label.every((part, j) => words[i + j] === part)))
+        return card;
+    return { ...card, brands: [brand] };
+}
 /** Only named identity fields can add evidence to a card title. */
-function parseIdentityTitle(text, specs) {
-    const title = parseTitle(text);
+function parseIdentityTitle(text, specs, expectedBrands = []) {
+    const parsed = parseTitle(text);
+    const stated = statedCatalogBrand(parsed);
+    const title = stated.length ? { ...parsed, brands: [...new Set([...parsed.brands, ...stated])] } : parsed;
     if (!specs?.length)
         return title;
     const attrs = Object.fromEntries(Object.entries(title.attrs).map(([key, values]) => [key, [...values]]));
@@ -1081,7 +1141,7 @@ function parseIdentityTitle(text, specs) {
         if (!value || value.length > 100)
             continue;
         if (/^(?:برند|نام برند|سازنده|نام سازنده|brand|manufacturer)$/.test(key)) {
-            const specBrands = parseTitle(`برند ${value}`).brands;
+            const specBrands = (0, lexicon_1.catalogBrandIds)(spec.value, expectedBrands);
             if (brands.length && specBrands.some((brand) => !brands.includes(brand))) {
                 evidenceConflicts.push("برند در عنوان و مشخصات ترب متفاوت است");
             }

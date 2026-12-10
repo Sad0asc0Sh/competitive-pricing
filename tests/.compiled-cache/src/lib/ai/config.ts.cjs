@@ -83,8 +83,11 @@ function getTorobSubqReviewConfig() {
 }
 const CACHE_TTL_MS = 5000;
 const cache = new Map();
-function cleanUrl(v) {
-    return (v ?? "").trim().replace(/\/+$/, "");
+function cleanText(value) {
+    return typeof value === "string" ? value.trim() : "";
+}
+function cleanUrl(value) {
+    return cleanText(value).replace(/\/+$/, "");
 }
 function maskApiKey(key) {
     const k = (key ?? "").trim();
@@ -157,22 +160,17 @@ async function getSubqConfig() {
 /** ترکیب توکن/آدرس/مدل واقعی ناظر با پروفایل قیمت‌گذاری برای اجرای درون‌خطی (runner) */
 async function resolveSubqRuntime(profile) {
     const stored = await readStoredProvider(exports.SUBQ_SETTINGS_KEY);
-    // اگر کاربر صراحتاً سوئیچ SubQ را در پنل خاموش کرده باشد، حتی با وجود کلید در env نیز فراخوانی نشود
-    if (stored?.enabled === false) {
-        return {
-            apiKey: "",
-            baseUrl: cleanUrl(stored.baseUrl) || cleanUrl(profile.baseUrl) || systemone_supervisor_1.DEFAULT_SUBQ_BASE_URL,
-            model: (stored.model ?? "").trim() || profile.model || systemone_supervisor_1.DEFAULT_SUBQ_MODEL,
-        };
-    }
-    const cfg = await getSubqConfig();
-    const envKey = (process.env.SUBQ_API_KEY ?? "").trim();
-    const envBase = cleanUrl(process.env.SUBQ_BASE_URL);
-    const envModel = (process.env.SUBQ_MODEL ?? "").trim();
+    const providerDisabled = stored?.enabled === false;
+    const profileUrl = cleanUrl(profile.baseUrl);
+    const profileModel = cleanText(profile.model);
     return {
-        apiKey: cfg.apiKey || profile.apiKey || envKey,
-        baseUrl: cleanUrl(cfg.baseUrl) || cleanUrl(profile.baseUrl) || envBase || systemone_supervisor_1.DEFAULT_SUBQ_BASE_URL,
-        model: cfg.model || profile.model || envModel || systemone_supervisor_1.DEFAULT_SUBQ_MODEL,
+        providerDisabled,
+        apiKey: providerDisabled ? "" : cleanText(stored?.apiKey) || cleanText(profile.apiKey) || cleanText(process.env.SUBQ_API_KEY),
+        // Bootstrap fills an empty profile with defaults. Let env values replace those placeholders.
+        baseUrl: cleanUrl(stored?.baseUrl) || (profileUrl !== systemone_supervisor_1.DEFAULT_SUBQ_BASE_URL ? profileUrl : "") ||
+            cleanUrl(process.env.SUBQ_BASE_URL) || systemone_supervisor_1.DEFAULT_SUBQ_BASE_URL,
+        model: cleanText(stored?.model) || (profileModel !== systemone_supervisor_1.DEFAULT_SUBQ_MODEL ? profileModel : "") ||
+            cleanText(process.env.SUBQ_MODEL) || systemone_supervisor_1.DEFAULT_SUBQ_MODEL,
     };
 }
 function toStatus(cfg, envPresent, stored) {

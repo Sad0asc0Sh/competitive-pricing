@@ -73,8 +73,12 @@ export function getTorobSubqReviewConfig() {
 const CACHE_TTL_MS = 5000;
 const cache = new Map<string, { at: number; value: ProviderStoredConfig | null }>();
 
-function cleanUrl(v: string | undefined | null): string {
-  return (v ?? "").trim().replace(/\/+$/, "");
+function cleanText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function cleanUrl(value: unknown): string {
+  return cleanText(value).replace(/\/+$/, "");
 }
 
 export function maskApiKey(key: string | null | undefined): string {
@@ -163,24 +167,19 @@ export async function getSubqConfig(): Promise<ProviderConfig> {
 /** ترکیب توکن/آدرس/مدل واقعی ناظر با پروفایل قیمت‌گذاری برای اجرای درون‌خطی (runner) */
 export async function resolveSubqRuntime(
   profile: SystemOneSupervisorConfig,
-): Promise<{ apiKey: string; baseUrl: string; model: string }> {
+) {
   const stored = await readStoredProvider(SUBQ_SETTINGS_KEY);
-  // اگر کاربر صراحتاً سوئیچ SubQ را در پنل خاموش کرده باشد، حتی با وجود کلید در env نیز فراخوانی نشود
-  if (stored?.enabled === false) {
-    return {
-      apiKey: "",
-      baseUrl: cleanUrl(stored.baseUrl) || cleanUrl(profile.baseUrl) || DEFAULT_SUBQ_BASE_URL,
-      model: (stored.model ?? "").trim() || profile.model || DEFAULT_SUBQ_MODEL,
-    };
-  }
-  const cfg = await getSubqConfig();
-  const envKey = (process.env.SUBQ_API_KEY ?? "").trim();
-  const envBase = cleanUrl(process.env.SUBQ_BASE_URL);
-  const envModel = (process.env.SUBQ_MODEL ?? "").trim();
+  const providerDisabled = stored?.enabled === false;
+  const profileUrl = cleanUrl(profile.baseUrl);
+  const profileModel = cleanText(profile.model);
   return {
-    apiKey: cfg.apiKey || profile.apiKey || envKey,
-    baseUrl: cleanUrl(cfg.baseUrl) || cleanUrl(profile.baseUrl) || envBase || DEFAULT_SUBQ_BASE_URL,
-    model: cfg.model || profile.model || envModel || DEFAULT_SUBQ_MODEL,
+    providerDisabled,
+    apiKey: providerDisabled ? "" : cleanText(stored?.apiKey) || cleanText(profile.apiKey) || cleanText(process.env.SUBQ_API_KEY),
+    // Bootstrap fills an empty profile with defaults. Let env values replace those placeholders.
+    baseUrl: cleanUrl(stored?.baseUrl) || (profileUrl !== DEFAULT_SUBQ_BASE_URL ? profileUrl : "") ||
+      cleanUrl(process.env.SUBQ_BASE_URL) || DEFAULT_SUBQ_BASE_URL,
+    model: cleanText(stored?.model) || (profileModel !== DEFAULT_SUBQ_MODEL ? profileModel : "") ||
+      cleanText(process.env.SUBQ_MODEL) || DEFAULT_SUBQ_MODEL,
   };
 }
 

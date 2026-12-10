@@ -49,7 +49,7 @@ test('PostgreSQL runner and authenticated review persist extracted offers and sc
     const decisionId = selectedProduct.lastDecisionId
     const [decision] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId))
     assert.equal(decision.status, 'pending_review')
-    assert.equal(decision.strategy, 'no_data')
+    assert.equal(decision.strategy, 'identity_unconfirmed')
     assert.equal(decision.finalPrice, null)
     assert.equal(decision.offersTotal, 2)
     assert.equal(decision.steps.find(({ step }) => step === 'torob_inquiry').data.validOffers, null)

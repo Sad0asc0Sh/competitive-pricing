@@ -3,12 +3,15 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 const { loadTsModule } = require('./helpers/ts-loader.cjs')
 const { mcpOffer } = require('./helpers/fake-torob-mcp.cjs')
+const cameraReplay = require('./fixtures/torob-iot-73p8-replay.json')
 
 const { resolveTorobSource } = loadTsModule('src/lib/sources/torob-discovery.ts')
 const { DEFAULT_PROFILE_CONFIG } = loadTsModule('src/lib/pricing/types.ts')
 const { reviewTorobPanelsWithSubq } = loadTsModule('src/lib/ai/client.ts')
 const { getTorobSubqReviewConfig, invalidateAIConfigCache } = loadTsModule('src/lib/ai/config.ts')
 const { subqQuestionLimit } = loadTsModule('src/lib/pricing/systemone-supervisor.ts')
+const { evaluateTorobCandidate } = loadTsModule('src/lib/pricing/matcher.ts')
+const { strategyLabel } = loadTsModule('src/lib/format.ts')
 const engine = loadTsModule('src/lib/pricing/engine.ts')
 const now = new Date('2026-12-09T15:00:00Z')
 const target = 'ریموت بلوتوثی 315 بنزی 5 دکمه HSP'
@@ -67,9 +70,209 @@ function inquire(cards, overrides = {}) {
   })
 }
 
+function inquireCamera(panels, { supervisor = profile, searchPanels = panels } = {}) {
+  const { name: productName, model: sku, testAnchorPriceToman: anchorPriceToman } = cameraReplay.product
+  const observedAt = new Date(cameraReplay.observedAt)
+  const offer = (id, sellerType) => ({
+    shopName: `Replay seller ${id}`, shopId: `replay-seller-${id}`, sellerType, shopCity: 'مشهد',
+    price: 12300000 + id * 12000, lastChangedAt: observedAt, observedAt,
+  })
+  const cards = panels.map(({ prk, titleFa, specs = [], onlineSellerIds, inPersonSellerIds = [] }) =>
+    listing(prk, titleFa, [
+      ...onlineSellerIds.map((id) => offer(id, 'online')),
+      ...inPersonSellerIds.map((id) => offer(id, 'in_person')),
+    ], { specs, onlineOfferCount: onlineSellerIds.length, inPersonSellerCount: inPersonSellerIds.length }))
+  return inquire(cards, {
+    productName, sku, anchorPriceToman, now: observedAt,
+    matchConfig: { subqSupervisor: supervisor },
+    search: async () => ({ data: { results: searchPanels.map(({ prk, titleFa, onlineSellerIds, inPersonSellerIds = [] }) => ({
+      random_key: prk, name1: titleFa, shop_count: onlineSellerIds.length + inPersonSellerIds.length, price: 12300000,
+    })) } }),
+  })
+}
+
 const panelEvidence = (source, prk) => source.torob.torobEvidence.find((item) => item.prk === prk)
 const vote = (questions, noul) => Response.json({
   answers: Object.fromEntries(Object.keys(questions).reverse().map((key) => [key, { type: 'noul', noul }])),
+})
+
+test('unlisted brands match through the catalog title or structured bilingual brand with the same model', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('local identity is sufficient') })
+  const camera = 'دوربین مداربسته بیسیم برایتون مدل IOT-73P8'
+  const other = 'دوربین بیسیم دیدآسا مدل NV-810X'
+  const cases = [
+    [camera, 'دوربین وای فای برایتون مدل IOT-73P8 3MP', [], 'برایتون'],
+    [camera, 'دوربین وای فای مدل IOT-73P8', [{ key: 'برند', value: 'Briton (برایتون)' }], 'برایتون'],
+    [other, 'دوربین دیدآسا مدل NV-810X', [], 'دیداسا'],
+    [other, 'دوربین بیسیم مدل NV-810X', [{ key: 'manufacturer', value: 'Ardentview (دیدآسا)' }], 'دیداسا'],
+  ]
+  for (const [productName, title, specs, brand] of cases) {
+    const id = 'catalog-match'
+    const matched = evaluateTorobCandidate({ productName, anchorPriceToman: 12000000 }, { prk: id, titleFa: title, specs })
+    assert.equal(matched.status, 'MATCH_CONFIRMED', title)
+    assert.deepEqual(matched.parsed.brands, [brand])
+    const source = await inquire([listing(id, title, ['Seller'], { specs })],
+      { productName, prk: id, anchorPriceToman: 12000000 })
+    assert.equal(source.torob.status, 'MATCH_CONFIRMED')
+    assert.equal(panelEvidence(source, id).status, 'confirmed')
+    assert.equal(source.torob.subqReview.requests, 0)
+  }
+
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('credible catalog brand evidence keeps known-brand, sibling-model and memory bundle vetoes intact', async (t) => {
+  const productName = 'دوربین مداربسته بیسیم برایتون مدل IOT-73P8'
+  const cases = [
+    ['دوربین مداربسته بیسیم داهوا مدل IOT-73P8', []],
+    ['دوربین مداربسته بیسیم شیائومی مدل IOT-73P8', []],
+    ['دوربین بیسیم برند نوینسا مدل IOT-73P8', []],
+    [productName, [{ key: 'برند', value: 'Dahua (برایتون)' }]],
+    [productName, [{ key: 'برند', value: 'سازنده دیگری' }]],
+    [productName + '/5', []],
+    [productName + 'M', []],
+    [productName.replace('73P8', '74P8M'), []],
+    [productName + ' به همراه کارت حافظه 64 گیگابایت', []],
+  ]
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, init) => vote(JSON.parse(init.body).questions, 0.99))
+  for (const [title, specs] of cases) {
+    const prk = 'catalog-veto'
+    const result = await inquire([listing(prk, title, ['Seller'], { specs })],
+      { productName, prk, anchorPriceToman: 12000000 })
+    assert.equal(panelEvidence(result, prk).status, 'rejected', title)
+    assert.ok(panelEvidence(result, prk).local.hardVeto, title)
+    assert.deepEqual(result.torob.selectedPanelPrks, [])
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('SubQ logs the effective profile and will review a high-value missing brand without overriding it', async (t) => {
+  const productName = 'دوربین مداربسته بیسیم برایتون مدل IOT-73P8'
+  const card = listing('gray-brand', 'دوربین مداربسته بیسیم مدل IOT-73P8')
+  const query = (supervisor) => inquire([card], {
+    productName, prk: card.prk, anchorPriceToman: 12000000, matchConfig: { subqSupervisor: supervisor },
+  })
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, 'https://profile-subq.invalid/v1/systemone')
+    assert.equal(init.headers.Authorization, 'Bearer profile-test-key')
+    const body = JSON.parse(init.body)
+    assert.equal(body.model, 'subq-snap-1.3')
+    return vote(body.questions, 0.99)
+  })
+  const disabled = await query({ ...profile, mode: 'local_instant_only' })
+  assert.deepEqual(disabled.torob.subqReview, {
+    status: 'disabled', reason: 'پروفایل استعلام روی حالت فقط محلی (local_instant_only) است',
+    eligiblePanels: 1, requests: 0, answeredPanels: 0,
+  })
+  assert.equal(fetch.mock.callCount(), 0)
+  const reviewed = await query({
+    ...profile, baseUrl: 'https://profile-subq.invalid/v1/', model: 'subq-snap-1.3', apiKey: 'profile-test-key',
+  })
+  assert.equal(fetch.mock.callCount(), 1)
+  assert.equal(reviewed.torob.subqReview.status, 'ok')
+  assert.equal(reviewed.torob.subqReview.answeredPanels, 1)
+  const evidence = panelEvidence(reviewed, card.prk)
+  assert.equal(evidence.noul, 0.99)
+  assert.equal(evidence.status, 'ambiguous')
+  assert.ok(evidence.local.blockers.some((value) => value.includes('برند مشترک')))
+  setEnv(t, 'SUBQ_API_KEY', undefined)
+  const missingKey = await query({ ...profile, apiKey: undefined })
+  assert.equal(missingKey.torob.subqReview.status, 'not_configured')
+  assert.equal(missingKey.torob.subqReview.requests, 0)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('extracted offers with unresolved identity and an empty result have different pricing strategies', async () => {
+  const prk = 'review-data'
+  const seen = await inquire([listing(prk, target + ' فانتزی')], { prk, matchConfig: {} })
+  const empty = await inquire([], { matchConfig: {} })
+  const ctx = { productName: target, costPrice: 450000, supplierQuotes: [], config: DEFAULT_PROFILE_CONFIG, now }
+  const review = engine.runPricingPipeline(seen, ctx)
+  assert.equal(review.strategy, 'identity_unconfirmed')
+  assert.equal(review.position.competitionTier, 'identity_unconfirmed')
+  assert.equal(strategyLabel[review.strategy], 'نیازمند تأیید هویت')
+  assert.equal(review.torobInquiry.extractedOffers, 1)
+  assert.equal(review.torobInquiry.validOffers, null)
+  assert.equal(review.finalPrice, null)
+  assert.ok(review.steps.some((step) => step.step === 'identity_unconfirmed'))
+  const noData = engine.runPricingPipeline(empty, ctx)
+  assert.equal(noData.strategy, 'no_data')
+  assert.equal(noData.torobInquiry.extractedOffers, 0)
+})
+
+test('IOT-73P8 replay merges eight catalog panels and separates review, empty data and SubQ modes', async (t) => {
+  const { panels, incompatiblePanels, primaryPrk, observedAt, product } = cameraReplay
+  const price = (source) => engine.runPricingPipeline(source, {
+    productName: product.name, sku: product.model, now: new Date(observedAt),
+    costPrice: product.testAnchorPriceToman, supplierQuotes: [], config: DEFAULT_PROFILE_CONFIG,
+  })
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, 'https://phase-1-subq.invalid/v1/systemone')
+    assert.equal(init.headers.Authorization, 'Bearer ' + profile.apiKey)
+    const { questions } = JSON.parse(init.body)
+    assert.equal(Object.keys(questions).length, 8)
+    return vote(questions, 0.99)
+  })
+
+  const searchPanels = [...panels, ...incompatiblePanels]
+  const localSupervisor = { ...profile, mode: 'local_instant_only' }
+  const settled = await inquireCamera(searchPanels, { supervisor: localSupervisor })
+  const decision = price(settled)
+  t.diagnostic([
+    `Discovered ${settled.torob.search.candidates.length} panels and inspected ${settled.torob.coverage.candidatePrksInspected}.`,
+    `Merged ${settled.torob.selectedPanelPrks?.length ?? 0} panels, extracted ${settled.torob.sellerRows} rows, used ${decision.offersUsed} offers.`,
+    `Strategy ${decision.strategy}. SubQ requests ${fetch.mock.callCount()}.`,
+  ].join(' '))
+  assert.equal(settled.torob.status, 'MATCH_CONFIRMED')
+  assert.equal(settled.prk, primaryPrk)
+  assert.equal(settled.torob.reportedSellers, 36)
+  assert.equal(settled.torob.sellerRows, 51)
+  assert.deepEqual(new Set(settled.torob.selectedPanelPrks), new Set(panels.map(({ prk }) => prk)))
+  assert.equal(settled.torob.subqReview.status, 'skipped')
+  assert.equal(settled.offers.length, 44)
+  assert.equal(settled.totalSellerCount, 44)
+  assert.equal(new Set(settled.offers.map(({ shopId }) => shopId)).size, 44)
+  assert.equal(decision.torobInquiry.status, 'MATCH_CONFIRMED')
+  assert.equal(decision.offersUsed, 44)
+  assert.equal(fetch.mock.callCount(), 0)
+  for (const { prk } of panels) {
+    assert.equal(panelEvidence(settled, prk).status, 'confirmed', prk)
+    assert.equal(panelEvidence(settled, prk).local.score, 100, prk)
+  }
+  for (const { prk } of incompatiblePanels) {
+    assert.equal(panelEvidence(settled, prk).status, 'rejected', prk)
+    assert.ok(panelEvidence(settled, prk).local.hardVeto, prk)
+  }
+
+  const gray = panels.map((panel) => ({ ...panel, specs: [], titleFa: panel.titleFa.replace('برایتون ', '') }))
+  const incompleteDetails = [...gray, ...incompatiblePanels]
+  const local = await inquireCamera(incompleteDetails, {
+    searchPanels, supervisor: localSupervisor,
+  })
+  assert.equal(local.torob.subqReview.status, 'disabled')
+  assert.equal(local.torob.subqReview.eligiblePanels, 8)
+  assert.equal(local.torob.subqReview.requests, 0)
+  assert.equal(fetch.mock.callCount(), 0)
+  const pending = price(local)
+  assert.equal(pending.strategy, 'identity_unconfirmed')
+  assert.equal(pending.torobInquiry.extractedOffers, 51)
+  assert.equal(pending.finalPrice, null)
+
+  const hybrid = await inquireCamera(incompleteDetails, { searchPanels })
+  assert.equal(hybrid.torob.subqReview.status, 'ok')
+  assert.equal(hybrid.torob.subqReview.requests, 1)
+  assert.equal(hybrid.torob.subqReview.answeredPanels, 8)
+  assert.equal(fetch.mock.callCount(), 1)
+  for (const { prk } of gray) {
+    assert.equal(panelEvidence(hybrid, prk).status, 'ambiguous', prk)
+    assert.equal(panelEvidence(hybrid, prk).noul, 0.99, prk)
+  }
+  assert.equal(price(hybrid).strategy, 'identity_unconfirmed')
+  const empty = price(await inquireCamera([]))
+  assert.equal(empty.torobInquiry.extractedOffers, 0)
+  assert.equal(empty.strategy, 'no_data')
+  assert.equal(fetch.mock.callCount(), 1)
+  t.diagnostic(`Missing brand: ${pending.strategy}, ${pending.torobInquiry.extractedOffers} offers. Hybrid: ${hybrid.torob.subqReview.requests} SubQ request for ${hybrid.torob.subqReview.answeredPanels} panels. Empty: ${empty.strategy}.`)
 })
 
 test('hard model, brand, capacity, version and type vetoes never reach a SubQ returning 0.99', async (t) => {
@@ -206,12 +409,13 @@ test('SubQ applies configured thresholds and sends only safe catalog text in bou
     assert.equal(init.headers.Authorization, 'Bearer ' + profile.apiKey)
     return vote(body.questions, 0.97)
   })
-  const result = await reviewTorobPanelsWithSubq({
+  const { votes: result, report } = await reviewTorobPanelsWithSubq({
     productTitle: 'Catalog product fixture@example.invalid', panels: [...cards, cards[0]], supervisor: profile,
     config, confidentialNumbers: [secret],
   })
   assert.deepEqual(calls.map((keys) => keys.length), [2, 1])
   assert.equal(result.size, 3)
+  assert.equal(report.requests, 2)
   assert.ok([...result.values()].every((item) => item.noul === 0.97))
   const source = await inquire([listing('gray', target + ' لوکس')])
   assert.equal(panelEvidence(source, 'gray').status, 'ambiguous')

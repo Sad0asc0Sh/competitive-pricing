@@ -10,7 +10,7 @@ import type { SystemOneVerdict, TorobIdentityStatus, TorobTitleState } from "./t
 import { compareParsed, conflictingPrimarySpec, DEFAULT_MATCH_FLAGS, relateCodes, type MatchFlags } from "./match/compare";
 import { compareNamedFamilies, type DescriptorPolicyConfig } from "./match/descriptors";
 import { areKnownBrandSetsCompatible } from "./match/lexicon";
-import { parseIdentityTitle, parseTitle, type IdentitySpec, type ParsedTitle } from "./match/parse";
+import { corroborateCatalogBrand, parseIdentityTitle, parseMatchTargetTitle, parseTitle, type IdentitySpec, type ParsedTitle } from "./match/parse";
 import { isInternalOrDatabaseId as isInternalId, normalizeText } from "./match/text";
 
 export interface TorobCandidateCard {
@@ -177,8 +177,8 @@ export function evaluateTorobCandidate(
     };
   }
 
-  const t = parseTitle(target.productName, { sku: target.sku, brand: target.brand });
-  let c = parseIdentityTitle(candText, candidate.specs);
+  const t = parseMatchTargetTitle(target.productName, { sku: target.sku, brand: target.brand });
+  let c = corroborateCatalogBrand(parseIdentityTitle(candText, candidate.specs, t.brands), t);
   if (normalizeText(candidate.titleFa) && normalizeText(candidate.titleEn)) {
     const fa = parseTitle(candidate.titleFa);
     const en = parseTitle(candidate.titleEn);

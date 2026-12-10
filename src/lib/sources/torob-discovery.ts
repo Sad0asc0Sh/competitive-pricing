@@ -4,7 +4,7 @@ import { distinctSellerCount, listingPanel, sellerIdentityKeys } from "@/lib/pri
 import { areCompatibleConfirmedIdentities, evaluateTorobCandidate, selectBestTorobSearchMatch, type ProductMatchTarget, type ScoredCandidateResult, type TorobCandidateCard } from "@/lib/pricing/matcher";
 import { compareTitleDescriptors } from "@/lib/pricing/match/descriptors";
 import { areKnownBrandSetsCompatible } from "@/lib/pricing/match/lexicon";
-import { parseTitle, type ParsedTitle } from "@/lib/pricing/match/parse";
+import { parseMatchTargetTitle, parseTitle, type ParsedTitle } from "@/lib/pricing/match/parse";
 import { normalizeText } from "@/lib/pricing/match/text";
 import { compactShopKey, makeOwnShopMatcher, type OwnShopMatcher } from "@/lib/pricing/own-shop";
 import type {
@@ -30,6 +30,7 @@ import type {
   TorobSearchTrace,
   TorobSourceAssessment,
   TorobStoppingReason,
+  TorobSubqReview,
   TorobTitleOrigin,
 } from "@/lib/pricing/types";
 import { detailsCacheKey, searchCacheKey, type TorobDiscoveryCache } from "./torob-cache";
@@ -506,10 +507,15 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     approveAbovePct: options.matchConfig?.approveAbovePct,
     descriptorPolicy: options.matchConfig?.descriptorPolicy,
   };
-  const targetTitle = parseTitle(target.productName, { sku: target.sku });
+  const targetTitle = parseMatchTargetTitle(target.productName, { sku: target.sku });
   const profile = decomposeTargetProduct(options.productName, options.sku);
   const codeless = profile.isCodeless;
   const legacyAI = legacyTorobAIEnabled();
+  const supervisor = options.matchConfig?.subqSupervisor;
+  let subqReview: TorobSubqReview | undefined = supervisor && {
+    status: "skipped", eligiblePanels: 0, requests: 0, answeredPanels: 0,
+    reason: "پنل واجد شرایط داوری SubQ در دسترس نیست",
+  };
   let directLookup = Boolean(options.prk);
   const mode = options.mode ?? options.matchConfig?.discoveryMode ?? "interactive";
   const budgets = resolveDiscoveryBudgets(mode, codeless, options.budgets);
@@ -953,6 +959,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         search: searchTrace,
         coverage,
         torobEvidence: buildIdentityEvidence(),
+        ...(subqReview ? { subqReview } : {}),
         ...(searchTrace?.discoveryDiagnostics ? { discoveryDiagnostics: searchTrace.discoveryDiagnostics } : {}),
         ...(status === "IDENTITY_MISMATCH" || status === "REVIEW_REQUIRED" ? { identityStatus: status } : {}),
       },
@@ -1843,7 +1850,6 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   verifyDurationMs = Date.now() - verifyStart;
 
   const blocked = inspected.find((item) => item.read.blocked);
-  const supervisor = options.matchConfig?.subqSupervisor;
   const reviewConfig = getTorobSubqReviewConfig();
   const canSendToSubq = (item: InspectedCard) => item.identityEvidence.status !== "rejected" &&
     !item.result.hasConflict && item.result.titleState === "present" &&
@@ -1858,7 +1864,8 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   });
   if (!blocked && !legacyAI && supervisor) {
     const gray = inspected.filter((item) => item.identityEvidence.status === "ambiguous" && canSendToSubq(item));
-    const votes = await requestVotes(supervisor, gray);
+    const { votes, report } = await requestVotes(supervisor, gray);
+    subqReview = report;
     for (const item of gray) {
       const vote = votes.get(item.result.candidate.prk);
       if (vote) applySubqVote(item, vote, target, reviewConfig);
@@ -1961,7 +1968,9 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       }
     }
     if (supervisor?.enabled && supervisor.mode !== "local_instant_only" && primary.extraction === "extracted") {
-      const vote = (await requestVotes(supervisor, [primary], true)).get(candidate.prk);
+      const { votes, report } = await requestVotes(supervisor, [primary], true);
+      subqReview = report;
+      const vote = votes.get(candidate.prk);
       if (vote?.noul != null) {
         primary.identityEvidence.noul = vote.noul;
         const subqPct = Math.round(vote.noul * 100);
@@ -2189,6 +2198,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       coverage,
       panelEvidence,
       torobEvidence: buildIdentityEvidence(),
+      ...(subqReview ? { subqReview } : {}),
       discoveryDiagnostics,
       hybridIndexHintsUsed,
       selectedPanelPrks,
