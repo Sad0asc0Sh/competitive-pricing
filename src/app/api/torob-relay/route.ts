@@ -1,4 +1,5 @@
 import { requireAdminAuth } from "@/lib/auth";
+import { releaseStaleProductLocks } from "@/lib/services/runner";
 import { looksLikeTorobChallenge } from "@/lib/sources/torob";
 import {
   getTorobMcpBaseUrl,
@@ -119,9 +120,9 @@ async function resetMcpBreaker(): Promise<{ ok: boolean; message: string }> {
     if (res.ok) {
       return { ok: true, message: "🔓 قفل موقت ۴۹۰ روی سرویس torob-mcp با موفقیت ریست شد." };
     }
-    return { ok: false, message: `ریست قفل انجام نشد (HTTP ${res.status})` };
+    return { ok: false, message: `ریست قفل ۴۹۰ سرویس torob-mcp انجام نشد (HTTP ${res.status}).` };
   } catch (err) {
-    return { ok: false, message: `دسترسی به سرویس torob-mcp ممکن نشد: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, message: `ریست قفل ۴۹۰ انجام نشد. دسترسی به سرویس torob-mcp ممکن نیست (${err instanceof Error ? err.message : String(err)}).` };
   } finally {
     clearTimeout(timer);
   }
@@ -140,8 +141,19 @@ export async function POST(req: Request) {
   }
 
   if (body.action === "reset_breaker") {
-    const r = await resetMcpBreaker();
-    return NextResponse.json({ ok: r.ok, message: r.message });
+    const [r, locks] = await Promise.allSettled([resetMcpBreaker(), releaseStaleProductLocks()]);
+    const breaker = r.status === "fulfilled" ? r.value : { ok: false, message: "ریست قفل ۴۹۰ سرویس torob-mcp انجام نشد." };
+    const { unlockedCount, skippedActiveCount } = locks.status === "fulfilled"
+      ? locks.value
+      : { unlockedCount: 0, skippedActiveCount: 0 };
+    const message = [
+      breaker.message,
+      locks.status === "rejected"
+        ? "آزادسازی قفل محصولات در دیتابیس انجام نشد."
+        : `قفل ${unlockedCount} محصول آزاد شد.`,
+      skippedActiveCount && `استعلام ${skippedActiveCount} محصول در حال اجراست و قفل آن‌ها حفظ شد.`,
+    ].filter(Boolean).join(" ");
+    return NextResponse.json({ ok: breaker.ok || unlockedCount > 0, message, unlockedCount, skippedActiveCount });
   }
 
   try {

@@ -43,7 +43,7 @@ async function tickScheduler() {
         const pendingExtended = await index_ts_1.db
             .select({ id: schema_1.products.id })
             .from(schema_1.products)
-            .where((0, drizzle_orm_1.and)((0, drizzle_orm_1.eq)(schema_1.products.needsRefresh, true), (0, drizzle_orm_1.ne)(schema_1.products.status, "paused"), (0, drizzle_orm_1.or)((0, drizzle_orm_1.isNull)(schema_1.products.lockedUntil), (0, drizzle_orm_1.lte)(schema_1.products.lockedUntil, now))))
+            .where((0, drizzle_orm_1.and)((0, drizzle_orm_1.eq)(schema_1.products.needsRefresh, true), (0, drizzle_orm_1.ne)(schema_1.products.status, "paused"), (0, drizzle_orm_1.or)((0, drizzle_orm_1.isNull)(schema_1.products.lockedUntil), (0, drizzle_orm_1.sql) `${schema_1.products.lockedUntil} <= now()`), runner_1.refreshDue))
             .orderBy((0, drizzle_orm_1.asc)(schema_1.products.id))
             .limit(3);
         if (pendingExtended.length) {

@@ -445,6 +445,7 @@ test('the live runner resolves SubQ once, prices once and keeps market, profit a
 
   const schema = loadTsModule('src/db/schema.ts')
   const dbModule = loadTsModule('src/db/index.ts')
+  require('./helpers/product-lock-pool.cjs').installLockPool(t)
   const previousDb = dbModule.db
   const product = { id: 11, sku: '1234', name: target, category: 'ریموت', status: 'active', sourceType: 'torob', costPrice: 0 }
   const decisions = []

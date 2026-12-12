@@ -4,6 +4,7 @@ exports.dynamic = void 0;
 exports.GET = GET;
 exports.POST = POST;
 const auth_1 = require("../../../lib/auth");
+const runner_1 = require("../../../lib/services/runner");
 const torob_1 = require("../../../lib/sources/torob");
 const config_1 = require("../../../lib/torob-relay/config");
 const crypto_1 = require("../../../lib/torob-relay/crypto");
@@ -113,10 +114,10 @@ async function resetMcpBreaker() {
         if (res.ok) {
             return { ok: true, message: "🔓 قفل موقت ۴۹۰ روی سرویس torob-mcp با موفقیت ریست شد." };
         }
-        return { ok: false, message: `ریست قفل انجام نشد (HTTP ${res.status})` };
+        return { ok: false, message: `ریست قفل ۴۹۰ سرویس torob-mcp انجام نشد (HTTP ${res.status}).` };
     }
     catch (err) {
-        return { ok: false, message: `دسترسی به سرویس torob-mcp ممکن نشد: ${err instanceof Error ? err.message : String(err)}` };
+        return { ok: false, message: `ریست قفل ۴۹۰ انجام نشد. دسترسی به سرویس torob-mcp ممکن نیست (${err instanceof Error ? err.message : String(err)}).` };
     }
     finally {
         clearTimeout(timer);
@@ -131,8 +132,19 @@ async function POST(req) {
         return server_1.NextResponse.json({ error: "درخواست نامعتبر است" }, { status: 400 });
     }
     if (body.action === "reset_breaker") {
-        const r = await resetMcpBreaker();
-        return server_1.NextResponse.json({ ok: r.ok, message: r.message });
+        const [r, locks] = await Promise.allSettled([resetMcpBreaker(), (0, runner_1.releaseStaleProductLocks)()]);
+        const breaker = r.status === "fulfilled" ? r.value : { ok: false, message: "ریست قفل ۴۹۰ سرویس torob-mcp انجام نشد." };
+        const { unlockedCount, skippedActiveCount } = locks.status === "fulfilled"
+            ? locks.value
+            : { unlockedCount: 0, skippedActiveCount: 0 };
+        const message = [
+            breaker.message,
+            locks.status === "rejected"
+                ? "آزادسازی قفل محصولات در دیتابیس انجام نشد."
+                : `قفل ${unlockedCount} محصول آزاد شد.`,
+            skippedActiveCount && `استعلام ${skippedActiveCount} محصول در حال اجراست و قفل آن‌ها حفظ شد.`,
+        ].filter(Boolean).join(" ");
+        return server_1.NextResponse.json({ ok: breaker.ok || unlockedCount > 0, message, unlockedCount, skippedActiveCount });
     }
     try {
         if (body.action === "clear") {

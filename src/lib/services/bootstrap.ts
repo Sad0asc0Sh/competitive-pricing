@@ -126,6 +126,14 @@ async function runEnsureDefaults(): Promise<void> {
       { name: "وب‌هوک عمومی", type: "webhook", active: false, config: { url: "", secret: "" } },
     ]);
   }
+  try {
+    // Lazy import avoids a static cycle with the runner. Other Next.js bundles
+    // may already be serving requests when this one first calls ensureDefaults.
+    const { releaseStaleProductLocks } = await import("./runner");
+    await releaseStaleProductLocks();
+  } catch (error) {
+    console.warn("[bootstrap] Could not clear stale product locks", error);
+  }
   bootstrapped = true;
 }
 

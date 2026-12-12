@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.applyDecisionToStore = exports.safeReal = exports.safeInt = void 0;
+exports.applyDecisionToStore = exports.refreshDue = exports.safeReal = exports.safeInt = void 0;
+exports.releaseStaleProductLocks = releaseStaleProductLocks;
 exports.recoverStuckAppliedDecisions = recoverStuckAppliedDecisions;
 exports.runPricing = runPricing;
 exports.resolveInitialDecisionStatus = resolveInitialDecisionStatus;
@@ -44,19 +45,90 @@ exports.safeReal = safeReal;
 const safeDate = (v) => v instanceof Date && Number.isFinite(v.getTime()) ? v : null;
 const DEFAULT_INTERVAL_MINUTES = 180;
 const MAX_AUTO_SYNC_ATTEMPTS = 5;
-/**
- * قفل نرم تک‌محصولی (P0-5): با یک UPDATE اتمی قفل «۵ دقیقه‌ای» گرفته می‌شود؛
- * اجرای موازی/کلاسترِ هم‌زمان هر محصول را حداکثر یک‌بار استعلام می‌کند.
- */
-async function tryLockProduct(productId) {
+// Next.js can load the scheduler and API routes in separate module bundles.
+const globals = globalThis;
+const lockState = globals.__pricingProductLocks ??= { active: new Map() };
+const activeProductLocks = lockState.active;
+// Share one checked-out session across workers. PostgreSQL releases its advisory
+// locks on disconnect, so another process can distinguish a crash from a live run.
+const LOCK_NAMESPACE = 0x50524943; // PRIC
+async function openLockSession() {
+    const client = await index_ts_1.pool.connect();
+    let discard = false;
+    const onError = () => { discard = true; };
+    client.on("error", onError);
+    // pg clients handle one query at a time. Only serialize the short advisory
+    // lock operations, never the relay requests or pricing work.
+    let queue = Promise.resolve();
+    return {
+        query(statement, productId) {
+            const result = queue.then(() => client.query(statement, [LOCK_NAMESPACE, productId]));
+            queue = result.then(() => { }, onError);
+            return result;
+        },
+        release() {
+            client.off("error", onError);
+            client.release(discard);
+        },
+    };
+}
+async function releaseProductReservation(productId, ownsAdvisoryLock) {
+    let session;
     try {
-        const res = await index_ts_1.db.execute((0, drizzle_orm_1.sql) `update products set locked_until = now() + interval '5 minutes' where id = ${productId} and (locked_until is null or locked_until <= now()) returning id`);
-        return { locked: (res.rows?.length ?? 0) > 0 };
+        session = await lockState.session;
+        if (session && ownsAdvisoryLock) {
+            await session.query("select pg_advisory_unlock($1, $2)", productId);
+        }
+    }
+    catch {
+        // A failed session is discarded when its last worker exits.
+    }
+    finally {
+        activeProductLocks.delete(productId);
+        if (!activeProductLocks.size) {
+            lockState.session = undefined;
+            try {
+                session?.release();
+            }
+            catch {
+                // Pool cleanup must not replace the pricing result.
+            }
+        }
+    }
+}
+exports.refreshDue = (0, drizzle_orm_1.or)((0, drizzle_orm_1.isNull)(schema_1.products.lastCheckedAt), (0, drizzle_orm_1.sql) `${schema_1.products.lastCheckedAt} <= now() - interval '3 minutes'`);
+async function tryLockProduct(productId, opts) {
+    const activeRun = activeProductLocks.get(productId);
+    if (activeRun)
+        return { locked: false, activeInProcess: true, activeRun };
+    // Reserve synchronously, before either of two manual requests can await I/O.
+    activeProductLocks.set(productId, { runId: opts?.runId ?? 0, trigger: opts?.trigger ?? "api", startedAt: Date.now() });
+    let ownsAdvisoryLock = false;
+    let locked = false;
+    try {
+        const session = await (lockState.session ??= openLockSession());
+        const guard = await session.query("select pg_try_advisory_lock($1, $2) as acquired", productId);
+        ownsAdvisoryLock = guard.rows[0]?.acquired === true;
+        if (!ownsAdvisoryLock)
+            return { locked: false, activeElsewhere: true };
+        const available = opts?.reclaimOrphaned ? (0, drizzle_orm_1.sql) `` : (0, drizzle_orm_1.sql) `and (locked_until is null or locked_until <= now())`;
+        // An interactive run may have finished since the scheduler selected its batch.
+        const due = opts?.extendedRefresh ? (0, drizzle_orm_1.sql) `and needs_refresh and status <> 'paused' and ${exports.refreshDue}` : (0, drizzle_orm_1.sql) ``;
+        const res = await index_ts_1.db.execute((0, drizzle_orm_1.sql) `
+      update products set locked_until = now() + interval '5 minutes'
+      where id = ${productId} ${available} ${due} returning id
+    `);
+        locked = (res.rows?.length ?? 0) > 0;
+        return { locked };
     }
     catch (e) {
         // ۴.۱.۱: پس از مهاجرت 0001، نبود ستون یا هر خطای قفل نباید fail-open شود.
         // محصول در این اجرا skip می‌شود تا هرگز دو اجرای هم‌زمان روی یک محصول قیمت نگذارند.
         return { locked: false, error: e instanceof Error ? e.message : String(e) };
+    }
+    finally {
+        if (!locked)
+            await releaseProductReservation(productId, ownsAdvisoryLock);
     }
 }
 async function unlockProduct(productId) {
@@ -66,6 +138,28 @@ async function unlockProduct(productId) {
     catch {
         // unlock نباید جریان را بشکند؛ قفل TTL خودش آزاد می‌شود
     }
+    finally {
+        await releaseProductReservation(productId, true);
+    }
+}
+async function releaseStaleProductLocks(opts) {
+    const activeIds = opts?.includeAll ? [] : [...activeProductLocks.keys()];
+    const exclude = activeIds.length ? (0, drizzle_orm_1.sql) `and id not in (${drizzle_orm_1.sql.join(activeIds, (0, drizzle_orm_1.sql) `, `)})` : (0, drizzle_orm_1.sql) ``;
+    // Hold each available key until the UPDATE commits, including during a concurrent acquisition.
+    const available = opts?.includeAll ? (0, drizzle_orm_1.sql) `true` : (0, drizzle_orm_1.sql) `pg_try_advisory_xact_lock(${LOCK_NAMESPACE}, id)`;
+    const result = await index_ts_1.db.execute((0, drizzle_orm_1.sql) `
+    with candidates as materialized (
+      select id, ${available} as available from products where locked_until is not null ${exclude}
+    ), cleared as (
+      update products set locked_until = null from candidates
+      where products.id = candidates.id and candidates.available and products.locked_until is not null
+      returning products.id
+    )
+    select (select count(*)::int from cleared) as unlocked,
+           (select count(*)::int from candidates where not available) as busy
+  `);
+    const { unlocked, busy } = result.rows[0];
+    return { unlockedCount: unlocked, skippedActiveCount: activeIds.length + busy };
 }
 /**
  * مرجع تخفیف بخش رو. (P3): بالاترین قیمت خودیِ «دوام‌یافته» در پنجره ۷ روزی + میانگین ۷ روزی.
@@ -196,7 +290,8 @@ async function runPricing(opts = {}) {
             : "live_torob";
     const hasRange = Boolean((opts.cardRangeFrom && opts.cardRangeFrom > 0) || (opts.cardRangeTo && opts.cardRangeTo > 0));
     let targets;
-    if (opts.productIds?.length && normalizedTrigger !== "schedule") {
+    const extendedRefresh = normalizedTrigger === "schedule" && opts.discoveryMode === "extended";
+    if (opts.productIds?.length && (normalizedTrigger !== "schedule" || extendedRefresh)) {
         targets = await index_ts_1.db.select().from(schema_1.products).where((0, drizzle_orm_1.inArray)(schema_1.products.id, opts.productIds)).orderBy((0, drizzle_orm_1.asc)(schema_1.products.id));
         targets = targets.filter((p) => p.status !== "paused");
     }
@@ -246,6 +341,7 @@ async function runPricing(opts = {}) {
     const campaigns = await index_ts_1.db.select().from(schema_1.discountCampaigns);
     const outcomes = [];
     let skippedLocked = 0;
+    let skippedActive = 0;
     const concurrency = Math.max(1, Math.min(8, Number(process.env.PRICING_RUN_CONCURRENCY ?? 3) || 3));
     let nextIdx = 0;
     const worker = async () => {
@@ -255,7 +351,12 @@ async function runPricing(opts = {}) {
                 return;
             const product = targets[idx];
             const cardIndex = (opts.cardRangeFrom ? Math.max(1, opts.cardRangeFrom) : 1) + idx;
-            const lock = await tryLockProduct(product.id);
+            const lock = await tryLockProduct(product.id, {
+                runId: run.id,
+                trigger: normalizedTrigger,
+                reclaimOrphaned: normalizedTrigger === "manual",
+                extendedRefresh,
+            });
             if (!lock.locked) {
                 if (lock.error) {
                     summary.failed++;
@@ -296,7 +397,12 @@ async function runPricing(opts = {}) {
                 }
                 else {
                     skippedLocked++;
-                    await (0, bootstrap_1.logActivity)("runner", `قفل فعال محصول ${product.sku} — این اجرا رد شد (skipped_locked، قفل ۵ دقیقه‌ای نرم)`, { productId: product.id, runId: run.id }, "warn");
+                    const active = lock.activeInProcess || lock.activeElsewhere;
+                    if (active)
+                        skippedActive++;
+                    await (0, bootstrap_1.logActivity)("runner", active
+                        ? `استعلام محصول ${product.sku} هم‌اکنون در حال اجراست؛ این درخواست رد شد.`
+                        : `محصول ${product.sku} به‌دلیل قفل دیتابیس یا تغییر شرایط استعلام رد شد.`, { productId: product.id, runId: run.id, activeRun: lock.activeRun }, "warn");
                 }
                 continue;
             }
@@ -375,7 +481,13 @@ async function runPricing(opts = {}) {
         summary.lastError = "هیچ محصول فعالی در این بازه/فیلتر یافت نشد (بررسی کنید کارت متوقف/paused نباشد)";
     }
     else if (skippedLocked > 0 && outcomes.length === 0 && !summary.lastError) {
-        summary.lastError = `${skippedLocked} کارت به‌دلیل قفل ۵ دقیقه‌ای اجرای قبلی رد شد (برای باز کردن فوری، «ریست قفل ترب» را بزنید)`;
+        const skippedDb = skippedLocked - skippedActive;
+        summary.lastError = [
+            skippedActive && `استعلام ${skippedActive} کارت هم‌اکنون در حال اجراست. چند لحظه صبر کنید و دوباره تلاش کنید.`,
+            skippedDb && (extendedRefresh
+                ? `${skippedDb} کارت به‌دلیل قفل دیتابیس یا تغییر شرایط استعلام رد شد.`
+                : `${skippedDb} کارت به‌دلیل قفل باقی‌مانده در دیتابیس رد شد. برای آزادسازی قفل «ریست قفل ۴۹۰» را بزنید.`),
+        ].filter(Boolean).join(" ");
     }
     // ---------- فاز ۲: تخصیص صندلی «منتخب‌ها» (showInFeatured) — نوار رتبه‌محور و تعیین‌شده (P0-4)
     const featuredCandidates = [];
@@ -931,7 +1043,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
     await index_ts_1.db
         .update(schema_1.products)
         .set({
-        lastCheckedAt: new Date(),
+        lastCheckedAt: (0, drizzle_orm_1.sql) `now()`,
         lastDecisionId: decision.id,
         needsRefresh: nextNeedsRefresh,
         updatedAt: new Date(),

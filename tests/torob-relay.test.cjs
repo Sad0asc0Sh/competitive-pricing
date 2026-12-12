@@ -7,9 +7,189 @@ const { mkdtempSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { loadTsModule } = require('./helpers/ts-loader.cjs')
+const { installLockPool } = require('./helpers/product-lock-pool.cjs')
+const { PgDialect } = require('drizzle-orm/pg-core')
 
 const relayCrypto = loadTsModule('src/lib/torob-relay/crypto.ts')
 const relayConfig = loadTsModule('src/lib/torob-relay/config.ts')
+
+const dialect = new PgDialect()
+function deferred() {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+function lockFixture(t) {
+  const dbModule = loadTsModule('src/db/index.ts')
+  const schema = loadTsModule('src/db/schema.ts')
+  const bootstrap = loadTsModule('src/lib/services/bootstrap.ts')
+  const runner = loadTsModule('src/lib/services/runner.ts')
+  const previous = dbModule.db
+  const session = installLockPool(t)
+  const product = { id: 7, sku: 'product-7', status: 'active', sourceType: 'torob' }
+  const queries = []
+  const execute = t.mock.fn(async (statement) => {
+    const query = dialect.sqlToQuery(statement)
+    queries.push(query)
+    if (query.sql.includes('with candidates')) return { rows: [{ unlocked: 1, busy: 0 }] }
+    if (query.sql.includes('locked_until <= now()')) return { rows: [] }
+    return { rows: [{ id: product.id }] }
+  })
+  dbModule.db = {
+    execute,
+    select: () => ({ from: (table) => {
+      const rows = table === schema.products ? [product] : []
+      return {
+        where(condition) {
+          if (table === schema.products) queries.push(dialect.sqlToQuery(condition))
+          return this
+        },
+        orderBy() { return this },
+        limit: async () => rows,
+        then: (resolve) => resolve(rows),
+      }
+    } }),
+    insert: () => ({ values: () => ({ returning: async () => [{ id: 19 }] }) }),
+    update: () => ({ set: () => ({ where: async () => {} }) }),
+  }
+  t.after(() => { dbModule.db = previous })
+  t.mock.method(bootstrap, 'ensureDefaults', async () => {})
+  const log = t.mock.method(bootstrap, 'logActivity', async () => {})
+  const profile = t.mock.method(bootstrap, 'getProfileConfig', async () => { throw new Error('stop after lock') })
+  t.mock.method(loadTsModule('src/lib/auth.ts'), 'requireAdminAuth', async () => null)
+  const route = loadTsModule('src/app/api/torob-relay/route.ts')
+  const reset = async () => {
+    const response = await route.POST(new Request('http://localhost/api/torob-relay', {
+      method: 'POST', body: JSON.stringify({ action: 'reset_breaker' }),
+    }))
+    return response.json()
+  }
+  const run = (trigger = 'manual') => runner.runPricing({ productIds: [product.id], trigger, runMode: 'shadow' })
+  return { runner, session, execute, queries, profile, log, reset, run }
+}
+
+test('reset releases orphaned products when MCP is offline and reports DB failure separately', async (t) => {
+  const { execute, queries, reset } = lockFixture(t)
+  const mcp = t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline') })
+  const offline = await reset()
+  assert.equal(offline.ok, true)
+  assert.equal(offline.unlockedCount, 1)
+  assert.equal(offline.skippedActiveCount, 0)
+  assert.match(offline.message, /offline/)
+  assert.match(offline.message, /قفل 1 محصول آزاد شد/)
+  assert.match(queries[0].sql, /locked_until is not null/)
+  assert.match(queries[0].sql, /pg_try_advisory_xact_lock/)
+  assert.match(mcp.mock.calls[0].arguments[0], /\/reset$/)
+  assert.equal(mcp.mock.calls[0].arguments[1].method, 'POST')
+
+  execute.mock.mockImplementation(async () => { throw new Error('DB unavailable') })
+  assert.equal((await reset()).ok, false)
+  mcp.mock.mockImplementation(async () => new Response(null, { status: 200 }))
+  const partial = await reset()
+  assert.equal(partial.ok, true)
+  assert.equal(partial.unlockedCount, 0)
+  assert.match(partial.message, /ریست شد/)
+  assert.match(partial.message, /دیتابیس انجام نشد/)
+})
+
+test('manual retry reclaims an orphan, rejects double clicks and survives reset and failed unlock', async (t) => {
+  const { runner, session, execute, queries, profile, log, reset, run } = lockFixture(t)
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 200 }))
+  const started = deferred()
+  const finish = deferred()
+  profile.mock.mockImplementationOnce(async () => {
+    started.resolve()
+    await finish.promise
+    throw new Error('scan interrupted')
+  })
+  const first = run()
+  try {
+    await Promise.race([started.promise, first.then(() => assert.fail('scan ended before taking lock'))])
+    const duplicate = await run()
+    assert.equal(duplicate.skippedLocked, 1)
+    assert.match(duplicate.lastError, /در حال اجراست/)
+    assert.doesNotMatch(duplicate.lastError, /ریست/)
+    assert.equal(log.mock.calls[0].arguments[2].activeRun.runId, 19)
+    assert.equal(log.mock.calls[0].arguments[2].activeRun.trigger, 'manual')
+    assert.equal(session.query.mock.callCount(), 1)
+    assert.equal(execute.mock.callCount(), 1)
+    assert.match(queries[1].sql, /interval '5 minutes'/)
+    assert.doesNotMatch(queries[1].sql, /locked_until <=/)
+    const result = await reset()
+    assert.equal(result.skippedActiveCount, 1)
+    assert.match(result.message, /قفل آن‌ها حفظ شد/)
+    assert.match(queries.at(-1).sql, /id not in/)
+    assert.equal(queries.at(-1).params.at(-1), 7)
+    assert.deepEqual(await runner.releaseStaleProductLocks({ includeAll: true }), { unlockedCount: 1, skippedActiveCount: 0 })
+    assert.doesNotMatch(queries.at(-1).sql, /not in|pg_try_advisory/)
+    assert.equal((await run()).skippedLocked, 1)
+    execute.mock.mockImplementationOnce(async () => { throw new Error('unlock failed') })
+  } finally {
+    finish.resolve()
+    await first
+  }
+  assert.equal((await first).lastError, 'scan interrupted')
+  assert.equal(session.held.size, 0)
+  assert.equal(session.release.mock.callCount(), 1)
+  assert.equal((await run()).skippedLocked, 0)
+})
+
+test('two simultaneous manual requests reserve only one session key before the DB responds', async (t) => {
+  const { session, profile, run } = lockFixture(t)
+  const done = await Promise.all([run(), run()])
+  assert.deepEqual(done.map((result) => result.skippedLocked).sort(), [0, 1])
+  assert.equal(profile.mock.callCount(), 1)
+  assert.equal(session.query.mock.callCount(), 2) // one acquire, one unlock
+})
+
+test('bootstrap attempts stale lock cleanup once and tolerates a DB error during cleanup', async (t) => {
+  const dbModule = loadTsModule('src/db/index.ts')
+  const bootstrap = loadTsModule('src/lib/services/bootstrap.ts')
+  const previous = dbModule.db
+  const execute = t.mock.fn(async () => { throw new Error('cleanup unavailable') })
+  dbModule.db = { execute, select: () => ({ from: () => ({ limit: async () => [{ id: 1 }] }) }) }
+  t.mock.method(console, 'warn', () => {})
+  bootstrap.resetBootstrapCache()
+  t.after(() => {
+    dbModule.db = previous
+    bootstrap.resetBootstrapCache()
+  })
+  await Promise.all([bootstrap.ensureDefaults(), bootstrap.ensureDefaults()])
+  await bootstrap.ensureDefaults()
+  assert.equal(execute.mock.callCount(), 1)
+  assert.match(dialect.sqlToQuery(execute.mock.calls[0].arguments[0]).sql, /update products set locked_until = null/)
+})
+
+test('API and scheduled scans respect DB locks, and manual retries respect another session', async (t) => {
+  const { session, queries, execute, run } = lockFixture(t)
+  for (const trigger of ['api', 'schedule']) {
+    const result = await run(trigger)
+    assert.equal(result.skippedLocked, 1)
+    assert.match(result.lastError, /دیتابیس/)
+    assert.match(queries.at(-1).sql, /locked_until is null or locked_until <= now\(\)/)
+  }
+  session.held.add(7)
+  assert.match((await run()).lastError, /در حال اجراست/)
+  assert.equal(execute.mock.callCount(), 2)
+  session.held.delete(7)
+  execute.mock.mockImplementationOnce(async () => { throw new Error('acquisition failed') })
+  assert.equal((await run()).failed, 1)
+  assert.equal((await run()).skippedLocked, 0)
+})
+
+test('extended refresh uses SQL time, honors the selected IDs and rechecks cooldown on acquisition', async (t) => {
+  const { queries, profile } = lockFixture(t)
+  await loadTsModule('src/lib/services/scheduler.ts').tickScheduler()
+  const [pending, targets, lock] = queries
+  assert.match(pending.sql, /"locked_until" is null or "products"."locked_until" <= now\(\)/)
+  assert.match(targets.sql, /"id" in/)
+  assert.deepEqual(targets.params, [7])
+  for (const query of [pending, lock]) {
+    assert.match(query.sql, /"last_checked_at" is null or "products"."last_checked_at" <= now\(\) - interval '3 minutes'/)
+  }
+  assert.equal(profile.mock.callCount(), 0)
+})
 
 function freePort() {
   return new Promise((resolve, reject) => {

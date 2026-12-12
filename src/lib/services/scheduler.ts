@@ -1,8 +1,8 @@
 import { db } from "@/db";
 import { products, schedules } from "@/db/schema";
-import { and, asc, eq, isNull, lte, ne, or } from "drizzle-orm";
+import { and, asc, eq, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { ensureDefaults, logActivity } from "./bootstrap";
-import { runPricing } from "./runner";
+import { refreshDue, runPricing } from "./runner";
 
 /**
  * زمان‌بند: هر زمان‌بندی فعال که nextRunAt آن گذشته باشد اجرا می‌شود.
@@ -46,7 +46,8 @@ export async function tickScheduler(): Promise<{ ran: number[] }> {
       .where(and(
         eq(products.needsRefresh, true),
         ne(products.status, "paused"),
-        or(isNull(products.lockedUntil), lte(products.lockedUntil, now)),
+        or(isNull(products.lockedUntil), sql`${products.lockedUntil} <= now()`),
+        refreshDue,
       ))
       .orderBy(asc(products.id))
       .limit(3);
