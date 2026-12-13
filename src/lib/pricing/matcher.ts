@@ -6,7 +6,7 @@
  * و «تایید خودکار» فقط با شناسایی مثبت (کد مدل یکسان/هم‌ارز، یا مشخصات کاملِ کالای بی‌کد) صادر می‌شود.
  * جزئیات: src/lib/pricing/match/*.ts  و  docs/MATCHER_V2.md
  */
-import type { SystemOneVerdict, TorobIdentityStatus, TorobTitleState } from "./types";
+import type { ProductIdentityMemory, SystemOneVerdict, TorobIdentityStatus, TorobTitleState } from "./types";
 import { compareParsed, conflictingPrimarySpec, DEFAULT_MATCH_FLAGS, relateCodes, type MatchFlags } from "./match/compare";
 import { compareNamedFamilies, type DescriptorPolicyConfig } from "./match/descriptors";
 import { areKnownBrandSetsCompatible } from "./match/lexicon";
@@ -28,6 +28,7 @@ export interface TorobCandidateCard {
 }
 
 export interface ProductMatchTarget {
+  verifiedAliases?: ProductIdentityMemory["verifiedAliases"];
   productName: string;
   sku?: string | null;
   /** نام برند محصول در فروشگاه (اگر در دسترس باشد؛ عنوان کوتاه فروشگاه اغلب برند ندارد) */
@@ -53,6 +54,7 @@ export interface ScoredCandidateResult {
   supportsSubqApproval?: boolean;
   /** §5 سند رخداد — تعارض اثبات‌شدهٔ خانوادهٔ طراحی نام‌دار (وتو؛ مثل ردشده‌ها پیش از score رتبه می‌شود) */
   familyConflict?: boolean;
+  seriesMismatch?: boolean;
   /** مارکر خانوادهٔ نام‌دارِ بیان‌نشده در طرف مقابل (ابهام؛ فقط در تساوی score و پیش از tie-break فروشنده‌شمار اثر دارد) */
   unexplainedFamily?: string[];
   rejected: boolean;
@@ -196,6 +198,7 @@ export function evaluateTorobCandidate(
     rejectBelowPct,
     approveAbovePct,
     flags: MATCHER_FLAGS,
+    verifiedAliases: target.verifiedAliases,
     descriptorPolicy: target.descriptorPolicy,
   });
 
@@ -220,6 +223,7 @@ export function evaluateTorobCandidate(
     identityVeto: r.identityVeto,
     supportsSubqApproval: r.supportsSubqApproval,
     familyConflict: r.familyConflict,
+    seriesMismatch: r.seriesMismatch,
     unexplainedFamily: r.unexplainedFamily,
     rejected,
     needsReview: r.verdict === "review",

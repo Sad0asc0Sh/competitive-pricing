@@ -30,6 +30,7 @@ exports.products = (0, pg_core_1.pgTable)("products", {
     torobUrl: (0, pg_core_1.text)("torob_url"),
     torobPrk: (0, pg_core_1.text)("torob_prk"),
     torobDetailsUrl: (0, pg_core_1.text)("torob_details_url"),
+    identityMemory: (0, pg_core_1.jsonb)("identity_memory").$type(),
     torobLinkConfirmation: (0, pg_core_1.jsonb)("torob_link_confirmation").$type(),
     /** قیمت تمام‌شده پایه/دستی (تومان) */
     costPrice: (0, pg_core_1.integer)("cost_price").default(0).notNull(),

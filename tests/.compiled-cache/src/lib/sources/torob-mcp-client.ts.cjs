@@ -208,6 +208,14 @@ function decodeMcpDetails(value, now) {
 function fetchViaTorobMcpServer(opts) {
     const { mcpUrl, fallbackSearch, fallbackDetails, fallbackSimilar, ...discoveryOptions } = opts;
     const now = discoveryOptions.now ?? new Date();
+    // Supplying the PRK-specific URL prevents MCP from trying name search for a known panel.
+    const verifiedPrks = new Set(discoveryOptions.knownPrkHints?.filter((hint) => hint.identityStatus === "MATCH_CONFIRMED" || hint.relationStatus === "confirmed").map((hint) => hint.prk));
+    const detailsAddress = (card) => {
+        const url = (0, torob_payload_1.safeTorobDetailsUrl)(card.detailsUrl, card.prk, true);
+        if (url && new URL(url).searchParams.has("search_id"))
+            return url;
+        return verifiedPrks.has(card.prk) ? (0, torob_payload_1.safeTorobDetailsUrl)("/v4/base-product/details/", card.prk) : null;
+    };
     let endpointUnavailable = false;
     const invokeFallbackSearch = (req, timeoutMs) => {
         if (!fallbackSearch)
@@ -246,8 +254,7 @@ function fetchViaTorobMcpServer(opts) {
             if (endpointUnavailable && fallbackDetails)
                 return fallbackDetails(card, timeoutMs);
             const started = Date.now();
-            const address = (0, torob_payload_1.safeTorobDetailsUrl)(card.detailsUrl, card.prk, true);
-            const discoveredAddress = address && new URL(address).searchParams.has("search_id") ? address : null;
+            const discoveredAddress = detailsAddress(card);
             const out = await callTorobMcpToolWithDiag(mcpUrl, "product_details", {
                 prk: card.prk, ...(discoveredAddress ? { details_url: discoveredAddress } : { query: (0, torob_discovery_1.buildSearchQueries)(discoveryOptions.productName, discoveryOptions.sku)[0] }),
                 max_offers: 30, max_in_person: 30,
@@ -273,8 +280,7 @@ function fetchViaTorobMcpServer(opts) {
             if (endpointUnavailable && fallbackSimilar)
                 return fallbackSimilar(card, limit, timeoutMs);
             const started = Date.now();
-            const address = (0, torob_payload_1.safeTorobDetailsUrl)(card.detailsUrl, card.prk, true);
-            const discoveredAddress = address && new URL(address).searchParams.has("search_id") ? address : null;
+            const discoveredAddress = detailsAddress(card);
             const out = await callTorobMcpToolWithDiag(mcpUrl, "similar_products", {
                 prk: card.prk,
                 ...(discoveredAddress ? { details_url: discoveredAddress } : {}),

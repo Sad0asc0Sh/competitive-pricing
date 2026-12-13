@@ -1,6 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SELLER_EVIDENCE_NOTE = void 0;
+exports.withinDays = withinDays;
+exports.freshAliases = freshAliases;
 exports.conflictingEvidence = conflictingEvidence;
 exports.unexpectedContents = unexpectedContents;
 exports.reviewCard = reviewCard;
@@ -15,6 +17,16 @@ const compare_1 = require("../pricing/match/compare");
 const lexicon_1 = require("../pricing/match/lexicon");
 const parse_1 = require("../pricing/match/parse");
 const text_1 = require("../pricing/match/text");
+function withinDays(value, now, days) {
+    const age = value ? now.getTime() - new Date(value).getTime() : NaN;
+    return age >= 0 && age <= days * 86_400_000;
+}
+function freshAliases(memory, now) {
+    if (!Array.isArray(memory?.verifiedAliases))
+        return [];
+    return memory.verifiedAliases.filter((alias) => alias && typeof alias.value === "string" && alias.sourcePrk &&
+        withinDays(alias.verifiedAt, now, 30));
+}
 const REMOTE_FIELDS = ["frequency", "buttons", "bluetooth", "ch"];
 const REMOTE_LABELS = { frequency: "فرکانس", buttons: "تعداد دکمه", bluetooth: "بلوتوث", ch: "تعداد کانال" };
 const SINGLE_UNIT_UNVERIFIED = "برچسب تعداد روی کارت مبهم است و عرضهٔ تکی به‌صراحت تأیید نشده است";
@@ -276,7 +288,17 @@ function assessDiscoveryEligibility(target, targetTitle, result, opts) {
         !brandAnchor &&
         !sharedDetails &&
         (result.rawScore ?? result.score) < 28);
-    const eligible = !alienRejectedCodeOnCodeless &&
+    // An unbranded target can still have independent descriptor and technical evidence.
+    const strongAlignment = sharedBrand
+        ? matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0
+        : !brands(targetTitle).length && matchedTechnicalAttrs.length >= 2 && sharedDescriptors.length > 0;
+    const lowSignal = result.rejected && result.score <= 15 && !ambiguousPack &&
+        (targetCodes.length > 0
+            ? !opts?.fromSimilarOrKnown && brands(targetTitle).length > 0 && !sharedBrand && !cardCodes.length
+            : !strongAlignment);
+    const eligible = !result.seriesMismatch &&
+        !lowSignal &&
+        !alienRejectedCodeOnCodeless &&
         !extremeLowSignalRejected &&
         (sameClass || missingHeadOnCard || !targetTitle.head) &&
         hasOverlap;
@@ -311,13 +333,15 @@ function panelIdentityVeto(target, targetTitle, result, eligibility = assessDisc
     return eligibility.ambiguousPack ? stripAmbiguousQuantityResult(target, result)?.identityVeto : result.identityVeto;
 }
 function localPanelIdentityEvidence(result, eligibility, hardVeto, verification) {
+    // A low-signal rejection can be revisited. Only a proven contradiction is a hard veto.
+    const rejected = hardVeto ?? (eligibility.eligible ? undefined : eligibility.reason);
     const confirmed = verification.complete && !result.hasConflict &&
         (result.status === "MATCH_CONFIRMED" || verification.adminConfirmed);
     return {
         prk: result.candidate.prk,
-        status: hardVeto ? "rejected" : confirmed ? "confirmed" : "ambiguous",
+        status: rejected ? "rejected" : confirmed ? "confirmed" : "ambiguous",
         noul: null,
-        reason: hardVeto ?? (!verification.complete
+        reason: rejected ?? (!verification.complete
             ? verification.issue ?? "جزئیات کارت در محدودهٔ فعلی استعلام کامل نشد"
             : verification.adminConfirmed ? "ارتباط ثبت‌شده با تأیید مدیر و بدون تعارض مشخصات"
                 : confirmed ? result.notes.find((note) => note === exports.SELLER_EVIDENCE_NOTE) ?? "تطابق محلی عنوان و مشخصات احراز شد"
@@ -653,6 +677,8 @@ function inspectSellerOffers(target, targetTitle, cardResult, offers, context) {
                 cardResult.hasConflict &&
                 !priceOnlyCardConflict);
             const cardHasMaterialContradiction = Boolean(structuralCardHasConflict ||
+                cardResult.seriesMismatch ||
+                cardResult.codeRelation === "tail" ||
                 cardTitleConflictTarget ||
                 cardSpecsConflictTarget ||
                 cardUnexpected ||

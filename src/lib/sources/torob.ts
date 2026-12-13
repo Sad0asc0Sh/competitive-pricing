@@ -329,6 +329,8 @@ export const torobAdapter: PriceSourceAdapter = {
       category: product.category,
       prk: cachedPrk ? null : prk,
       cachedPrk,
+      identityMemory: product.identityMemory,
+      forceDeepDiscovery: product.forceDeepDiscovery,
       knownPrks: product.knownPrks,
       knownPrkHints: product.knownPrkHints,
       detailsUrl: prk ? safeTorobDetailsUrl(product.torobDetailsUrl, prk, true) : null,

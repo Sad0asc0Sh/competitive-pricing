@@ -2,9 +2,10 @@ import { aiEnabled, reviewTorobPanelsWithSubq, verifyTorobMatchesWithAI, type To
 import { getTorobSubqReviewConfig, legacyTorobAIEnabled } from "@/lib/ai/config";
 import { distinctSellerCount, listingPanel, sellerIdentityKeys } from "@/lib/pricing/listing";
 import { areCompatibleConfirmedIdentities, evaluateTorobCandidate, selectBestTorobSearchMatch, type ProductMatchTarget, type ScoredCandidateResult, type TorobCandidateCard } from "@/lib/pricing/matcher";
+import { phoneticWordMatch } from "@/lib/pricing/match/compare";
 import { compareTitleDescriptors } from "@/lib/pricing/match/descriptors";
 import { areKnownBrandSetsCompatible } from "@/lib/pricing/match/lexicon";
-import { parseMatchTargetTitle, parseTitle, type ParsedTitle } from "@/lib/pricing/match/parse";
+import { parseIdentityTitle, parseMatchTargetTitle, parseTitle, type ParsedTitle } from "@/lib/pricing/match/parse";
 import { normalizeText } from "@/lib/pricing/match/text";
 import { compactShopKey, makeOwnShopMatcher, type OwnShopMatcher } from "@/lib/pricing/own-shop";
 import { classifyThreeZoneScore, evaluateSubqBatchPanelIdentity } from "@/lib/pricing/systemone-supervisor";
@@ -16,6 +17,8 @@ import type {
   PanelCompetitiveEvidence,
   PanelCoverageStatus,
   PanelGroupRole,
+  ProductIdentityMemory,
+  TorobDiscoveryMetrics,
   RawOffer,
   SellerIdentityAssessment,
   SourceResult,
@@ -37,7 +40,7 @@ import type {
   TorobTitleOrigin,
 } from "@/lib/pricing/types";
 import { detailsCacheKey, searchCacheKey, type TorobDiscoveryCache } from "./torob-cache";
-import { assessDiscoveryEligibility, conflictingEvidence, inspectSellerOffers, isSellerEvidenceProbeCandidate, localPanelIdentityEvidence, panelIdentityVeto, reviewCard, SELLER_EVIDENCE_NOTE, type DiscoveryEligibility, type ParentGate } from "./torob-identity";
+import { assessDiscoveryEligibility, conflictingEvidence, freshAliases, withinDays, inspectSellerOffers, isSellerEvidenceProbeCandidate, localPanelIdentityEvidence, panelIdentityVeto, reviewCard, SELLER_EVIDENCE_NOTE, type DiscoveryEligibility, type ParentGate } from "./torob-identity";
 import { decodeTorobSearch, safeTorobDetailsUrl, torobProductUrl, type DecodedTorobSearch, type TorobDetailsData, type TorobSearchRequest, type TorobSearchSort } from "./torob-payload";
 import { buildSearchQueries, buildSearchQueryPlan, decomposeTargetProduct, extractVocabularyExpansions, type PlannedSearchQuery, type QueryStrategy } from "./torob-query";
 import type { KnownPrkHint, SourceMatchConfig } from "./types";
@@ -106,6 +109,8 @@ export interface TorobRead<T> {
 }
 
 interface DiscoveryOptions {
+  identityMemory?: ProductIdentityMemory | null;
+  forceDeepDiscovery?: boolean;
   productName: string;
   sku?: string | null;
   category?: string | null;
@@ -283,10 +288,33 @@ function inspectDetails(
     sellerMatches,
     offers,
     subqCorroboratableOffers,
-    identityEvidence: localPanelIdentityEvidence(result, gateEligibility, rejection, {
+    identityEvidence: localPanelIdentityEvidence(result, gateEligibility, hardVeto, {
       complete: !read.blocked && !read.challenged && (extraction === "extracted" || extraction === "empty"), adminConfirmed, issue: read.issue,
     }),
   };
+}
+
+/** Compare the live card itself, never a seller title borrowed to complete it. */
+function identityDrift(target: ProductMatchTarget, targetTitle: ParsedTitle, hint: KnownPrkHint, item: InspectedCard): string | undefined {
+  const data = item.read.data;
+  if (!data || item.origin !== "product_details" || item.extraction === "incomplete" || item.extraction === "unavailable") return;
+  const live = evaluateTorobCandidate(target, { ...item.result.candidate, priceToman: null });
+  if (!live.parsed) return;
+  const cached = parseIdentityTitle([hint.title, hint.titleEn].filter(Boolean).join(" "), hint.specs, targetTitle.brands);
+  const conflict = panelIdentityVeto(target, targetTitle, live) ?? conflictingEvidence(cached, live.parsed);
+  if (conflict) return conflict;
+  const before = cached.codes.filter((code) => !code.inCompat);
+  const after = live.parsed.codes.filter((code) => !code.inCompat);
+  if (before.length && after.length && !before.some((a) => after.some((b) => a.canon === b.canon))) {
+    return "کد مدل کارت نسبت به آخرین تأیید تغییر کرده است";
+  }
+  const words = cached.descriptors?.unknownTokens ?? cached.words;
+  const current = live.parsed.descriptors?.unknownTokens ?? live.parsed.words;
+  const replacedName = words.some((word) => !current.some((other) => word === other || phoneticWordMatch(word, other))) &&
+    current.some((word) => !words.some((other) => word === other || phoneticWordMatch(word, other)));
+  if (!after.length && replacedName && (live.status !== "MATCH_CONFIRMED" || before.length)) {
+    return "نام مدل کارت نسبت به آخرین تأیید تغییر کرده است";
+  }
 }
 
 function resolveIdentity(inspected: InspectedCard): TorobIdentityStatus {
@@ -304,7 +332,7 @@ function asConfirmedIdentity(result: ScoredCandidateResult): ScoredCandidateResu
   return { ...result, status: "MATCH_CONFIRMED", verdict: "approve", rejected: false, needsReview: false };
 }
 
-function confirmPanelWithSubq(item: InspectedCard, confirmed: ScoredCandidateResult, reason: string): void {
+function confirmCorroboratedPanel(item: InspectedCard, confirmed: ScoredCandidateResult, reason: string): void {
   item.identityEvidence = { ...item.identityEvidence, status: "confirmed", reason };
   item.result = confirmed;
   // Each seller still needs its own local evidence before its offer can enter pricing.
@@ -316,6 +344,44 @@ function confirmPanelWithSubq(item: InspectedCard, confirmed: ScoredCandidateRes
     item.offers[index] = { ...offer, torobIdentity: { ...offer.torobIdentity!, status: "MATCH_CONFIRMED", reason, assessment } };
     item.sellerMatches[index] = asConfirmedIdentity(item.sellerMatches[index]!);
   }
+}
+
+/** Never use an alias to verify itself or learn a second alias through it. */
+function verifiedPanelAliases(
+  item: InspectedCard, target: ProductMatchTarget, targetTitle: ParsedTitle, external: RawOffer[], now: Date,
+): ProductIdentityMemory["verifiedAliases"] {
+  if (resolveIdentity(item) !== "MATCH_CONFIRMED" || item.origin !== "product_details" ||
+      item.result.hasConflict || item.familyMarkers.length || item.identityEvidence.local.hardVeto ||
+      item.sellerAssessments.some((a) => a.conflictingAttributes.length)) return [];
+  const card = item.result.candidate;
+  const raw = evaluateTorobCandidate({ ...target, verifiedAliases: undefined }, { ...card, priceToman: null });
+  if (!raw.parsed || raw.hasConflict || raw.identityVeto || raw.rejected) return [];
+  const evidence = assessDiscoveryEligibility(target, targetTitle, raw);
+  if (!evidence.eligible || !evidence.sharedBrand || evidence.ambiguousPack) return [];
+  const threshold = target.approveAbovePct ?? 80;
+  const source = item.adminConfirmed ? "admin"
+    : item.identityEvidence.noul != null && item.identityEvidence.noul * 100 >= threshold ? "subq"
+    : raw.status === "MATCH_CONFIRMED" && raw.score >= threshold ? "local_high_confidence" : null;
+  if (!source) return [];
+
+  const codes = raw.parsed.codes.filter((code) => !code.inCompat);
+  const values: ProductIdentityMemory["verifiedAliases"] = [];
+  const provenance = { source, sourcePrk: card.prk, verifiedAt: now.toISOString() } as const;
+  const sellers = external.map((o) => parseIdentityTitle(o.listingTitle ?? "", o.listingSpecs, targetTitle.brands));
+  if (codes.length === 1 && (raw.codeRelation === "tail" || raw.codeRelation === "alias") &&
+      raw.supportsSubqApproval && (item.adminConfirmed ||
+        sellers.some((seller) => seller.codes.some((code) => !code.inCompat && code.canon === codes[0].canon)))) {
+    values.push({ ...provenance, kind: "model_code", value: codes[0].raw.toUpperCase() });
+  }
+  if (!codes.length && raw.parsed.head && raw.parsed.head.cls === targetTitle.head?.cls &&
+      evidence.matchedTechnicalAttrs.length >= 2 && raw.supportsSubqApproval) {
+    for (const word of raw.parsed.words) {
+      if (!targetTitle.words.some((other) => phoneticWordMatch(word, other))) continue;
+      if (!item.adminConfirmed && !sellers.some((seller) => seller.words.includes(word))) continue;
+      values.push({ ...provenance, kind: "commercial_name", value: word });
+    }
+  }
+  return values;
 }
 
 function confirmedPanelMatches(item: InspectedCard, panel = item.result): ScoredCandidateResult[] {
@@ -352,11 +418,14 @@ function applySubqBatchDecisions(
     .map((item) => confirmedPanelMatches(item, asConfirmedIdentity(item.result)));
   for (const item of scored) {
     if (downgradedPrks.includes(item.result.candidate.prk) || resolveIdentity(item) !== "REVIEW_REQUIRED" ||
+        !item.result.supportsSubqApproval || item.result.hasConflict || item.identityEvidence.local.hardVeto ||
+        (item.result.codeRelation === "tail" && !item.subqCorroboratableOffers.length &&
+          !item.offers.some((offer) => offer.torobIdentity?.status === "MATCH_CONFIRMED")) ||
         classify(item.identityEvidence.local.score ?? 0) === "reject" || classify(item.subqScore.subqScorePct) !== "approve") continue;
     const promoted = asConfirmedIdentity(item.result);
     const promotedMatches = confirmedPanelMatches(item, promoted);
     if (confirmed.some((other) => !compatiblePanelMatches(other, promotedMatches))) continue;
-    confirmPanelWithSubq(item, promoted, `SubQ تطابق هویت پنل را تأیید کرد (${item.subqScore.subqScorePct}٪)`);
+    confirmCorroboratedPanel(item, promoted, `SubQ تطابق هویت پنل را تأیید کرد (${item.subqScore.subqScorePct}٪)`);
     confirmed.push(confirmedPanelMatches(item));
   }
   return downgradedPrks;
@@ -374,7 +443,7 @@ function applySubqVote(item: InspectedCard, vote: TorobSubqVote, target: Product
       (item.extraction === "empty" || item.subqCorroboratableOffers.length > 0 ||
         item.offers.some((offer) => offer.torobIdentity?.status === "MATCH_CONFIRMED")) &&
       item.sellerAssessments.every((assessment) => assessment.conflictingAttributes.length === 0)) {
-    confirmPanelWithSubq(item, asConfirmedIdentity(item.result), "SubQ تطابق را با پشتوانهٔ شواهد فنی مستقل تأیید کرد");
+    confirmCorroboratedPanel(item, asConfirmedIdentity(item.result), "SubQ تطابق را با پشتوانهٔ شواهد فنی مستقل تأیید کرد");
   } else {
     reviewInspectedPanel(item, target, vote.noul >= config.confirmAt
       ? `شواهد محلی برای تأیید رأی SubQ کافی نیست · ${item.identityEvidence.reason}`
@@ -477,8 +546,8 @@ function scoreInspectionPriority(
     meta?.retrievalOrigin === "known_prk" ||
     meta?.retrievalOrigin === "hybrid_index";
   const hint = knownPrkHints?.get(result.candidate.prk);
-  const resultForEligibility = meta && result.titleState !== "present" && hint?.title
-    ? evaluateTorobCandidate(target, { ...result.candidate, titleFa: hint.title })
+  const resultForEligibility = meta && result.titleState !== "present" && (hint?.title || hint?.titleEn)
+    ? evaluateTorobCandidate(target, { ...result.candidate, titleFa: hint.title ?? "", titleEn: hint.titleEn, specs: hint.specs })
     : result;
   const assessed = assessDiscoveryEligibility(target, targetTitle, resultForEligibility, { fromSimilarOrKnown });
   const veto = panelIdentityVeto(target, targetTitle, resultForEligibility, assessed);
@@ -488,7 +557,7 @@ function scoreInspectionPriority(
   if (!eligibility.eligible) {
     return { priority: -100, probe: false, highAlignment: false, eligibility };
   }
-  const probe = eligibility.probe || (codeless && result.rejected);
+  const probe = eligibility.probe || (codeless && result.rejected && result.score > 15);
   const highAlignment = isHighAlignmentReviewCandidate(target, result, eligibility, meta);
   let score = 0;
   if (knownPrkSet.has(result.candidate.prk)) {
@@ -554,7 +623,12 @@ function titleBucketKey(card: TorobCandidateCard): string {
 }
 
 export async function resolveTorobSource(options: DiscoveryOptions): Promise<SourceResult> {
+  const startedAt = performance.now();
+  const knownPrkHints = new Map<string, KnownPrkHint>((options.knownPrkHints ?? []).map((h) => [h.prk, h]));
+  const rejectedHints = new Set([...knownPrkHints.values()].filter((h) =>
+    ["CONFIRMED_INCOMPATIBLE", "IDENTITY_MISMATCH"].includes(h.identityStatus?.toUpperCase() ?? "")).map((h) => h.prk));
   const target: ProductMatchTarget = {
+    verifiedAliases: freshAliases(options.identityMemory, options.now).filter((alias) => !rejectedHints.has(alias.sourcePrk)),
     productName: options.productName,
     sku: options.sku,
     anchorPriceToman: options.anchorPriceToman,
@@ -583,11 +657,27 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     status: "skipped", eligiblePanels: 0, requests: 0, answeredPanels: 0,
     reason: "پنل واجد شرایط داوری SubQ در دسترس نیست",
   };
-  let directLookup = Boolean(options.prk);
   const mode = options.mode ?? options.matchConfig?.discoveryMode ?? "interactive";
   const budgets = resolveDiscoveryBudgets(mode, codeless, options.budgets);
-  const knownPrkHints = new Map<string, KnownPrkHint>((options.knownPrkHints ?? []).map((h) => [h.prk, h]));
+  const confirmed = [...knownPrkHints.values()].filter((hint) =>
+    hint.identityStatus === "MATCH_CONFIRMED" || hint.relationStatus === "confirmed");
+  const fresh = (hint: KnownPrkHint) => hint.identityStatus === "MATCH_CONFIRMED" &&
+    withinDays(hint.lastVerifiedAt, options.now, 14) && Boolean(normalizeText(hint.title) || normalizeText(hint.titleEn));
+  const priority = (hint: KnownPrkHint) => Number(fresh(hint)) * 4 + Number(hint.prk === options.prk) * 2 + Number(hint.isPrimary === true);
+  confirmed.sort((a, b) => priority(b) - priority(a));
+  const confirmedPrks = new Set(confirmed.map((h) => h.prk));
+  let fast = !options.forceDeepDiscovery && mode === "interactive" && confirmed.some(fresh) &&
+    withinDays(options.identityMemory?.lastDeepDiscoveryAt, options.now, 7) &&
+    (!options.prk || confirmedPrks.has(options.prk));
+  // A manually scoped PRK retains its direct lookup until the first broad discovery.
+  let directLookup = Boolean(!fast && !options.forceDeepDiscovery && options.prk &&
+    (!confirmedPrks.has(options.prk) || !options.identityMemory?.lastDeepDiscoveryAt));
+  const driftedPrks = new Set<string>();
+  const skippedRejectedPrks = new Set<string>();
+  const newSimilarPrks = new Set<string>();
+  let driftFallbackTriggered = false;
   const knownPrkSet = new Set([
+    ...(options.prk ? [options.prk] : []),
     ...(options.cachedPrk ? [options.cachedPrk] : []),
     ...(options.knownPrks ?? []),
     ...(options.knownPrkHints ?? []).map((h) => h.prk),
@@ -599,13 +689,17 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   const singleFlightEnabled = options.matchConfig?.singleFlightEnabled !== false;
   const localInFlight = new Map<string, Promise<unknown>>();
   const singleFlight = <T>(kind: "search" | "details" | "similar" | "trend", key: string, fn: () => Promise<T>): Promise<T> => {
+    const request = () => {
+      apiRequestsMade++;
+      return fn();
+    };
     if (options.cache && singleFlightEnabled) {
-      return options.cache.runSingleFlight(kind, key, fn).promise;
+      return options.cache.runSingleFlight(kind, key, request).promise;
     }
     const fullKey = `${kind}:${key}`;
     const existing = localInFlight.get(fullKey);
     if (existing) return existing as Promise<T>;
-    const promise = fn().finally(() => {
+    const promise = request().finally(() => {
       if (localInFlight.get(fullKey) === promise) localInFlight.delete(fullKey);
     });
     localInFlight.set(fullKey, promise);
@@ -678,7 +772,8 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       : offersTruncated ? "partial"
       : "complete_within_scope";
     const metaInfo = candidates.get(item.result.candidate.prk);
-    const retrievalOrigin: DiscoveryRetrievalOrigin = metaInfo?.retrievalOrigin ?? (options.prk ? "direct_prk" : "search");
+    const retrievalOrigin: DiscoveryRetrievalOrigin = metaInfo?.retrievalOrigin ??
+      (knownPrkSet.has(item.result.candidate.prk) ? "known_prk" : "direct_prk");
     const similarProductSeed = metaInfo?.similarSeedPrk ?? null;
     const discoveringQueries = metaInfo
       ? [...new Set(metaInfo.observations.map((o) => search.queries[o.query - 1]?.query).filter((q): q is string => Boolean(q)))]
@@ -698,7 +793,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     const hardContradictions = [...new Set([
       ...cardElig.hardContradictions,
       ...item.sellerAssessments.flatMap((a) => a.conflictingAttributes),
-      ...(item.result.rejectReason ? [item.result.rejectReason] : []),
+      ...(item.identityEvidence.local.hardVeto ? [item.identityEvidence.local.hardVeto] : []),
     ])];
     const evidenceSources: string[] = [];
     if (item.result.titleState === "present") evidenceSources.push(item.origin ?? "card_title");
@@ -769,7 +864,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       const result = rankedByPrk.get(prk) ?? evaluateTorobCandidate(target, card);
       const eligibility = inspectionRanks.get(prk)?.eligibility ?? assessDiscoveryEligibility(target, targetTitle, result);
       decisions.set(prk, localPanelIdentityEvidence(result, eligibility,
-        eligibility.eligible ? undefined : eligibility.reason, { complete: false }));
+        eligibility.hardContradictions[0], { complete: false }));
     }
     return [...decisions.values()];
   };
@@ -780,7 +875,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   let searchDurationMs = 0;
   let verifyDurationMs = 0;
   let budgetExhaustedReason: TorobCoverageDiagnostics["budgetExhaustedReason"] = "none";
-  let stoppingReason: TorobStoppingReason = options.prk ? "direct_prk_lookup" : "scope_completed";
+  let stoppingReason: TorobStoppingReason = directLookup ? "direct_prk_lookup" : "scope_completed";
   let searchResponseTruncated = false;
   let completedSearch = false;
   let unavailable = false;
@@ -804,7 +899,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       seen.add(prk);
       const ev = panelMap?.get(prk) ?? buildItemPanelEvidence(item);
       const metaInfo = candidates.get(prk);
-      const retrievalOrigin: DiscoveryRetrievalOrigin = metaInfo?.retrievalOrigin ?? (options.prk === prk ? "direct_prk" : "search");
+      const retrievalOrigin = ev.retrievalOrigin ?? "search";
       const rawId = resolveIdentity(item);
       const classification: DiscoveryCardClassification =
         rawId === "MATCH_CONFIRMED" ? "CONFIRMED_COMPATIBLE"
@@ -894,6 +989,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       if (item) {
         const { status, reasons, titleFa, titleEn, specs, imageUrls } = candidateTrace(item.result, item.extraction, []);
         trace.inspection = { status, reasons, titleFa, titleEn, specs, imageUrls, origin: item.read.origin };
+        trace.detailSpecs = item.read.data?.specs;
       }
       return { ...trace, observations };
     });
@@ -903,7 +999,8 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         search.candidates.push({
           ...candidateTrace(item.result, item.extraction, [], inspectionRanks.get(item.result.candidate.prk)?.priority),
           origin: item.read.origin,
-          retrievalOrigin: options.prk === item.result.candidate.prk ? "direct_prk" : "search",
+          detailSpecs: item.read.data?.specs,
+          retrievalOrigin: knownPrkSet.has(item.result.candidate.prk) ? "known_prk" : "direct_prk",
           ...(diag ? { classification: diag.classification } : {}),
         });
       }
@@ -920,6 +1017,23 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     via: options.via,
     searchQueries: search.queries.map(({ query, mapped, issue }) => ({ query, cards: mapped, ...(issue ? { error: issue } : {}) })),
     ...(aiIdentityCheck ? { aiIdentityCheck } : {}),
+  });
+
+  const missingConfirmed = () => confirmed.filter(({ prk }) =>
+    !inspected.some((item) => item.result.candidate.prk === prk && !item.read.blocked && !item.read.challenged &&
+      (item.extraction === "extracted" || item.extraction === "empty")));
+  const metrics = (): TorobDiscoveryMetrics => ({
+    discoveryPath: fast ? "fast_known_prks" : "deep_discovery",
+    elapsedMs: Math.round(performance.now() - startedAt),
+    torobRequests: apiRequestsMade,
+    subqCalls: (subqReview?.requests ?? 0) + Number(Boolean(subqBatchIdentity?.evaluatedCount)),
+    reusedConfirmedPrks: inspected.filter((item) => confirmedPrks.has(item.result.candidate.prk) &&
+      resolveIdentity(item) === "MATCH_CONFIRMED").map((item) => item.result.candidate.prk),
+    skippedRejectedPrks: [...skippedRejectedPrks],
+    newSimilarPrksFound: [...newSimilarPrks],
+    driftFallbackTriggered,
+    driftedPrks: [...driftedPrks],
+    missingConfirmedPrks: missingConfirmed().map((hint) => hint.prk),
   });
 
   const buildCoverage = (
@@ -941,6 +1055,14 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     const totalCalls = apiRequestsMade + cacheHits;
     const cacheHitRate = totalCalls > 0 ? Math.round((cacheHits / totalCalls) * 1000) / 1000 : 0;
     const limitations: string[] = [];
+    const missing = missingConfirmed();
+    if (missing.length) {
+      limitations.push(`جزئیات ${missing.length} کارت تأییدشده دریافت نشد`);
+      if (inspectedPrks.size >= budgets.maxDetails && missing.some(({ prk }) => !inspectedPrks.has(prk))) {
+        budgetExhaustedReason = "details_requests";
+        stoppingReason = "request_budget";
+      }
+    }
     if (accessRestricted) limitations.push("دسترسی به ترب محدود یا با چالش امنیتی متوقف شد");
     if (unavailable) limitations.push("بعضی درخواست‌های ترب با قطعی یا عدم دسترسی مواجه شدند");
     if (budgetExhaustedReason !== "none") limitations.push(`محدودیت بودجهٔ استعلام (${budgetExhaustedReason}) باعث توقف پیش از پایان کامل شد`);
@@ -951,10 +1073,11 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
 
     let status: TorobCoverageStatus = statusOverride ?? "complete_within_scope";
     if (!statusOverride) {
-      if (accessRestricted || (unavailable && search.queries.length === 0 && !options.prk)) {
+      if (accessRestricted || (unavailable && search.queries.length === 0 && !options.prk && !inspected.length)) {
         status = "unavailable";
       } else if (
         budgetExhaustedReason !== "none" ||
+        missing.length > 0 ||
         pagesRemaining > 0 ||
         promisingUninspectedCount > 0 ||
         sellerTruncated ||
@@ -978,16 +1101,16 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       status,
       stoppingReason,
       budgetExhaustedReason,
-      queriesGenerated: directLookup ? 0 : queryPlan.length,
+      queriesGenerated: directLookup || fast ? 0 : queryPlan.length,
       queriesExecuted: search.queries.filter((q) => q.rows != null || q.cached).length,
       pagesRequested: search.queries.length,
       pagesRemaining,
       sortModesUsed: [...sortModesUsed],
       categoriesUsed: [...categoriesUsed],
       similarProbesExecuted,
-      uniquePrksDiscovered: candidates.size,
+      uniquePrksDiscovered: new Set([...candidates.keys(), ...inspectedPrks]).size,
       candidatePrksInspected: inspected.length,
-      candidatePrksNotInspected: Math.max(0, candidates.size - inspected.length),
+      candidatePrksNotInspected: uninspected.length,
       promisingUninspectedCount,
       sellerListingsExtracted: evaluatedOffers.length,
       confirmedSellerListings,
@@ -1029,6 +1152,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       ok: false,
       error: reason,
       torob: {
+        ...metrics(),
         status,
         reason,
         sellerRows: null,
@@ -1046,7 +1170,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     };
   };
 
-  const queryPlan = buildSearchQueryPlan(options.productName, options.sku);
+  let queryPlan = buildSearchQueryPlan(options.productName, options.sku, target.verifiedAliases);
   let searchRequestsUsed = 0;
   let searchTimeLeft = budgets.searchBudgetMs;
   // ادامهٔ واجدشرط: سهمیهٔ درخواست مازاد بر بودجهٔ پایه که فقط وقتی بازدهٔ PRK تازه ادامه دارد مصرف می‌شود.
@@ -1075,6 +1199,13 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     let newPrks = 0;
     let newPromising = 0;
     for (const card of decoded.candidates) {
+      if (provenance?.retrievalOrigin === "similar_products") {
+        if ((fast || directLookup) && knownPrkSet.has(card.prk)) {
+          if (rejectedHints.has(card.prk) && card.prk !== options.prk) skippedRejectedPrks.add(card.prk);
+          continue;
+        }
+        if (!knownPrkSet.has(card.prk) && !candidates.has(card.prk)) newSimilarPrks.add(card.prk);
+      }
       const existing = candidates.get(card.prk);
       const titleFa = card.titleFa || null;
       const titleEn = card.titleEn || null;
@@ -1085,7 +1216,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       const searchKeys = existing?.searchKeys ?? new Set<string>();
       searchKeys.add(searchKeyStr);
       const merged = existing ? mergeCards(target, existing.card, card) : card;
-      const defaultOrigin: DiscoveryRetrievalOrigin = knownPrkHints.has(card.prk)
+      const defaultOrigin: DiscoveryRetrievalOrigin = knownPrkHints.has(card.prk) && !knownPrkHints.get(card.prk)?.relationStatus && !confirmedPrks.has(card.prk)
         ? "hybrid_index"
         : knownPrkSet.has(card.prk)
           ? "known_prk"
@@ -1152,7 +1283,6 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       isCached = true;
       cacheHits++;
     } else {
-      apiRequestsMade++;
       read = await singleFlight("search", key, () => options.search(req, Math.min(remaining, budgets.searchTimeoutMs)));
     }
 
@@ -1360,14 +1490,20 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     const searchStart = Date.now();
     const deadline = searchStart + searchTimeLeft;
     try {
+      // Preserve one request for similar_products as soon as we have a plausible seed.
+      const searchSlots = () => {
+        const reserve = options.similar && !similarProbesExecuted &&
+          (confirmed.length || ranked.some((r) => !r.rejected && inspectionRanks.get(r.candidate.prk)?.eligibility.eligible));
+        return budgets.maxSearchRequests + budgets.searchContinuationRequests - searchRequestsUsed - Number(Boolean(reserve));
+      };
       // Phase 1: Fast discovery.
-      while (fastIdx < fastQueries.length) {
+      while (fastIdx < fastQueries.length && searchSlots() > 0 && budgets.searchConcurrency > 0) {
         // When a previous request failed with a transient error and no results were returned yet,
         // execute sequentially to avoid fanning out into an unavailable endpoint.
         const lastFailed = search.queries.length > 0 && search.queries[search.queries.length - 1].rows == null;
         const waveSize = (allowEarlyConsolidationStop || lastFailed || candidates.size === 0)
           ? 1
-          : Math.min(budgets.searchConcurrency, fastQueries.length - fastIdx);
+          : Math.min(budgets.searchConcurrency, fastQueries.length - fastIdx, searchSlots());
         const batch = fastQueries.slice(fastIdx, fastIdx + waveSize).map(toAction);
         fastIdx += waveSize;
         const outcomes = await Promise.all(batch.map((action) => executeSearchAction(action, deadline)));
@@ -1452,13 +1588,14 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
           [...streamLastPage.values()].some((s) => s.hasNextPage);
       const effectiveSearchCap = Math.max(loopSearchCap, budgets.maxSearchRequests + continuationCapPhase2);
       searchSoftAllowance = budgets.searchContinuationRequests;
-      while (budgetExhaustedReason === "none" && searchRequestsUsed < effectiveSearchCap && deadline - Date.now() > 0) {
+      while (budgetExhaustedReason === "none" && searchRequestsUsed < effectiveSearchCap && deadline - Date.now() > 0 &&
+          budgets.searchConcurrency > 0 && searchSlots() > 0) {
         const queue = buildExpansionActions();
         if (!queue.length) break;
         const inContinuationZone = searchRequestsUsed >= loopSearchCap;
         if (inContinuationZone && !continuationEligible()) break;
         const capNow = inContinuationZone ? effectiveSearchCap : loopSearchCap;
-        const batch = queue.slice(0, Math.min(budgets.searchConcurrency, capNow - searchRequestsUsed));
+        const batch = queue.slice(0, Math.min(budgets.searchConcurrency, capNow - searchRequestsUsed, searchSlots()));
         const outcomes = await Promise.all(batch.map((action) => executeSearchAction(action, deadline)));
         const blocked = outcomes.find((o) => o.blocked);
         if (blocked) return fail("SOURCE_UNAVAILABLE", "ترب دسترسی جستجو را محدود کرده است", { challenged: blocked.challenged, accessRestricted: true });
@@ -1500,7 +1637,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     return undefined;
   };
 
-  if (!directLookup) {
+  if (!directLookup && !fast) {
     const searchFailure = await runSearchPhase(!codeless);
     if (searchFailure) return searchFailure;
   }
@@ -1513,16 +1650,40 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   };
 
   const blockedByKnownPrkHint = (prk: string): boolean => {
-    const status = knownPrkHints.get(prk)?.identityStatus?.toUpperCase();
-    return (status === "CONFIRMED_INCOMPATIBLE" || status === "IDENTITY_MISMATCH") && !isDirectOrAdminConfirmed(prk);
+    if (!rejectedHints.has(prk) || isDirectOrAdminConfirmed(prk)) return false;
+    const hint = knownPrkHints.get(prk)!;
+    // Re-score database rejections without the old price. New titles or improved parsing
+    // can justify reinspection, but historical labels alone cannot restore identity.
+    if (!fast && hint.relationStatus === "rejected") {
+      const observed = candidates.get(prk)?.card;
+      const cached = { prk, titleFa: hint.title ?? "", titleEn: hint.titleEn, specs: hint.specs };
+      const card = observed?.titleFa || observed?.titleEn ? observed : cached;
+      const sameTitle = normalizeText(card.titleFa) === normalizeText(cached.titleFa) &&
+        normalizeText(card.titleEn) === normalizeText(cached.titleEn);
+      const result = evaluateTorobCandidate(target, { ...card, specs: sameTitle ? cached.specs : card.specs, priceToman: null });
+      if (!result.hasConflict && !panelIdentityVeto(target, targetTitle, result) &&
+          (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval)) {
+        skippedRejectedPrks.delete(prk);
+        return false;
+      }
+    }
+    skippedRejectedPrks.add(prk);
+    return true;
   };
 
   const buildInspectionOrder = (detailCapOverride?: number): { cards: TorobCandidateCard[]; hasHighPriorityLeft: (inspectedSet: Set<string>) => boolean } => {
-    if (directLookup && options.prk) {
+    if (directLookup && options.prk && !inspectedPrks.has(options.prk)) {
       return {
-        cards: [{ prk: options.prk, titleFa: "", detailsUrl: options.detailsUrl }],
-        hasHighPriorityLeft: () => false,
+        cards: [{ prk: options.prk, titleFa: "", detailsUrl: options.detailsUrl },
+          ...confirmed.filter(({ prk }) => prk !== options.prk).map(({ prk }) => ({ prk, titleFa: "" }))],
+        hasHighPriorityLeft: () => true,
       };
+    }
+    if (fast || directLookup) {
+      const cards = ranked.filter(({ candidate }) => !knownPrkSet.has(candidate.prk) && !inspectedPrks.has(candidate.prk) &&
+        inspectionRanks.get(candidate.prk)?.eligibility.eligible)
+        .slice(0, 2).map((result) => result.candidate);
+      return { cards, hasHighPriorityLeft: () => true };
     }
     const scored = ranked
       .flatMap((result) => {
@@ -1553,6 +1714,10 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       return true;
     };
 
+    // Verified links precede speculative hints and are exempt from title-bucket and fairness caps.
+    for (const { prk } of confirmed) {
+      if (!inspectedPrks.has(prk)) addCard({ prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null }, false);
+    }
     // انصاف بازرسی: بلوک‌های «شناخته‌شده» و «تأییدشده» در کل اجرا (نه فقط این shortlist) حداکثر نصف
     // سهمیهٔ جزئیات را می‌گیرند تا کارت‌های تازهٔ کشف‌شده (تک‌فروشنده/عنوان متفاوت) گرسنه نشوند.
     const capBase = detailCapOverride ?? budgets.maxDetails;
@@ -1565,9 +1730,10 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       if (knownAlreadyInspected + knownAdded >= preferenceSlotCap) break;
       if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk)) continue;
       const current = candidates.get(prk)?.card;
-      const hintTitle = knownPrkHints.get(prk)?.title ?? "";
-      if (!current && !normalizeText(hintTitle) && !isDirectOrAdminConfirmed(prk)) continue;
-      const known = current ?? { prk, titleFa: hintTitle, detailsUrl: options.detailsUrl };
+      const hint = knownPrkHints.get(prk);
+      const hintTitle = hint?.title ?? "";
+      if (!current && !normalizeText(hintTitle) && !normalizeText(hint?.titleEn) && !isDirectOrAdminConfirmed(prk)) continue;
+      const known = current ?? { prk, titleFa: hintTitle, titleEn: hint?.titleEn, specs: hint?.specs };
       if (canInspect(known) && addCard(known, false)) knownAdded++;
     }
     // 2. Top MATCH_CONFIRMED candidates (never starved, but sharing the quota fairly).
@@ -1619,17 +1785,20 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   );
   const confirmedSearchCount = eligibleInSearch.filter((r) => r.status === "MATCH_CONFIRMED").length;
   const reserveDetailCount = (
-    !directLookup &&
+    !fast && !directLookup && confirmed.length < budgets.maxDetails &&
     options.similar &&
     budgets.maxDetails >= 6 &&
-    budgets.maxSearchRequests >= 8 &&
+    budgets.maxSearchRequests > 0 &&
     eligibleInSearch.length >= budgets.maxDetails &&
-    eligibleInSearch.some((r) => !r.rejected && ((r.candidate.sellerCount ?? 1) <= 2 || Boolean(knownPrkHints.get(r.candidate.prk)?.ownStorePresent) || codeless))
+    eligibleInSearch.some((r) => !r.rejected)
   )
     ? (budgets.maxDetails >= 8 && (confirmedSearchCount === 0 || (codeless && fastQueries.length <= 4 && confirmedSearchCount <= 1)) && eligibleInSearch.length > budgets.maxDetails ? 2 : 1)
     : 0;
   const reserveDetailSlotForSimilar = reserveDetailCount > 0;
-  const initialPlan = buildInspectionOrder(budgets.maxDetails - reserveDetailCount);
+  const initialPlan = fast
+    ? { cards: confirmed.map(({ prk }) => ({ prk, titleFa: "", detailsUrl: prk === (options.prk ?? options.cachedPrk) ? options.detailsUrl : null })),
+        hasHighPriorityLeft: () => true }
+    : buildInspectionOrder(Math.max(confirmed.length, budgets.maxDetails - reserveDetailCount));
   if (!initialPlan.cards.length) {
     if (extractionIssue) return fail("EXTRACTION_INCOMPLETE", "ساختار بعضی پاسخ‌ها یا شناسه‌های کارت ترب قابل استخراج نبود");
     if (!completedSearch && unavailable) return fail("SOURCE_UNAVAILABLE", "پاسخی از جستجوی ترب دریافت نشد");
@@ -1644,7 +1813,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   const detailsDeadline = verifyStart + budgets.detailsBudgetMs;
 
   const inspectOne = async (card: TorobCandidateCard): Promise<InspectedCard | undefined> => {
-    if (inspectedPrks.has(card.prk) || !canInspect(card)) return undefined;
+    if (inspectedPrks.has(card.prk) || (!confirmedPrks.has(card.prk) && !isDirectOrAdminConfirmed(card.prk) && !canInspect(card))) return undefined;
     const remaining = detailsDeadline - Date.now();
     if (remaining <= 0) {
       if (budgetExhaustedReason === "none") budgetExhaustedReason = "details_time";
@@ -1658,19 +1827,33 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     }
     inspectedPrks.add(card.prk);
     const cacheKey = detailsCacheKey(card);
-    const cachedDetail = options.cache?.getDetails(cacheKey, options.now.getTime());
+    const cachedDetail = !fast && !confirmedPrks.has(card.prk) && options.cache?.getDetails(cacheKey, options.now.getTime());
     let read: TorobRead<TorobDetailsData>;
     if (cachedDetail) {
       read = cachedDetail;
       cacheHits++;
     } else {
-      apiRequestsMade++;
-      read = await singleFlight("details", cacheKey, () => options.details(card, Math.min(remaining, budgets.detailsTimeoutMs)));
+      read = await singleFlight("details", cacheKey, () => options.details(card, Math.min(remaining, budgets.detailsTimeoutMs)))
+        .catch(() => ({ unavailable: true, issue: "details_unavailable" }));
       if (options.cache && !read.blocked && !read.challenged && !read.unavailable && !read.issue && read.data) {
         options.cache.setDetails(cacheKey, read, options.now.getTime());
       }
     }
     const item = inspectDetails(target, targetTitle, card, read, options.confirmation, candidates.get(card.prk)?.observations);
+    const hint = knownPrkHints.get(card.prk);
+    if (hint && confirmedPrks.has(card.prk) && !read.blocked && !read.challenged) {
+      const drift = identityDrift(target, targetTitle, hint, item);
+      if (drift) {
+        driftedPrks.add(card.prk);
+        if (resolveIdentity(item) !== "IDENTITY_MISMATCH") reviewInspectedPanel(item, target, drift);
+      } else if (fresh(hint) && item.origin === "product_details" && item.result.supportsSubqApproval &&
+          resolveIdentity(item) === "REVIEW_REQUIRED" && !item.result.hasConflict &&
+          item.subqCorroboratableOffers.length && item.sellerAssessments.every((a) => !a.conflictingAttributes.length) &&
+          normalizeText(hint.title) === normalizeText(read.data?.titleFa) &&
+          normalizeText(hint.titleEn) === normalizeText(read.data?.titleEn)) {
+        confirmCorroboratedPanel(item, asConfirmedIdentity(item.result), "هویت تأییدشده با عنوان و شواهد مستقل فروشنده هم‌خوان است");
+      }
+    }
     inspected.push(item);
     return item;
   };
@@ -1681,6 +1864,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       : [];
 
   const inspectShortlist = async (plan: ReturnType<typeof buildInspectionOrder>) => {
+    if (budgets.detailsConcurrency <= 0) return;
     let lowTierNoGainBatches = 0;
     for (let i = 0; i < plan.cards.length; i += budgets.detailsConcurrency) {
       if (inspected.length >= budgets.maxDetails || detailsDeadline - Date.now() <= 0) {
@@ -1707,7 +1891,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
           o.torobIdentity?.status === "REVIEW_REQUIRED" && !ownShopMatcher({ shopName: o.shopName, shopId: o.shopId })));
       if (anyConfirmedExternalOffers && !plan.hasHighPriorityLeft(inspectedPrks)) {
         lowTierNoGainBatches = batchYieldedRelevant ? 0 : lowTierNoGainBatches + 1;
-        if (lowTierNoGainBatches >= 2) {
+        if (lowTierNoGainBatches >= 2 && confirmed.every(({ prk }) => inspectedPrks.has(prk))) {
           stoppingReason = "plateau";
           break;
         }
@@ -1715,10 +1899,79 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     }
   };
 
-  await inspectShortlist(initialPlan);
+  const probedSeedPrks = new Set<string>();
+  const similarBudgetRoom = () => budgets.maxSearchRequests > 0
+    ? Math.max(0, budgets.maxSearchRequests - searchRequestsUsed) + continuationLeft() : 0;
+  const probeSimilar = async (seed: TorobCandidateCard): Promise<DecodedTorobSearch | undefined> => {
+    if (!options.similar || similarBudgetRoom() <= 0 || searchTimeLeft <= 0 || budgets.searchConcurrency <= 0) return;
+    const start = Date.now();
+    probedSeedPrks.add(seed.prk);
+    similarProbesExecuted++;
+    searchRequestsUsed++;
+    const key = `${seed.prk}|${ROW_LIMIT}`;
+    const cached = !fast && options.cache?.getSimilar(key, options.now.getTime());
+    let read: TorobRead<unknown>;
+    if (cached) {
+      cacheHits++;
+      read = cached;
+    } else {
+      read = await singleFlight("similar", key, () => options.similar!(seed, ROW_LIMIT, Math.min(searchTimeLeft, budgets.searchTimeoutMs)))
+        .catch(() => ({ unavailable: true, issue: "similar_unavailable" }));
+      if (read.data !== undefined && !read.issue && !read.blocked && !read.challenged && !read.unavailable) {
+        options.cache?.setSimilar(key, read, options.now.getTime());
+      }
+    }
+    const elapsed = Date.now() - start;
+    searchDurationMs += elapsed;
+    searchTimeLeft = Math.max(0, searchTimeLeft - elapsed);
+    if (read.blocked || read.challenged) {
+      accessRestricted = true;
+      stoppingReason = "access_restricted";
+      return;
+    }
+    if (read.unavailable || read.issue || read.data === undefined) {
+      unavailable = true;
+      return;
+    }
+    const decoded = decodeTorobSearch(read.data, ROW_LIMIT, 1);
+    searchResponseTruncated ||= decoded.truncated;
+    unavailable ||= Boolean(decoded.issue);
+    return decoded;
+  };
+  const ingestSimilar = (decoded: DecodedTorobSearch, seedPrk: string) => {
+    const gain = ingestCards(decoded, search.queries.length + 1, `similar:${seedPrk}`, {
+      retrievalOrigin: "similar_products", similarSeedPrk: seedPrk,
+    });
+    recomputeRanking();
+    return gain;
+  };
+
+  // Details and similar_products have separate existing concurrency and request budgets.
+  const [similar] = await Promise.all([
+    fast ? probeSimilar(initialPlan.cards[0]) : undefined,
+    inspectShortlist(initialPlan),
+  ]);
+  if (driftedPrks.size) {
+    target.verifiedAliases = target.verifiedAliases?.filter((a) => !driftedPrks.has(a.sourcePrk));
+    queryPlan = buildSearchQueryPlan(options.productName, options.sku, target.verifiedAliases);
+  }
+  if (fast && !accessRestricted) {
+    if (similar) ingestSimilar(similar, initialPlan.cards[0].prk);
+    const noMarket = !inspected.some((item) => verifiedExternalOffers(item).some(isUsableSellerRow));
+    const unresolved = inspected.some((item) => item.origin === "product_details" && item.extraction === "extracted" &&
+      resolveIdentity(item) !== "MATCH_CONFIRMED");
+    if (driftedPrks.size || noMarket || unresolved) {
+      fast = false;
+      driftFallbackTriggered = true;
+      // Keep the same counters, live details and inspected set on fallback.
+      const failure = await runSearchPhase(false);
+      if (failure) return failure;
+    }
+    await inspectShortlist(buildInspectionOrder());
+  }
 
   // Keep the direct card and its evidence while using the remaining discovery budget for an empty listing.
-  const directCard = inspected[0];
+  const directCard = inspected.find((item) => item.result.candidate.prk === options.prk);
   if (directLookup && directCard?.extraction === "empty" && !directCard.read.blocked && !directCard.read.challenged &&
       directCard.identityEvidence.status !== "rejected") {
     directLookup = false;
@@ -1731,16 +1984,14 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   // Multi-seed similar-product discovery (within bounded search + detail budgets).
   // «search_requests» تنها وقتی سهمیهٔ continuation باقی مانده باشد پروب را نمی‌بندد (مجرای محدود جدا از بودجهٔ پایه).
   if (
-    !directLookup &&
-    options.similar &&
-    !accessRestricted &&
-    (budgetExhaustedReason === "none" || budgetExhaustedReason === "search_requests") &&
-    searchTimeLeft > 800
+    !fast && options.similar && !accessRestricted && searchTimeLeft > 0
   ) {
     const rankSimilarSeeds = (): InspectedCard[] => {
       const extCount = (item: InspectedCard) => buildItemPanelEvidence(item).uniqueExternalSellerCount;
       const ownCount = (item: InspectedCard) => buildItemPanelEvidence(item).ownStoreOfferCount;
-      const eligibleSeeds = inspected.filter((item) => !item.result.rejected && !item.read.blocked);
+      const eligibleSeeds = inspected.filter((item) => !item.result.rejected && !item.result.hasConflict &&
+        !driftedPrks.has(item.result.candidate.prk) && item.result.titleState === "present" &&
+        (item.extraction === "extracted" || item.extraction === "empty"));
       return [...eligibleSeeds].sort((a, b) => {
         const tier = (item: InspectedCard) => {
           if (verifiedOffers(item).length > 0 && extCount(item) <= 3) return 4;
@@ -1755,9 +2006,6 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       });
     };
 
-    const onlySelfStoreForSimilar = () =>
-      !inspected.some((item) => verifiedExternalOffers(item).length > 0) &&
-      inspected.some((item) => verifiedOwnOffers(item).length > 0 || buildItemPanelEvidence(item).ownStoreOfferCount > 0);
     // §8/§11 سند رخداد — فروشندگان کارت‌های دارای مارکر خانوادهٔ حل‌نشده یا تعارض سخت، پوششِ بازارِ هدف نیستند
     // و نباید پروب similar را گرسنه کنند (تعداد فروشنده هرگز جایگزین هویت نمی‌شود).
     const identityAlignedExternalCount = inspected.reduce((sum, item) => {
@@ -1766,95 +2014,33 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       return sum + buildItemPanelEvidence(item).uniqueExternalSellerCount;
     }, 0);
     const totalExternalCount = identityAlignedExternalCount;
-    const externalConfirmedPrimary = inspected.find((item) => verifiedExternalOffers(item).length > 0);
-    const initialSeeds = rankSimilarSeeds();
-    const topSeed = initialSeeds[0];
-    const topSeedExtCount = topSeed ? buildItemPanelEvidence(topSeed).uniqueExternalSellerCount : 0;
-    // شمار فروشندگانِ تأییدشده هرگز سیگنال «پوشش کامل بازار» نیست (سند recall)؛ بودجه و تنوع بذر، پروب را می‌بندد.
-    const fragmentedReviewSeed = Boolean(
-      topSeed &&
-      topSeed.result.status === "REVIEW_REQUIRED",
-    );
+    const topSeed = rankSimilarSeeds()[0];
     const fragmentedInspectedMarket = inspected.some((item) => (item.result.candidate.sellerCount ?? 1) <= 2);
     // پروب‌های similar از باقیماندهٔ بودجهٔ پایه + سهمیهٔ continuation واجدشرط استفاده می‌کنند (یک بودجهٔ محدود مشترک).
     searchSoftAllowance = budgets.searchContinuationRequests;
-    const similarBudgetRoom = () =>
-      Math.max(0, budgets.maxSearchRequests - searchRequestsUsed) + continuationLeft();
-    const shouldProbeSimilar = Boolean(
-      topSeed &&
-      similarBudgetRoom() > 0 &&
-      (
-        mode === "extended" ||
-        (codeless && verifiedOffers(topSeed).length > 0) ||
-        (codeless && fragmentedReviewSeed) ||
-        // بازار چند-لیستینگیِ تک‌فروشنده برای کالاهای کددار هم مجرای similar_products را باز می‌کند.
-        (!codeless && fragmentedInspectedMarket && verifiedOffers(topSeed).length > 0) ||
-        onlySelfStoreForSimilar() ||
-        (topSeedExtCount <= 2 && verifiedOffers(topSeed).length > 0 && (candidates.size <= 4 || codeless))
-      ),
-    );
-    const maxSimilarProbes = !shouldProbeSimilar
-      ? 0
+    const shouldProbeSimilar = Boolean(topSeed && similarBudgetRoom() > 0);
+    const maxSimilarProbes = !shouldProbeSimilar ? 0 : directLookup ? 1
       : mode === "extended"
         ? Math.min(3, similarBudgetRoom())
         : ((codeless || fragmentedInspectedMarket) && (fastQueries.length <= 4 || totalExternalCount <= 1 || fragmentedInspectedMarket))
           ? Math.min(2, similarBudgetRoom())
           : Math.min(1, similarBudgetRoom());
 
-    const probedSeedPrks = new Set<string>();
     while (
       probedSeedPrks.size < maxSimilarProbes &&
       similarBudgetRoom() > 0 &&
-      searchTimeLeft > 800 &&
-      !accessRestricted &&
-      (budgetExhaustedReason === "none" || budgetExhaustedReason === "search_requests")
+      searchTimeLeft > 0 && !accessRestricted
     ) {
       const nextSeed = rankSimilarSeeds().find((s) => !probedSeedPrks.has(s.result.candidate.prk));
       if (!nextSeed) break;
       const seedPrk = nextSeed.result.candidate.prk;
-      probedSeedPrks.add(seedPrk);
-      similarProbesExecuted++;
-      searchRequestsUsed++;
-
-      const simKey = `${seedPrk}|${ROW_LIMIT}`;
-      const cachedSim = options.cache?.getSimilar(simKey, options.now.getTime());
-      let simRead: TorobRead<unknown>;
-      if (cachedSim) {
-        simRead = cachedSim;
-        cacheHits++;
-      } else {
-        apiRequestsMade++;
-        simRead = await singleFlight("similar", simKey, () => options.similar!(nextSeed.result.candidate, ROW_LIMIT, Math.min(searchTimeLeft, budgets.searchTimeoutMs)));
-        if (options.cache && !simRead.blocked && !simRead.challenged && !simRead.unavailable && !simRead.issue && simRead.data !== undefined) {
-          options.cache.setSimilar(simKey, simRead, options.now.getTime());
-        }
+      const simDecoded = await probeSimilar(nextSeed.result.candidate);
+      if (!simDecoded) break;
+      const simGain = ingestSimilar(simDecoded, seedPrk);
+      if (inspected.length < budgets.maxDetails && simDecoded.candidates.length) {
+        await inspectShortlist(buildInspectionOrder());
       }
-      if (simRead.blocked || simRead.challenged) {
-        accessRestricted = true;
-        stoppingReason = "access_restricted";
-        break;
-      }
-      if (!simRead.unavailable && simRead.data !== undefined) {
-        const simDecoded = decodeTorobSearch(simRead.data, ROW_LIMIT, 1);
-        const simGain = ingestCards(simDecoded, search.queries.length + 1, `similar:${seedPrk}`, {
-          retrievalOrigin: "similar_products",
-          similarSeedPrk: seedPrk,
-        });
-        recomputeRanking();
-        // Pass 2 immediate inspection for newly discovered similar-product cards so seller evidence feeds downstream vocab expansion.
-        if ((reserveDetailSlotForSimilar || inspected.length < budgets.maxDetails) &&
-            inspected.length < budgets.maxDetails &&
-            !accessRestricted &&
-            simDecoded.candidates.length > 0) {
-          await inspectShortlist(buildInspectionOrder());
-        }
-        // If this probe yielded useful candidates in interactive mode and 1 search slot remains, preserve it for seller-vocab search.
-        // حفظ اسلات برای واژگان فقط در ناحیهٔ بودجهٔ پایه معنا دارد؛ در ناحیهٔ continuation پروب‌ها ادامه می‌یابند.
-        if (mode !== "extended" && simGain.newPromising > 0 && searchRequestsUsed < budgets.maxSearchRequests &&
-            budgets.maxSearchRequests - searchRequestsUsed <= 1) {
-          break;
-        }
-      }
+      if (mode !== "extended" && simGain.newPromising > 0 && searchRequestsUsed === budgets.maxSearchRequests - 1) break;
     }
   }
   if (reserveDetailSlotForSimilar && inspected.length < budgets.maxDetails && !accessRestricted) {
@@ -1887,11 +2073,11 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   };
   const codedConfirmedVocabMarket = !codeless && !noExternalOffersYet && hasUnseenSellerVocabulary();
   const canSpendContinuation = budgetExhaustedReason === "none" || (budgetExhaustedReason === "search_requests" && continuationLeft() > 0);
-  if (!directLookup && fastIdx < fastQueries.length && searchTimeLeft > 0 && inspected.length < budgets.maxDetails && noExternalOffersYet) {
+  if (!fast && !directLookup && fastIdx < fastQueries.length && searchTimeLeft > 0 && inspected.length < budgets.maxDetails && noExternalOffersYet) {
     const resumedFailure = await runSearchPhase(false);
     if (resumedFailure) return resumedFailure;
     await inspectShortlist(buildInspectionOrder());
-  } else if (!directLookup && !accessRestricted && searchTimeLeft > 800 &&
+  } else if (!fast && !directLookup && !accessRestricted && searchTimeLeft > 800 &&
       searchRequestsUsed < budgets.maxSearchRequests + continuationLeft() &&
       canSpendContinuation &&
       (fragmentedCodelessMarket || mode === "extended" || noExternalOffersYet || onlySelfStoreVerifiedSoFar() || codedConfirmedVocabMarket)) {
@@ -1934,7 +2120,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       }
     }
   }
-  if (!directLookup && searchRequestsUsed >= budgets.maxSearchRequests && budgetExhaustedReason === "none" && buildExpansionActions().length > 0) {
+  if (!fast && !directLookup && searchRequestsUsed >= budgets.maxSearchRequests && budgetExhaustedReason === "none" && buildExpansionActions().length > 0) {
     budgetExhaustedReason = "search_requests";
     if (stoppingReason === "scope_completed") stoppingReason = "request_budget";
   }
@@ -1944,6 +2130,9 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   const blocked = inspected.find((item) => item.read.blocked || item.read.challenged);
   const reviewConfig = getTorobSubqReviewConfig();
   const canSendToSubq = (item: InspectedCard) => item.identityEvidence.status !== "rejected" &&
+    !driftedPrks.has(item.result.candidate.prk) &&
+    (!fast || (!knownPrkSet.has(item.result.candidate.prk) && resolveIdentity(item) === "REVIEW_REQUIRED")) &&
+    !(confirmedPrks.has(item.result.candidate.prk) && resolveIdentity(item) === "MATCH_CONFIRMED") &&
     !item.result.hasConflict && item.result.titleState === "present" &&
     (item.extraction === "extracted" || item.extraction === "empty");
   const requestVotes = (provider: SystemOneSupervisorConfig, items: InspectedCard[], legacy = false) => reviewTorobPanelsWithSubq({
@@ -2074,7 +2263,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     }
   }
 
-  const primary = inspectedRanked[0];
+  const primary = directLookup && directCard ? directCard : inspectedRanked[0];
   if (!primary) return fail("EXTRACTION_INCOMPLETE", "مهلت دریافت جزئیات کارت ترب پایان یافت");
 
   const { candidate } = primary.result;
@@ -2282,7 +2471,6 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       priceTrend = cachedTrend.value;
       cacheHits++;
     } else {
-      apiRequestsMade++;
       priceTrend = await singleFlight("trend", trendKey, () => options.priceTrend(candidate));
       options.cache?.setPriceTrend(trendKey, priceTrend, options.now.getTime());
     }
@@ -2334,6 +2522,12 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     ok: complete,
     ...(status !== "MATCH_CONFIRMED" ? { error: reason } : {}),
     torob: {
+      ...metrics(),
+      learnedAliases: !options.matchConfig?.isSimulated && status === "MATCH_CONFIRMED" && identityStatus === "MATCH_CONFIRMED" && subqBatchIdentity?.status !== "error"
+        ? inspectedRanked.filter((item) => selectedPanelPrks.includes(item.result.candidate.prk) &&
+            !driftedPrks.has(item.result.candidate.prk))
+          .flatMap((item) => verifiedPanelAliases(item, target, targetTitle, verifiedExternalOffers(item), options.now))
+        : [],
       status,
       reason,
       identityStatus,

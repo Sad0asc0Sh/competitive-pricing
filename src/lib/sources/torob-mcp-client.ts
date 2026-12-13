@@ -5,7 +5,7 @@ import type { MarketPriceTrend, RawOffer, SourceResult, TorobLinkConfirmation } 
 import type { TorobDiscoveryCache } from "./torob-cache";
 import { buildSearchQueries, resolveTorobSource, type DiscoveryBudgets, type TorobRead } from "./torob-discovery";
 import { cleanPrk, countOf, countSellerText, firstText, offerSourceUrl, readTorobImages, readTorobSpecs, readTorobTitles, record, safeTorobDetailsUrl, torobPrice, torobStock, type TorobDetailsData, type TorobSearchRequest } from "./torob-payload";
-import type { KnownPrkHint, SourceMatchConfig } from "./types";
+import type { KnownPrkHint, SourceMatchConfig, SourceProduct } from "./types";
 
 export { buildSearchQueries } from "./torob-discovery";
 /**
@@ -303,7 +303,7 @@ function decodeMcpDetails(value: unknown, now: Date): TorobRead<TorobDetailsData
   };
 }
 
-export function fetchViaTorobMcpServer(opts: {
+export function fetchViaTorobMcpServer(opts: Pick<SourceProduct, "identityMemory" | "forceDeepDiscovery"> & {
   mcpUrl: string;
   prk?: string | null;
   cachedPrk?: string | null;
@@ -329,6 +329,14 @@ export function fetchViaTorobMcpServer(opts: {
 }): Promise<SourceResult> {
   const { mcpUrl, fallbackSearch, fallbackDetails, fallbackSimilar, ...discoveryOptions } = opts;
   const now = discoveryOptions.now ?? new Date();
+  // Supplying the PRK-specific URL prevents MCP from trying name search for a known panel.
+  const verifiedPrks = new Set(discoveryOptions.knownPrkHints?.filter((hint) =>
+    hint.identityStatus === "MATCH_CONFIRMED" || hint.relationStatus === "confirmed").map((hint) => hint.prk));
+  const detailsAddress = (card: TorobCandidateCard) => {
+    const url = safeTorobDetailsUrl(card.detailsUrl, card.prk, true);
+    if (url && new URL(url).searchParams.has("search_id")) return url;
+    return verifiedPrks.has(card.prk) ? safeTorobDetailsUrl("/v4/base-product/details/", card.prk) : null;
+  };
   let endpointUnavailable = false;
   const invokeFallbackSearch = (req: TorobSearchRequest, timeoutMs: number) => {
     if (!fallbackSearch) return Promise.resolve<TorobRead<unknown>>({ unavailable: true });
@@ -363,8 +371,7 @@ export function fetchViaTorobMcpServer(opts: {
     details: async (card, timeoutMs) => {
       if (endpointUnavailable && fallbackDetails) return fallbackDetails(card, timeoutMs);
       const started = Date.now();
-      const address = safeTorobDetailsUrl(card.detailsUrl, card.prk, true);
-      const discoveredAddress = address && new URL(address).searchParams.has("search_id") ? address : null;
+      const discoveredAddress = detailsAddress(card);
       const out = await callTorobMcpToolWithDiag(mcpUrl, "product_details", {
         prk: card.prk, ...(discoveredAddress ? { details_url: discoveredAddress } : { query: buildSearchQueries(discoveryOptions.productName, discoveryOptions.sku)[0] }),
         max_offers: 30, max_in_person: 30,
@@ -387,8 +394,7 @@ export function fetchViaTorobMcpServer(opts: {
     similar: async (card, limit, timeoutMs) => {
       if (endpointUnavailable && fallbackSimilar) return fallbackSimilar(card, limit, timeoutMs);
       const started = Date.now();
-      const address = safeTorobDetailsUrl(card.detailsUrl, card.prk, true);
-      const discoveredAddress = address && new URL(address).searchParams.has("search_id") ? address : null;
+      const discoveredAddress = detailsAddress(card);
       const out = await callTorobMcpToolWithDiag(mcpUrl, "similar_products", {
         prk: card.prk,
         ...(discoveredAddress ? { details_url: discoveredAddress } : {}),

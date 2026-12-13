@@ -341,6 +341,8 @@ exports.torobAdapter = {
             category: product.category,
             prk: cachedPrk ? null : prk,
             cachedPrk,
+            identityMemory: product.identityMemory,
+            forceDeepDiscovery: product.forceDeepDiscovery,
             knownPrks: product.knownPrks,
             knownPrkHints: product.knownPrkHints,
             detailsUrl: prk ? (0, torob_payload_1.safeTorobDetailsUrl)(product.torobDetailsUrl, prk, true) : null,

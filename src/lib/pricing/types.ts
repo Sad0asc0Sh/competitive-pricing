@@ -342,6 +342,7 @@ export interface PanelCompetitiveEvidence extends Partial<TorobSubqPanelScore> {
 }
 
 export interface TorobCandidateTrace {
+  detailSpecs?: Array<{ key: string; value: string }>;
   prk: string;
   url: string;
   queries: number[];
@@ -396,7 +397,35 @@ export interface TorobSearchTrace {
   discoveryDiagnostics?: TorobPrkDiagnostic[];
 }
 
-export interface TorobSourceAssessment {
+export interface ProductIdentityMemory {
+  verifiedAliases: Array<{
+    value: string;
+    kind: "model_code" | "commercial_name" | "query_phrase";
+    source: "subq" | "admin" | "local_high_confidence";
+    sourcePrk: string;
+    verifiedAt: string;
+  }>;
+  verifiedAttrs?: Record<string, (string | number)[]>;
+  lastDeepDiscoveryAt?: string | null;
+  lastSimilarProbeAt?: string | null;
+  updatedAt: string;
+}
+
+export interface TorobDiscoveryMetrics {
+  discoveryPath?: "fast_known_prks" | "deep_discovery";
+  elapsedMs?: number;
+  torobRequests?: number;
+  subqCalls?: number;
+  reusedConfirmedPrks?: string[];
+  skippedRejectedPrks?: string[];
+  newSimilarPrksFound?: string[];
+  driftFallbackTriggered?: boolean;
+  driftedPrks?: string[];
+  missingConfirmedPrks?: string[];
+}
+
+export interface TorobSourceAssessment extends TorobDiscoveryMetrics {
+  learnedAliases?: ProductIdentityMemory["verifiedAliases"];
   status: TorobInquiryStatus;
   reason: string;
   identityStatus?: TorobIdentityStatus;
@@ -423,7 +452,7 @@ export interface TorobSourceAssessment {
   hybridIndexHintsUsed?: number;
 }
 
-export interface TorobInquiryReport {
+export interface TorobInquiryReport extends TorobDiscoveryMetrics {
   status: TorobInquiryStatus;
   reason: string;
   identityStatus?: TorobIdentityStatus;

@@ -11,7 +11,7 @@ import {
   index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import type { PricingProfileConfig, SupplierQuote, TorobLinkConfirmation, TorobOfferEvidence } from "@/lib/pricing/types";
+import type { PricingProfileConfig, ProductIdentityMemory, SupplierQuote, TorobLinkConfirmation, TorobOfferEvidence } from "@/lib/pricing/types";
 
 /** تنظیمات عمومی سیستم (key/value) */
 export const settings = pgTable("settings", {
@@ -45,6 +45,7 @@ export const products = pgTable(
     torobUrl: text("torob_url"),
     torobPrk: text("torob_prk"),
     torobDetailsUrl: text("torob_details_url"),
+    identityMemory: jsonb("identity_memory").$type<ProductIdentityMemory>(),
     torobLinkConfirmation: jsonb("torob_link_confirmation").$type<TorobLinkConfirmation>(),
     /** قیمت تمام‌شده پایه/دستی (تومان) */
     costPrice: integer("cost_price").default(0).notNull(),

@@ -163,6 +163,19 @@ export function normalizeText(input: string | null | undefined): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
+const CONSONANTS: Record<string, string> = {
+  ب: "b", پ: "p", ت: "t", ط: "t", ث: "s", س: "s", ص: "s", ش: "sh",
+  ج: "j", چ: "ch", ح: "h", ه: "h", خ: "kh", د: "d", ر: "r", ژ: "zh",
+  ز: "z", ذ: "z", ض: "z", ظ: "z", ع: "", غ: "gh", ق: "q", ف: "f",
+  ک: "k", گ: "g", ل: "l", م: "m", ن: "n", x: "ks", c: "k",
+};
+
+/** For cross-script word comparisons only. Model numbers must retain every digit. */
+export function phoneticSkeleton(token: string): string {
+  return normalizeText(token).replace(/c(?=[eiy])/g, "s").replace(/[aeiouyاوی]/g, "")
+    .replace(/./gu, (ch) => CONSONANTS[ch] ?? (/^[a-z]$/.test(ch) ? ch : ""));
+}
+
 export function tokenize(norm: string): string[] {
   return norm ? norm.split(" ") : [];
 }

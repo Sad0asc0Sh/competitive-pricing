@@ -65,6 +65,7 @@ async function ensureDefaults() {
 async function runEnsureDefaults() {
     if (bootstrapped)
         return;
+    await index_ts_1.db.execute((0, drizzle_orm_1.sql) `ALTER TABLE products ADD COLUMN IF NOT EXISTS identity_memory jsonb`);
     const profiles = await index_ts_1.db.select().from(schema_1.pricingProfiles).limit(1);
     if (!profiles.length) {
         await index_ts_1.db.insert(schema_1.pricingProfiles).values({
@@ -182,16 +183,16 @@ async function getProfileConfig(profileId) {
     if (profileId) {
         const r = await index_ts_1.db.select().from(schema_1.pricingProfiles).where((0, drizzle_orm_1.eq)(schema_1.pricingProfiles.id, profileId)).limit(1);
         if (r[0])
-            return withProfileAudit(r[0].id, r[0].config);
+            return withProfileAudit(r[0]);
     }
     const d = await index_ts_1.db.select().from(schema_1.pricingProfiles).where((0, drizzle_orm_1.eq)(schema_1.pricingProfiles.isDefault, true)).limit(1);
     if (d[0])
-        return withProfileAudit(d[0].id, d[0].config);
+        return withProfileAudit(d[0]);
     const any = await index_ts_1.db.select().from(schema_1.pricingProfiles).limit(1);
-    return withProfileAudit(any[0].id, any[0].config);
+    return withProfileAudit(any[0]);
 }
 const auditedProfileIds = new Set();
-function withProfileAudit(id, partial) {
+function withProfileAudit({ id, name, config: partial }) {
     const config = mergeConfig(partial);
     const conflicts = findConfigConflicts(config);
     if (conflicts.length && !auditedProfileIds.has(id)) {
@@ -200,7 +201,7 @@ function withProfileAudit(id, partial) {
         console.warn(`[PRICING-PROFILE] ${message}`);
         void logActivity("profile", message, { profileId: id, conflicts }, "warn");
     }
-    return { id, config };
+    return { id, name, config };
 }
 /** تعارض‌های قابل‌تشخیص در پروفایل ذخیره‌شده (بدون تغییر خودکار). */
 function findConfigConflicts(config) {

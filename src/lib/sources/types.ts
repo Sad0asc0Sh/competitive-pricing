@@ -1,9 +1,16 @@
 import type { DescriptorPolicyConfig } from "@/lib/pricing/match/descriptors";
-import type { SourceResult, SupplierQuote, SystemOneSupervisorConfig, TorobLinkConfirmation } from "@/lib/pricing/types";
+import type { ProductIdentityMemory, SourceResult, SupplierQuote, SystemOneSupervisorConfig, TorobLinkConfirmation } from "@/lib/pricing/types";
 
 export interface KnownPrkHint {
   prk: string;
   title?: string | null;
+  titleEn?: string | null;
+  specs?: Array<{ key: string; value: string }>;
+  reportedSellerCount?: number | null;
+  lastReason?: string | null;
+  relationStatus?: string;
+  isPrimary?: boolean;
+  adminConfirmed?: boolean;
   identityStatus?: string | null;
   externalCompetitorCount?: number | null;
   ownStorePresent?: boolean | null;
@@ -12,6 +19,7 @@ export interface KnownPrkHint {
 }
 
 export interface SourceMatchConfig {
+  isSimulated?: boolean;
   rejectBelowPct?: number;
   approveAbovePct?: number;
   minSellerCount?: number;
@@ -37,6 +45,8 @@ export interface SourceMatchConfig {
 }
 
 export interface SourceProduct {
+  identityMemory?: ProductIdentityMemory | null;
+  forceDeepDiscovery?: boolean;
   id: number;
   sku?: string | null;
   name: string;

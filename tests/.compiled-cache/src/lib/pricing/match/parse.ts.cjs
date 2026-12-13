@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.isSpecToken = isSpecToken;
 exports.isAliasPrefix = isAliasPrefix;
+exports.encodingMode = encodingMode;
 exports.normalizeChipEncoding = normalizeChipEncoding;
 exports.parseTitle = parseTitle;
 exports.parseMatchTargetTitle = parseMatchTargetTitle;
@@ -661,7 +662,9 @@ function addFrequencyAttrs(tokens, attrs, consumed, remote) {
         if (multiplier == null) {
             if (match[2] || consumed.has(i) || NON_RF_UNITS.has(next))
                 continue;
-            if (!labeled && (!remote || !REMOTE_RF_MHZ.has(num) || ["مدل", "model", "کد", "code"].includes(prev)))
+            const codeLabel = prev === "کد" || prev === "code";
+            if (!labeled && (!remote || !REMOTE_RF_MHZ.has(num) || prev === "مدل" || prev === "model" ||
+                (codeLabel && num !== 315 && num !== 433)))
                 continue;
         }
         addAttr(attrs, "frequency", num * (multiplier ?? 1_000_000));
@@ -710,6 +713,18 @@ const NEUTRAL_STYLE_WORDS = new Set([
     ].map((word) => (0, text_1.normalizeText)(word)),
     ...["marketing", "cosmetic_style", "color", "material"].flatMap((group) => (descriptors_1.DEFAULT_GROUP_TERMS[group] ?? []).map((term) => (0, text_1.normalizeText)(term))),
 ]);
+function encodingMode(value) {
+    if (/^(?:هاپینگ|هابینگ|hopping|rolling|رولینگ|کد متغیر)(?: code)?$/.test(value))
+        return "hopping";
+    if (/^(?:کد ثابت|fixed(?: code)?|فیکس)$/.test(value))
+        return "fixed";
+    if (/^(?:(?:کد )?لرن|learn(?:ing)?(?: code)?)$/.test(value))
+        return "learning";
+}
+function hasRfContext(tokens) {
+    return tokens.some((word, i) => ["دزدگیر", "alarm", "ریموت", "remote", "بلوتوثی"].includes(word) ||
+        (word === "کد" && tokens[i + 1] === "متغیر") || ["hopping", "learning"].includes(encodingMode(word) ?? ""));
+}
 /** برچسب‌های مشخصهٔ انکودینگ/چیپ در عنوان یا کلید spec — چیپ هرگز کد مدل یا توصیف واژگانی نمی‌شود. */
 const ENCODING_LABELS = new Set(["انکودینگ", "نوع انکودینگ", "انکودینگ کد", "کد انکودینگ", "encoding", "chip", "چیپ"].map((w) => (0, text_1.normalizeText)(w)));
 /** نرمال‌سازی مقدار چیپ: «EV 1527»→«ev1527» ، «PT-2262»→«pt2262»؛ مقدار غیرچیپی (فارسی/کوتاه) null است. */
@@ -802,11 +817,26 @@ function parseTitle(text, opts = {}) {
     const remote = head?.cls === "acc:remote";
     if (accessControl)
         addAccessControlModel(body, attrs, consumed);
-    if (accessControl || remote)
-        addFrequencyAttrs(body, attrs, consumed, remote);
+    const rfContext = remote || hasRfContext(body);
+    if (accessControl || rfContext)
+        addFrequencyAttrs(body, attrs, consumed, rfContext);
+    if (rfContext) {
+        body.forEach((word, i) => {
+            const pair = word === "کد" ? encodingMode(`${word} ${body[i + 1]}`) : undefined;
+            const mode = pair ?? encodingMode(word);
+            if (!mode)
+                return;
+            addAttr(attrs, "encoding", mode);
+            consumed.add(i);
+            if (pair)
+                consumed.add(i + 1);
+        });
+    }
     if (remote) {
         addRemoteButtons(body, attrs, consumed);
         body.forEach((word, i) => {
+            if (i === head.at + head.len && (word === "کنترل" || word === "control"))
+                consumed.add(i);
             if (!BLUETOOTH_WORDS.has(word))
                 return;
             const negated = word === "non-bluetooth" || ["بدون", "غیر", "فاقد", "no", "non"].includes(body[i - 1]);
@@ -850,7 +880,7 @@ function parseTitle(text, opts = {}) {
         if (!ENCODING_LABELS.has(tokens[i]))
             continue;
         const next = tokens[i + 1] ?? "";
-        let chip = normalizeChipEncoding(next);
+        let chip = encodingMode(next) ?? normalizeChipEncoding(next);
         let chipLen = 1;
         if (!chip && next && i + 2 < tokens.length) {
             // چیپ دو-تکه: «EV 1527»
@@ -1146,6 +1176,7 @@ function parseIdentityTitle(text, specs, expectedBrands = []) {
     const evidenceConflicts = [...(title.evidenceConflicts ?? [])];
     let pack = title.pack;
     let packageUnits = title.packageUnits;
+    const rfContext = title.head?.cls === "acc:remote" || hasRfContext(title.tokens);
     const titleCodes = title.codes.filter((code) => !code.inCompat);
     const specDescriptors = [...(title.specDescriptors ?? [])];
     const descriptorWords = [...(title.descriptorWords ?? title.words)];
@@ -1154,7 +1185,8 @@ function parseIdentityTitle(text, specs, expectedBrands = []) {
     let designFamilyOverride = null;
     const specFamilyMarkers = [];
     const mergeAttr = (key, values) => {
-        if (attrs[key]?.length && values.some((v) => !attrs[key].includes(v))) {
+        if (attrs[key]?.length && values.some((v) => !attrs[key].includes(v) &&
+            (key !== "encoding" || attrs[key].some((a) => Boolean(encodingMode(String(a))) === Boolean(encodingMode(String(v))))))) {
             evidenceConflicts.push(`مقادیر متناقض برای ${key} در عنوان و مشخصات ترب`);
         }
         for (const value of values)
@@ -1223,6 +1255,9 @@ function parseIdentityTitle(text, specs, expectedBrands = []) {
                 mergeAttr("bluetooth", ["no"]);
         }
         else if (title.head?.cls === "acc:remote" && /^(?:نوع|نوع ریموت|فناوری|تکنولوژی|type|remote type)$/.test(key)) {
+            const mode = encodingMode(value);
+            if (mode)
+                mergeAttr("encoding", [mode]);
             const valTokens = (0, text_1.tokenize)(value);
             if (valTokens.some((t) => BLUETOOTH_WORDS.has(t))) {
                 const negated = valTokens.some((t) => ["بدون", "غیر", "فاقد", "ندارد", "خیر", "no", "non", "non-bluetooth"].includes(t));
@@ -1235,16 +1270,16 @@ function parseIdentityTitle(text, specs, expectedBrands = []) {
                 mergeAttr("volt", volts);
         }
         else if (/^(?:فرکانس|فرکانس کاری|فرکانس عملکرد|frequency|operating frequency)$/.test(key)
-            && (title.family || title.head?.cls === "access_control" || title.head?.cls === "acc:remote")) {
+            && (title.family || title.head?.cls === "access_control" || rfContext)) {
             const frequency = {};
-            const text = title.head?.cls === "acc:remote" ? `فرکانس ${value}` : value;
+            const text = rfContext ? `فرکانس ${value}` : value;
             addFrequencyAttrs((0, text_1.tokenize)(text), frequency, new Set(), false);
             if (frequency.frequency?.length)
                 mergeAttr("frequency", frequency.frequency);
         }
         else if (ENCODING_LABELS.has(key)) {
             // §13 سند رخداد — انکودینگ/چیپ مشخصهٔ فنی است: به attrs.encoding می‌رود و هرگز به codes/descriptorWords نمی‌رود.
-            const chip = normalizeChipEncoding(value);
+            const chip = encodingMode(value) ?? normalizeChipEncoding(value);
             if (chip)
                 mergeAttr("encoding", [chip]);
         }

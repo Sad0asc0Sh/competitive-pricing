@@ -115,6 +115,7 @@ function evaluateTorobCandidate(target, candidate, _minSellerCount = 1) {
         rejectBelowPct,
         approveAbovePct,
         flags: exports.MATCHER_FLAGS,
+        verifiedAliases: target.verifiedAliases,
         descriptorPolicy: target.descriptorPolicy,
     });
     const notes = [...r.notes];
@@ -140,6 +141,7 @@ function evaluateTorobCandidate(target, candidate, _minSellerCount = 1) {
         identityVeto: r.identityVeto,
         supportsSubqApproval: r.supportsSubqApproval,
         familyConflict: r.familyConflict,
+        seriesMismatch: r.seriesMismatch,
         unexplainedFamily: r.unexplainedFamily,
         rejected,
         needsReview: r.verdict === "review",

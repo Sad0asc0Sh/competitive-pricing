@@ -6,6 +6,7 @@ exports.jaccardTrigramSimilarity = jaccardTrigramSimilarity;
 exports.canonicalizeCatalogEntry = canonicalizeCatalogEntry;
 exports.buildLinkRecordsFromSource = buildLinkRecordsFromSource;
 exports.loadProductDiscoveryHints = loadProductDiscoveryHints;
+exports.nextIdentityMemory = nextIdentityMemory;
 exports.persistDiscoveryGraphAndCatalog = persistDiscoveryGraphAndCatalog;
 exports.syncAdminPrkLink = syncAdminPrkLink;
 const index_ts_1 = require("../../db/index.ts");
@@ -273,7 +274,11 @@ function rrfRankScore(cards, targetInput, limit) {
             hint: {
                 prk: item.entry.prk,
                 title: item.entry.titleFa ?? item.entry.titleEn ?? null,
-                identityStatus: item.matcherStatus,
+                // An index hit is a retrieval candidate, never a verified product link.
+                identityStatus: "REVIEW_REQUIRED",
+                titleEn: item.entry.titleEn,
+                specs: item.entry.specs,
+                reportedSellerCount: item.entry.reportedSellerCount,
                 externalCompetitorCount: item.entry.reportedSellerCount ?? null,
                 confidence: item.matcherScore / 100,
                 lastVerifiedAt: item.entry.lastVerifiedAt ?? item.entry.lastSeenAt ?? null,
@@ -335,7 +340,6 @@ class InMemoryTorobHybridIndex {
             return [];
         const freshConfirmCutoffMs = exports.CONFIRMED_HINT_FRESHNESS_DAYS * 86_400_000;
         return [...byPrk.values()]
-            .filter((r) => r.relationStatus !== "rejected")
             .sort((a, b) => {
             if (a.relationStatus !== b.relationStatus) {
                 const order = { confirmed: 3, review_required: 2, self_only: 1, rejected: 0 };
@@ -350,7 +354,14 @@ class InMemoryTorobHybridIndex {
             return {
                 prk: r.prk,
                 title: this.cards.get(r.prk)?.titleFa ?? this.cards.get(r.prk)?.titleEn ?? null,
-                identityStatus: confirmedFresh ? "MATCH_CONFIRMED" : "REVIEW_REQUIRED",
+                identityStatus: r.relationStatus === "rejected" ? "CONFIRMED_INCOMPATIBLE" : confirmedFresh ? "MATCH_CONFIRMED" : "REVIEW_REQUIRED",
+                relationStatus: r.relationStatus,
+                adminConfirmed: r.origin === "admin_review" && r.relationStatus === "confirmed",
+                isPrimary: r.isPrimary,
+                lastReason: r.lastReason,
+                titleEn: this.cards.get(r.prk)?.titleEn,
+                specs: this.cards.get(r.prk)?.specs,
+                reportedSellerCount: this.cards.get(r.prk)?.reportedSellerCount,
                 externalCompetitorCount: r.externalCompetitorCount,
                 ownStorePresent: r.ownStorePresent,
                 confidence: r.confidence,
@@ -408,7 +419,10 @@ function buildLinkRecordsFromSource(opts) {
         lastReason: [d.reasonForInclusionOrExclusion, ...d.hardContradictions].filter(Boolean).join(" · ") || null,
         lastVerifiedAt: opts.now,
     }));
-    return [...evRecords, ...diagRecords];
+    // Missing live evidence must not overwrite a previously verified link or its reason.
+    const report = opts.source.torob;
+    const untouched = new Set([...(report?.skippedRejectedPrks ?? []), ...(report?.missingConfirmedPrks ?? [])]);
+    return [...evRecords, ...diagRecords].filter((link) => !untouched.has(link.prk));
 }
 /**
  * Load known multi-PRK graph links + PostgreSQL hybrid discovery candidates as non-authoritative discovery hints.
@@ -462,15 +476,17 @@ async function loadProductDiscoveryHints(opts) {
     let hybridHitsUsed = 0;
     try {
         if (opts.multiPrkGraphEnabled !== false) {
-            const linkRes = await index_ts_1.pool.query(`SELECT l.prk, l.relation_status, l.own_store_present, l.external_competitor_count, l.confidence, l.last_verified_at
+            const linkRes = await index_ts_1.pool.query(`SELECT l.prk, l.relation_status, l.own_store_present, l.external_competitor_count, l.confidence, l.last_verified_at,
+                l.last_reason, l.origin, l.is_primary, c.title_fa, c.title_en, c.specs, c.reported_seller_count
          FROM "product_torob_links" l
-         WHERE l.product_id = $1 AND l.relation_status <> 'rejected'
+         LEFT JOIN "torob_catalog_cards" c ON c.prk = l.prk
+         WHERE l.product_id = $1
          ORDER BY
            CASE l.relation_status WHEN 'confirmed' THEN 3 WHEN 'review_required' THEN 2 WHEN 'self_only' THEN 1 ELSE 0 END DESC,
+           l.is_primary DESC,
            l.last_verified_at DESC NULLS LAST,
            l.external_competitor_count DESC,
-           COALESCE(l.confidence, 0) DESC
-         LIMIT 16`, [opts.productId]);
+           COALESCE(l.confidence, 0) DESC`, [opts.productId]);
             for (const row of linkRes.rows) {
                 const confirmedFresh = row.relation_status === "confirmed" &&
                     row.last_verified_at != null &&
@@ -478,7 +494,15 @@ async function loadProductDiscoveryHints(opts) {
                 hintsMap.set(row.prk, {
                     prk: row.prk,
                     // تأیید ذخیره‌شده فقط در پنجرهٔ freshness ارتقای MATCH_CONFIRMED می‌گیرد؛ قدیمی‌تر = REVIEW_REQUIRED (کهنه).
-                    identityStatus: confirmedFresh ? "MATCH_CONFIRMED" : "REVIEW_REQUIRED",
+                    identityStatus: row.relation_status === "rejected" ? "CONFIRMED_INCOMPATIBLE" : confirmedFresh ? "MATCH_CONFIRMED" : "REVIEW_REQUIRED",
+                    relationStatus: row.relation_status,
+                    adminConfirmed: row.origin === "admin_review" && row.relation_status === "confirmed",
+                    isPrimary: row.is_primary,
+                    lastReason: row.last_reason,
+                    title: row.title_fa,
+                    titleEn: row.title_en,
+                    specs: row.specs ?? [],
+                    reportedSellerCount: row.reported_seller_count,
                     externalCompetitorCount: row.external_competitor_count,
                     ownStorePresent: row.own_store_present,
                     confidence: row.confidence,
@@ -545,6 +569,38 @@ async function loadProductDiscoveryHints(opts) {
         hybridHitsUsed,
     };
 }
+/** Freshness is based on verification time, never on the date an alias was reused. */
+function nextIdentityMemory(previous, source, now, knownPrkHints = []) {
+    const report = source.torob;
+    if (!report?.discoveryPath)
+        return;
+    const invalid = new Set([
+        ...(report.driftedPrks ?? []),
+        ...(report.rejectedPanelPrks ?? []).filter((prk) => !report.missingConfirmedPrks?.includes(prk)),
+        ...knownPrkHints.filter((h) => h.relationStatus === "rejected").map((h) => h.prk),
+    ]);
+    const kept = (0, torob_identity_1.freshAliases)(previous, now).filter((alias) => !invalid.has(alias.sourcePrk));
+    const verified = new Map(kept.map((a) => [`${a.sourcePrk}|${a.kind}|${a.value}`, a]));
+    if (source.ok && report.status === "MATCH_CONFIRMED" && report.identityStatus === "MATCH_CONFIRMED") {
+        for (const alias of report.learnedAliases ?? []) {
+            const panel = report.panelEvidence?.find((p) => p.prk === alias.sourcePrk);
+            if (panel?.identityStatus !== "MATCH_CONFIRMED" || !report.selectedPanelPrks?.includes(panel.prk) ||
+                panel.hardContradictions?.length || report.driftedPrks?.includes(panel.prk))
+                continue;
+            verified.set(`${alias.sourcePrk}|${alias.kind}|${alias.value}`, alias);
+        }
+    }
+    const stamp = now.toISOString();
+    const deep = report.discoveryPath === "deep_discovery" && source.ok && report.identityStatus === "MATCH_CONFIRMED" &&
+        report.search?.queries.some((q) => q.rows != null && !q.issue) && !report.missingConfirmedPrks?.length;
+    return {
+        ...(previous?.verifiedAttrs && !invalid.size ? { verifiedAttrs: previous.verifiedAttrs } : {}),
+        verifiedAliases: [...verified.values()].sort((a, b) => b.verifiedAt.localeCompare(a.verifiedAt)).slice(0, 40),
+        lastDeepDiscoveryAt: deep ? stamp : previous?.lastDeepDiscoveryAt ?? null,
+        lastSimilarProbeAt: report.coverage?.similarProbesExecuted ? stamp : previous?.lastSimilarProbeAt ?? null,
+        updatedAt: stamp,
+    };
+}
 /**
  * Persist discovered Torob catalog cards (search + details) and Product-to-PRK graph links.
  * Preserves secondary verified links across runs while tracking self-only vs competitive provenance.
@@ -571,21 +627,24 @@ async function persistDiscoveryGraphAndCatalog(opts) {
     }
     const catalogEntries = new Map();
     for (const c of candidates) {
+        if (opts.source.torob?.missingConfirmedPrks?.includes(c.prk))
+            continue;
         const sellerMeta = offersByPrk.get(c.prk);
         catalogEntries.set(c.prk, {
             prk: c.prk,
             titleFa: c.inspection?.titleFa ?? c.titleFa,
-            titleEn: c.inspection?.titleEn ?? c.titleEn,
+            titleEn: c.inspection ? c.inspection.titleEn : c.titleEn,
+            specs: c.detailSpecs,
             sellerNames: sellerMeta ? [...sellerMeta.names] : [],
             sellerTitles: sellerMeta ? [...sellerMeta.titles] : [],
             lastPriceToman: c.priceToman ?? null,
             reportedSellerCount: c.panelEvidence?.reportedSellerCount ?? c.sellerCount ?? null,
             lastSeenAt: now,
-            lastVerifiedAt: c.extraction === "extracted" ? now : null,
+            lastVerifiedAt: c.extraction === "extracted" || c.extraction === "empty" ? now : null,
             sourceProvenance: c.origin ?? "torob_mcp",
         });
     }
-    if (opts.source.prk && !catalogEntries.has(opts.source.prk)) {
+    if (opts.source.ok && opts.source.prk && !catalogEntries.has(opts.source.prk)) {
         const sellerMeta = offersByPrk.get(opts.source.prk);
         catalogEntries.set(opts.source.prk, {
             prk: opts.source.prk,
@@ -600,7 +659,7 @@ async function persistDiscoveryGraphAndCatalog(opts) {
         });
     }
     try {
-        if (opts.hybridIndexEnabled !== false) {
+        if (opts.hybridIndexEnabled !== false || opts.multiPrkGraphEnabled !== false) {
             for (const item of catalogEntries.values()) {
                 const doc = canonicalizeCatalogEntry(item);
                 await index_ts_1.pool.query(`INSERT INTO "torob_catalog_cards" (
@@ -615,14 +674,18 @@ async function persistDiscoveryGraphAndCatalog(opts) {
             $15, $16, $17
           )
           ON CONFLICT ("prk") DO UPDATE SET
-            "title_fa" = COALESCE(EXCLUDED."title_fa", "torob_catalog_cards"."title_fa"),
-            "title_en" = COALESCE(EXCLUDED."title_en", "torob_catalog_cards"."title_en"),
+            "title_fa" = CASE WHEN EXCLUDED."last_verified_at" IS NULL THEN COALESCE("torob_catalog_cards"."title_fa", EXCLUDED."title_fa")
+              ELSE COALESCE(EXCLUDED."title_fa", "torob_catalog_cards"."title_fa") END,
+            "title_en" = CASE WHEN EXCLUDED."last_verified_at" IS NULL THEN COALESCE("torob_catalog_cards"."title_en", EXCLUDED."title_en")
+              ELSE COALESCE(EXCLUDED."title_en", "torob_catalog_cards"."title_en") END,
             "normalized_title" = CASE WHEN EXCLUDED."normalized_title" <> '' THEN EXCLUDED."normalized_title" ELSE "torob_catalog_cards"."normalized_title" END,
             "search_document" = CASE
               WHEN COALESCE("torob_catalog_cards"."search_document", '') = '' THEN EXCLUDED."search_document"
               WHEN EXCLUDED."search_document" = '' THEN "torob_catalog_cards"."search_document"
               ELSE left("torob_catalog_cards"."search_document" || ' ' || EXCLUDED."search_document", 4000)
             END,
+            "specs" = CASE WHEN EXCLUDED."last_verified_at" IS NULL OR EXCLUDED."specs" = '[]'::jsonb
+              THEN "torob_catalog_cards"."specs" ELSE EXCLUDED."specs" END,
             "brands" = EXCLUDED."brands",
             "models" = EXCLUDED."models",
             "canonical_attrs" = EXCLUDED."canonical_attrs",
@@ -674,7 +737,12 @@ async function persistDiscoveryGraphAndCatalog(opts) {
         }
         if (opts.multiPrkGraphEnabled !== false) {
             const linkRecords = buildLinkRecordsFromSource({ productId: opts.productId, source: opts.source, now });
+            const report = opts.source.torob;
             for (const link of linkRecords) {
+                const inspected = report?.discoveryDiagnostics?.find((d) => d.prk === link.prk)?.inspectionCompleted;
+                const drift = report?.driftedPrks?.includes(link.prk) ?? false;
+                if (drift && link.relationStatus !== "rejected")
+                    link.relationStatus = "review_required";
                 await index_ts_1.pool.query(`INSERT INTO "product_torob_links" (
             "product_id", "prk", "relation_status", "identity_score", "confidence",
             "origin", "is_primary", "own_store_present", "external_competitor_count",
@@ -687,7 +755,7 @@ async function persistDiscoveryGraphAndCatalog(opts) {
             $13, $13
           )
           ON CONFLICT ("product_id", "prk") DO UPDATE SET
-            "relation_status" = CASE WHEN "product_torob_links"."origin" = 'admin_review' AND EXCLUDED."relation_status" <> 'rejected' THEN 'confirmed' ELSE EXCLUDED."relation_status" END,
+            "relation_status" = EXCLUDED."relation_status",
             "identity_score" = EXCLUDED."identity_score",
             "confidence" = EXCLUDED."confidence",
             "is_primary" = EXCLUDED."is_primary",
@@ -697,7 +765,11 @@ async function persistDiscoveryGraphAndCatalog(opts) {
             "discovering_queries" = EXCLUDED."discovering_queries",
             "last_reason" = EXCLUDED."last_reason",
             "last_verified_at" = EXCLUDED."last_verified_at",
-            "updated_at" = EXCLUDED."updated_at"`, [
+            "updated_at" = EXCLUDED."updated_at"
+          WHERE $14 OR (
+            ("product_torob_links"."relation_status" <> 'confirmed' OR EXCLUDED."relation_status" = 'confirmed')
+            AND ("product_torob_links"."relation_status" <> 'rejected' OR $15)
+          )`, [
                     link.productId,
                     link.prk,
                     link.relationStatus,
@@ -711,12 +783,20 @@ async function persistDiscoveryGraphAndCatalog(opts) {
                     JSON.stringify(link.discoveringQueries),
                     link.lastReason,
                     now,
+                    drift,
+                    inspected === true,
                 ]);
+            }
+            const memory = nextIdentityMemory(opts.identityMemory, opts.source, now, opts.knownPrkHints);
+            if (memory) {
+                await index_ts_1.pool.query(`UPDATE "products" SET "identity_memory" = $2::jsonb
+           WHERE id = $1 AND ($3::text IS NULL OR name = $3) AND ($4::text IS NULL OR sku = $4)`, [opts.productId, JSON.stringify(memory), opts.productName ?? null, opts.sku ?? null]);
             }
         }
     }
-    catch {
-        // Non-fatal if migration 0005 isn't applied yet.
+    catch (error) {
+        // Discovery may still supply live offers if persistence is temporarily offline.
+        console.warn("[torob] Could not persist discovery evidence", error.code);
     }
 }
 async function syncAdminPrkLink(opts) {
@@ -733,6 +813,7 @@ async function syncAdminPrkLink(opts) {
         "relation_status" = CASE WHEN EXCLUDED."relation_status" = 'confirmed' THEN 'confirmed' ELSE "product_torob_links"."relation_status" END,
         "origin" = EXCLUDED."origin",
         "is_primary" = true,
+        "last_verified_at" = EXCLUDED."last_verified_at",
         "last_reason" = EXCLUDED."last_reason",
         "updated_at" = EXCLUDED."updated_at"`, [
             opts.productId,

@@ -434,7 +434,7 @@ test('the live runner resolves SubQ once, prices once and keeps market, profit a
   config.discovery.multiPrkGraphEnabled = false
   const bootstrap = loadTsModule('src/lib/services/bootstrap.ts')
   t.mock.method(bootstrap, 'ensureDefaults', async () => {})
-  t.mock.method(bootstrap, 'getProfileConfig', async () => ({ id: 1, config }))
+  t.mock.method(bootstrap, 'getProfileConfig', async () => ({ id: 1, name: 'Test profile', config }))
   t.mock.method(bootstrap, 'logActivity', async () => {})
   const relay = loadTsModule('src/lib/torob-relay/config.ts')
   t.mock.method(relay, 'syncTorobRelayToMcp', async () => {})
@@ -513,5 +513,12 @@ test('the live runner resolves SubQ once, prices once and keeps market, profit a
     assert.equal(data.evaluatedCount, 2)
     assert.ok(data.latencyMs >= 0)
   }
+  const review = decisions[0].steps.find(({ step }) => step === 'subq_identity_review')
+  assert.equal(review.data.profileId, 1)
+  assert.equal(review.data.profileName, 'Test profile')
+  assert.equal(review.data.supervisor.mode, subq.mode)
+  assert.ok(review.message.includes(subq.mode) && review.message.includes('Test profile'))
+  assert.equal(result.torobInquiry.discoveryPath, 'deep_discovery')
+  assert.equal(result.torobInquiry.subqCalls, 1)
   assert.ok(decisions[0].steps.some(({ step }) => step === 'supervision_gate'))
 })

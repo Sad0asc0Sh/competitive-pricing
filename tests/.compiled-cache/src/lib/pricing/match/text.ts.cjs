@@ -11,6 +11,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.NUMBER_WORDS = void 0;
 exports.toAsciiDigits = toAsciiDigits;
 exports.normalizeText = normalizeText;
+exports.phoneticSkeleton = phoneticSkeleton;
 exports.tokenize = tokenize;
 exports.numberFromToken = numberFromToken;
 exports.clip = clip;
@@ -163,6 +164,17 @@ function normalizeText(input) {
         .replace(/\bhigh\s+copy\b/g, "highcopy");
     s = s.replace(/(^|\s)(?:remotag|ریموت\s+تگ|ریموت\s+گ)(?=\s|$)/g, "$1ریموتگ");
     return s.replace(/\s+/g, " ").trim();
+}
+const CONSONANTS = {
+    ب: "b", پ: "p", ت: "t", ط: "t", ث: "s", س: "s", ص: "s", ش: "sh",
+    ج: "j", چ: "ch", ح: "h", ه: "h", خ: "kh", د: "d", ر: "r", ژ: "zh",
+    ز: "z", ذ: "z", ض: "z", ظ: "z", ع: "", غ: "gh", ق: "q", ف: "f",
+    ک: "k", گ: "g", ل: "l", م: "m", ن: "n", x: "ks", c: "k",
+};
+/** For cross-script word comparisons only. Model numbers must retain every digit. */
+function phoneticSkeleton(token) {
+    return normalizeText(token).replace(/c(?=[eiy])/g, "s").replace(/[aeiouyاوی]/g, "")
+        .replace(/./gu, (ch) => CONSONANTS[ch] ?? (/^[a-z]$/.test(ch) ? ch : ""));
 }
 function tokenize(norm) {
     return norm ? norm.split(" ") : [];

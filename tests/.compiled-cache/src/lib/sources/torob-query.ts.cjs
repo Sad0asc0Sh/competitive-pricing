@@ -171,7 +171,7 @@ function hasSearchEvidence(title) {
         return true;
     return title.words.some((word) => !isLowSignalQualifier(word, title.head?.cls) && (0, descriptors_1.classifyDescriptorToken)(word, title.head?.cls).group !== "marketing");
 }
-function buildSearchQueryPlan(productName, sku) {
+function buildSearchQueryPlan(productName, sku, verifiedAliases = []) {
     const profile = decomposeTargetProduct(productName, sku);
     const plan = [];
     const seenExact = new Set();
@@ -198,6 +198,10 @@ function buildSearchQueryPlan(productName, sku) {
         ? titleCodes : parsed.codes.filter(isSearchModelCode);
     const rawCode = searchCodes.sort((a, b) => b.canon.length - a.canon.length)[0];
     add(coreName || productName, "exact", "fast", 100, true);
+    for (const { value, kind } of verifiedAliases) {
+        const query = kind === "commercial_name" ? [...headTokens, brandFa ?? brandEn, value].filter(Boolean).join(" ") : value;
+        add(query, kind === "model_code" ? "model_code" : "alternative_wording", "expand", 96);
+    }
     const aliases = profile.productClass ? lexicon_1.CONTROL_PRODUCT_ALIASES[profile.productClass] : undefined;
     if (aliases) {
         const alternative = aliases.find((alias) => alias !== headTokens.join(" ")) ?? aliases[0];
@@ -251,6 +255,9 @@ function buildSearchQueryPlan(productName, sku) {
             if (headTokens.length)
                 add([...headTokens, brandFa ?? brandEn, original].filter(Boolean).join(" "), "alternative_wording", "expand", 75);
         }
+        const stem = rawCode.segs.length === 1 && /^([A-Z]+\d+)[A-Z]{1,3}$/.exec(rawCode.canon)?.[1];
+        if (stem && stem.length >= 3)
+            add(stem, "broad_fallback", "expand", 72);
         if (rawCodeFromTitle)
             return plan;
     }
@@ -293,6 +300,8 @@ function buildSearchQueryPlan(productName, sku) {
             const softStyleWords = classified.filter((d) => ["cosmetic_style", "shape", "material"].includes(d.group)).map((d) => d.token);
             const functionalDescriptors = words.filter((w) => w !== styleToken && !isLowSignalQualifier(w, "acc:remote") &&
                 !marketingWords.includes(w) && !colorWords.includes(w) && !softStyleWords.includes(w));
+            if (parsed.attrs.encoding?.includes("learning") && !functionalDescriptors.includes("لرن"))
+                functionalDescriptors.unshift("لرن");
             const primaryDesc = functionalDescriptors[0] ?? colorWords[0] ?? softStyleWords[0] ?? words[0];
             const secondaryDesc = functionalDescriptors[1] ?? (functionalDescriptors[0] ? colorWords[0] ?? softStyleWords[0] : colorWords[1] ?? softStyleWords[1]);
             const pairedDesc = functionalDescriptors.slice(0, 2).join(" ");
@@ -428,8 +437,8 @@ function buildSearchQueryPlan(productName, sku) {
     }
     return plan;
 }
-function buildSearchQueries(productName, sku) {
-    const plan = buildSearchQueryPlan(productName, sku);
+function buildSearchQueries(productName, sku, verifiedAliases) {
+    const plan = buildSearchQueryPlan(productName, sku, verifiedAliases);
     const fast = plan.filter((item) => item.phase === "fast");
     const selected = fast.length >= 3 || plan.length <= 6 ? (fast.length ? fast : plan) : plan;
     return selected.slice(0, 6).map(({ query }) => query);

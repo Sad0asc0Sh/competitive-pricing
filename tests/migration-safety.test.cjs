@@ -75,3 +75,24 @@ test('Torob evidence adds nullable fields without replacing migration 0003', () 
     assert.match(migrations[evidence].sql, new RegExp(`ADD COLUMN IF NOT EXISTS "${column}" jsonb;`))
   }
 })
+
+test('0006 adds nullable identity memory and preserves existing rows on reapplication', { skip: !process.env.TOROB_TEST_DATABASE_URL }, async (t) => {
+  const url = new URL(process.env.TOROB_TEST_DATABASE_URL)
+  assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.pathname.endsWith('_test'))
+  const migration = read('drizzle/0006_product_identity_memory.sql')
+  const client = new (require('pg').Client)({ connectionString: url.href })
+  await client.connect()
+  t.after(async () => { await client.query('ROLLBACK'); await client.end() })
+  await client.query('BEGIN')
+  await client.query('CREATE TEMP TABLE products (id integer primary key, torob_prk text)')
+  await client.query("INSERT INTO products VALUES (1, 'before-upgrade')")
+  await client.query(migration)
+  await client.query("INSERT INTO products (id, torob_prk) VALUES (2, 'after-upgrade')")
+  await client.query("UPDATE products SET identity_memory = $1 WHERE id=1", [{ verifiedAliases: [] }])
+  await client.query(migration)
+  const result = await client.query('SELECT torob_prk, identity_memory FROM products ORDER BY id')
+  assert.deepEqual(result.rows, [
+    { torob_prk: 'before-upgrade', identity_memory: { verifiedAliases: [] } },
+    { torob_prk: 'after-upgrade', identity_memory: null },
+  ])
+})

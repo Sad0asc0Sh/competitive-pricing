@@ -1,9 +1,20 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_MATCH_FLAGS = void 0;
+exports.phoneticWordMatch = phoneticWordMatch;
 exports.relateCodes = relateCodes;
 exports.conflictingPrimarySpec = conflictingPrimarySpec;
 exports.compareParsed = compareParsed;
+/**
+ * مقایسهٔ ساختاریافتهٔ «محصول سایت» با «کارت ترب» و تولید امتیاز تطابق (۰..۱۰۰) به‌همراه دلیل.
+ *
+ * اصول طراحی:
+ *  ۱) تایید خودکار فقط با «شناسایی مثبت» (کد مدل یکسان/هم‌ارز، یا مشخصات کامل برای کالای بی‌کد) — نه صرفاً شباهت متن.
+ *  ۲) هر «وتو» (لوازم جانبی، پک، استوک، رده/برند/کد/مشخصات متضاد) امتیاز را به ناحیهٔ رد می‌برد.
+ *  ۳) هر «ابهام» (کد ناقص/پسوند متفاوت، برند نامعلوم، مشخصه‌ی راستی‌آزمایی‌نشده) تایید خودکار را قفل و به ریویو می‌برد.
+ *  ۴) امتیاز عددی = احتمال تقریبی هم‌هویتی (لجستیک روی شواهد) و سپس با وتو/قفل‌ها محدود می‌شود.
+ */
+const text_1 = require("./text");
 const systemone_supervisor_1 = require("../systemone-supervisor");
 const descriptors_1 = require("./descriptors");
 const lexicon_1 = require("./lexicon");
@@ -22,16 +33,17 @@ const REL_RANK = { equal: 8, alias: 7, tail: 6, ext_seg: 5, stem: 4, ext_chars: 
 const PRIMARY_ATTRS = new Set([
     "mp", "ch", "cap", "ram", "ports", "volt", "amp", "watt", "va", "ah", "uf", "kvar", "ka",
     "poles", "curve", "phase", "ingress", "len", "cm", "mm2", "dim", "cat", "ctype", "rg", "speed", "poe", "inch", "cabletype", "lens", "gen",
-    "access_model", "frequency", "buttons", "bluetooth", "encoding", "control_application", "shutter_motor",
+    "access_model", "frequency", "buttons", "bluetooth", "encoding", "protocol", "control_application", "shutter_motor",
 ]);
 const SOFT_ATTRS = new Set(["wifi", "res"]);
-const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding", "control_application", "shutter_motor"]);
+const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding", "protocol", "control_application", "shutter_motor"]);
 const ATTR_LABEL = {
     mp: "رزولوشن (مگاپیکسل)",
     ch: "تعداد کانال",
     cap: "ظرفیت",
     ram: "حافظه رم",
     encoding: "انکودینگ/چیپ",
+    protocol: "نوع کدگذاری",
     ports: "تعداد پورت",
     volt: "ولتاژ",
     frequency: "فرکانس",
@@ -111,10 +123,31 @@ function segPrefix(shorter, longer) {
 }
 /** نسبت طول کدِ کوتاه به بلند که از آن به بعد اختلاف «پسوند واریانت» است نه «ریشهٔ مدل» */
 const STEM_RATIO = 0.8;
+function contractedCode(short, long) {
+    if (short.segs.length !== 1 || long.segs.length < 2)
+        return false;
+    const first = long.segs[0];
+    if (first.length < 3 || !/[A-Z]/.test(first) || !/\d/.test(first) || !short.canon.startsWith(first))
+        return false;
+    const suffix = short.canon.slice(first.length);
+    return /^[A-Z]{1,3}$/.test(suffix) && long.segs.at(-1).endsWith(suffix) &&
+        /^\d{2,}$/.test(long.canon.slice(first.length, -suffix.length));
+}
+function phoneticWordMatch(a, b) {
+    const [fa, en] = /^[a-z]+$/.test(a) ? [b, a] : [a, b];
+    if (!/^[\u0600-\u06ff]{3,}$/u.test(fa) || !/^[a-z]{3,}$/.test(en))
+        return false;
+    const x = (0, text_1.phoneticSkeleton)(fa);
+    const y = (0, text_1.phoneticSkeleton)(en);
+    const min = Math.min(x.length, y.length);
+    return min >= 3 && (x === y || (min >= 4 && Math.abs(x.length - y.length) <= 1 && levenshtein(x, y) <= 1));
+}
 function relateCodes(a, b) {
     if (a.canon === b.canon)
         return "equal";
     const [s, l] = a.canon.length <= b.canon.length ? [a, b] : [b, a];
+    if (contractedCode(s, l))
+        return "tail";
     if (l.canon.endsWith(s.canon)) {
         const leftover = l.canon.slice(0, l.canon.length - s.canon.length);
         if (s.canon.length >= 4 && (0, parse_1.isAliasPrefix)(leftover) && digitsOf(s.canon) >= 2)
@@ -172,9 +205,19 @@ const showVals = (v) => v.join("/");
 function isExactRemoteSpec(key) {
     return key === "frequency" || key === "buttons" || key === "bluetooth";
 }
+// A chip identifier and an RF protocol can coexist. Compare each only to its own kind.
+function comparableAttrs({ attrs }) {
+    const protocol = attrs.encoding?.filter((value) => (0, parse_1.encodingMode)(String(value)));
+    if (!protocol?.length)
+        return attrs;
+    const { encoding, ...other } = attrs;
+    const chips = encoding.filter((value) => !protocol.includes(value));
+    return chips.length ? { ...other, encoding: chips, protocol } : { ...other, protocol };
+}
 function conflictingPrimarySpec(a, b) {
-    for (const [key, left] of Object.entries(a.attrs)) {
-        const right = b.attrs[key];
+    const other = comparableAttrs(b);
+    for (const [key, left] of Object.entries(comparableAttrs(a))) {
+        const right = other[key];
         if (!PRIMARY_ATTRS.has(key) || !left.length || !right?.length)
             continue;
         const match = EXACT_PRIMARY_ATTRS.has(key) ? left.some((value) => right.includes(value)) : valuesIntersect(left, right);
@@ -204,10 +247,11 @@ function compareParsed(t, c, opt) {
     const veto = (cap, reason, identity = true) => {
         vetoes.push({ cap, reason, identity });
     };
-    const block = (reason, marketingOnly = false) => {
+    const block = (reason, reviewableBySubq = false) => {
         blockers.push(reason);
-        hasIdentityBlocker ||= !marketingOnly;
+        hasIdentityBlocker ||= !reviewableBySubq;
     };
+    let seriesMismatch = false;
     const tCodes = t.codes.filter((x) => !x.inCompat);
     const cCodes = c.codes.filter((x) => !x.inCompat);
     const cCompatCodes = c.codes.filter((x) => x.inCompat);
@@ -329,6 +373,7 @@ function compareParsed(t, c, opt) {
     let relBest = null;
     let tcBest = null;
     let ccBest = null;
+    let supportedContraction = false;
     if (targetCoded) {
         if (!cCodes.length) {
             logit -= 1.2;
@@ -342,7 +387,11 @@ function compareParsed(t, c, opt) {
             const per = tCodes.map((tc) => {
                 let best = null;
                 for (const cc of cCodes) {
-                    const rel = relateCodes(tc, cc);
+                    const rawRelation = relateCodes(tc, cc);
+                    // A learned expansion only resolves the exact contracted pair, never a sibling.
+                    const knownExpansion = rawRelation === "tail" && explicitBrandAgree && cCodes.length === 1 && tCodes.length === 1 &&
+                        opt.verifiedAliases?.some((alias) => alias.kind === "model_code" && alias.value.toLowerCase() === cc.raw.toLowerCase());
+                    const rel = knownExpansion ? "alias" : rawRelation;
                     if (!best || REL_RANK[rel] > REL_RANK[best.rel])
                         best = { rel, cc };
                 }
@@ -377,7 +426,9 @@ function compareParsed(t, c, opt) {
                 if (F.tailCodes) {
                     logit += 3.4 * spec;
                     notes.push(`کد ناقص منطبق: ${top.tc.raw} ⊂ ${top.best.cc.raw} (کد کامل تأیید نشد)`);
-                    block("کد مدل محصول سایت ناقص است و فقط بخشی از کد کارت ترب را می‌پوشاند");
+                    supportedContraction = explicitBrandAgree && tCodes.length === 1 && cCodes.length === 1 &&
+                        (contractedCode(top.tc, top.best.cc) || contractedCode(top.best.cc, top.tc));
+                    block("کد مدل محصول سایت ناقص است و فقط بخشی از کد کارت ترب را می‌پوشاند", supportedContraction);
                 }
                 else {
                     veto(20, `کد مدل متفاوت است (${top.tc.raw} ≠ ${top.best.cc.raw})`);
@@ -473,7 +524,9 @@ function compareParsed(t, c, opt) {
     }
     // ── ۶) مشخصات تایپ‌شده
     const idByCode = positiveId; // شناسایی مثبت از راه کد (equal/alias)
-    const attrKeys = new Set([...Object.keys(t.attrs), ...Object.keys(c.attrs)]);
+    const targetAttrs = comparableAttrs(t);
+    const candidateAttrs = comparableAttrs(c);
+    const attrKeys = new Set([...Object.keys(targetAttrs), ...Object.keys(candidateAttrs)]);
     const bothRemotes = t.head?.cls === "acc:remote" && c.head?.cls === "acc:remote";
     const sameRemoteFrequency = bothRemotes && t.attrs.frequency?.length === 1 && c.attrs.frequency?.length === 1 &&
         t.attrs.frequency[0] === c.attrs.frequency[0];
@@ -485,13 +538,15 @@ function compareParsed(t, c, opt) {
     const softConflicts = [];
     const multiValued = [];
     for (const key of attrKeys) {
-        const tv = t.attrs[key];
-        const cv = c.attrs[key];
+        const tv = targetAttrs[key];
+        const cv = candidateAttrs[key];
         const primary = PRIMARY_ATTRS.has(key);
         const remoteSpec = bothRemotes && isExactRemoteSpec(key);
         const label = ATTR_LABEL[key] ?? key;
         if (primary && ((tv?.length ?? 0) > 1 || (cv?.length ?? 0) > 1)) {
-            if (remoteSpec && F.attrConflicts)
+            if ((key === "encoding" || key === "protocol") && F.attrConflicts)
+                block(`چند مقدار متفاوت برای ${label} گزارش شده است`);
+            else if (remoteSpec && F.attrConflicts)
                 veto(18, `یک عنوان چند مقدار متفاوت برای ${label} دارد`);
             else
                 multiValued.push(label);
@@ -579,6 +634,19 @@ function compareParsed(t, c, opt) {
     const cDescWords = c.descriptorWords ?? c.words;
     const descCmp = (0, descriptors_1.compareTitleDescriptors)(tDescWords, t.norm, cDescWords, c.norm, t.head?.cls ?? c.head?.cls, opt.descriptorPolicy);
     const cWords = new Set(c.words.map(stem));
+    const matchedSeries = new Set();
+    for (const word of descCmp.unmatchedTargetHard) {
+        const series = descCmp.unmatchedCandHard.find((other) => !matchedSeries.has(other) && phoneticWordMatch(word, other));
+        if (!series)
+            continue;
+        cWords.add(stem(word));
+        matchedSeries.add(series);
+        notes.push(`هم‌خوانی آوایی نام سری: ${word} ↔ ${series}`);
+        const verified = opt.verifiedAliases?.some((alias) => alias.kind === "commercial_name" && alias.value.toLowerCase() === series);
+        if (!targetCoded && !verified && (attrMatches < 2 || !explicitBrandAgree || classMatch !== "match")) {
+            block("شباهت آوایی نام سری به شواهد فنی مستقل نیاز دارد");
+        }
+    }
     const cNorm = ` ${c.norm} `;
     let coverage = 1;
     if (descCmp.matchedColors.length > 0 && !targetCoded) {
@@ -638,11 +706,17 @@ function compareParsed(t, c, opt) {
     // ⇒ برای کالای بی‌کد مانع تایید خودکارند؛ توصیفات نرمِ ظاهر/جنس/شکل فقط ابهام (نیازمند بررسی) می‌سازند نه رد قطعی.
     const tStems = new Set(t.words.map(stem));
     const tNorm = ` ${t.norm} `;
-    const hardCandOnly = descCmp.unmatchedCandHard.filter((w) => !tStems.has(stem(w)) && !tNorm.includes(` ${w} `));
+    const hardCandOnly = descCmp.unmatchedCandHard.filter((w) => !matchedSeries.has(w) && !tStems.has(stem(w)) && !tNorm.includes(` ${w} `));
     if (!targetCoded) {
         const latin = hardCandOnly.filter((w) => /^[a-z]{3,}$/.test(w));
         const variant = [...new Set([...hardCandOnly.filter((w) => lexicon_1.VARIANT_WORDS.has(w)), ...descCmp.strictVariantMismatch.filter((w) => !tStems.has(stem(w)) && !tNorm.includes(` ${w} `))])];
         const other = hardCandOnly.filter((w) => !/^[a-z]{3,}$/.test(w) && !lexicon_1.VARIANT_WORDS.has(w));
+        // Penalize a competing name without turning an uncertain transliteration into a permanent veto.
+        if (latin.length && explicitBrandAgree && hardTargetWords.length === 1 && coverage === 0 &&
+            (attrMatches >= 2 || latin.some((word) => /^(?:مدل|model)$/.test(c.tokens[c.tokens.indexOf(word) - 1])))) {
+            seriesMismatch = true;
+            logit -= 4;
+        }
         if (latin.length)
             block(`کارت ترب نام سری/نسخهٔ لاتین دارد که در محصول سایت نیست («${latin.slice(0, 3).join("، ")}»)`);
         else if (variant.length)
@@ -743,7 +817,9 @@ function compareParsed(t, c, opt) {
         attrMatches > 0 && hardTargetWords.length > 0 && hardCandOnly.length === 0 && onlyMarketingDifferences &&
         hardTargetWords.every((word) => cWords.has(stem(word)) || cNorm.includes(` ${word} `)) &&
         [...attrKeys].every((key) => !PRIMARY_ATTRS.has(key) ||
-            (t.attrs[key]?.length === 1 && c.attrs[key]?.length === 1 && t.attrs[key][0] === c.attrs[key][0]));
+            (targetAttrs[key]?.length === 1 && candidateAttrs[key]?.length === 1 && targetAttrs[key][0] === candidateAttrs[key][0]));
+    const contractionSupport = supportedContraction && !primaryUnverified && !primaryExtra &&
+        (classMatch === "match" || attrMatches > 0 || (!t.words.length && !c.words.length) || t.words.some((word) => c.words.includes(word)));
     // ───── ترکیب نهایی
     const reviewCap = Math.min(opt.approveAbovePct - 1, Math.max(opt.rejectBelowPct + 5, opt.approveAbovePct - 6));
     const rawScore = Math.round(100 * sigmoid(logit));
@@ -761,6 +837,8 @@ function compareParsed(t, c, opt) {
             score = Math.min(score, reviewCap);
     }
     score = Math.max(0, Math.min(100, score));
+    if (seriesMismatch)
+        score = Math.min(15, score);
     const verdict = vetoes.length ? "reject" : (0, systemone_supervisor_1.classifyThreeZoneScore)(score, opt.rejectBelowPct, opt.approveAbovePct);
     if (verdict === "reject" && !rejectReason) {
         rejectReason = `امتیاز تطابق (${score}%) زیر خط قرمز رد ناظر (${opt.rejectBelowPct}%) است`;
@@ -787,9 +865,10 @@ function compareParsed(t, c, opt) {
         blockers,
         vetoes: vetoes.map((v) => v.reason),
         identityVeto,
-        supportsSubqApproval: !hasIdentityBlocker && !vetoes.length && !identityVeto && (idByCode || codelessIdentitySupport),
+        supportsSubqApproval: !hasIdentityBlocker && !vetoes.length && !identityVeto && (idByCode || codelessIdentitySupport || contractionSupport),
         hasConflict: vetoes.length > 0 || structuralConflicts.length > 0 || familyContentConflict || familyCmp.familyMismatch ||
             Boolean(c.evidenceConflicts?.length) || codeRel === "ext_seg" || codeRel === "ext_chars" || codeRel === "sibling",
+        seriesMismatch,
         familyConflict: familyCmp.familyMismatch,
         unexplainedFamily: [...familyCmp.unexplainedCandFamily, ...familyCmp.unexplainedTargetFamily],
         scoreComponents,

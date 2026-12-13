@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { discountCampaigns, pricingProfiles, schedules, storeConnectors, activityLogs } from "@/db/schema";
 import { DEFAULT_PROFILE_CONFIG, type PricingProfileConfig } from "@/lib/pricing/types";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 let bootstrapped = false;
 let bootstrapPromise: Promise<void> | null = null;
@@ -25,6 +25,7 @@ export async function ensureDefaults(): Promise<void> {
 
 async function runEnsureDefaults(): Promise<void> {
   if (bootstrapped) return;
+  await db.execute(sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS identity_memory jsonb`);
   const profiles = await db.select().from(pricingProfiles).limit(1);
   if (!profiles.length) {
     await db.insert(pricingProfiles).values({
@@ -137,21 +138,21 @@ async function runEnsureDefaults(): Promise<void> {
   bootstrapped = true;
 }
 
-export async function getProfileConfig(profileId?: number | null): Promise<{ id: number; config: PricingProfileConfig }> {
+export async function getProfileConfig(profileId?: number | null): Promise<{ id: number; name: string; config: PricingProfileConfig }> {
   await ensureDefaults();
   if (profileId) {
     const r = await db.select().from(pricingProfiles).where(eq(pricingProfiles.id, profileId)).limit(1);
-    if (r[0]) return withProfileAudit(r[0].id, r[0].config);
+    if (r[0]) return withProfileAudit(r[0]);
   }
   const d = await db.select().from(pricingProfiles).where(eq(pricingProfiles.isDefault, true)).limit(1);
-  if (d[0]) return withProfileAudit(d[0].id, d[0].config);
+  if (d[0]) return withProfileAudit(d[0]);
   const any = await db.select().from(pricingProfiles).limit(1);
-  return withProfileAudit(any[0].id, any[0].config);
+  return withProfileAudit(any[0]);
 }
 
 const auditedProfileIds = new Set<number>()
 
-function withProfileAudit(id: number, partial: Partial<PricingProfileConfig> | null | undefined) {
+function withProfileAudit({ id, name, config: partial }: typeof pricingProfiles.$inferSelect) {
   const config = mergeConfig(partial)
   const conflicts = findConfigConflicts(config)
   if (conflicts.length && !auditedProfileIds.has(id)) {
@@ -160,7 +161,7 @@ function withProfileAudit(id: number, partial: Partial<PricingProfileConfig> | n
     console.warn(`[PRICING-PROFILE] ${message}`)
     void logActivity("profile", message, { profileId: id, conflicts }, "warn")
   }
-  return { id, config }
+  return { id, name, config }
 }
 
 /** تعارض‌های قابل‌تشخیص در پروفایل ذخیره‌شده (بدون تغییر خودکار). */

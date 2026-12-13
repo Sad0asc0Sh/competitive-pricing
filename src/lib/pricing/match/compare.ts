@@ -7,11 +7,12 @@
  *  ۳) هر «ابهام» (کد ناقص/پسوند متفاوت، برند نامعلوم، مشخصه‌ی راستی‌آزمایی‌نشده) تایید خودکار را قفل و به ریویو می‌برد.
  *  ۴) امتیاز عددی = احتمال تقریبی هم‌هویتی (لجستیک روی شواهد) و سپس با وتو/قفل‌ها محدود می‌شود.
  */
-import type { SystemOneVerdict } from "../types";
+import { phoneticSkeleton } from "./text";
+import type { ProductIdentityMemory, SystemOneVerdict } from "../types";
 import { classifyThreeZoneScore } from "../systemone-supervisor";
 import { compareNamedFamilies, compareTitleDescriptors, familyNounExplained, type DescriptorPolicyConfig } from "./descriptors";
 import { areBrandSetsCompatible, expandBrands, isAccessoryClass, VARIANT_WORDS } from "./lexicon";
-import { isAliasPrefix, type AttrValue, type ParsedCode, type ParsedTitle } from "./parse";
+import { encodingMode, isAliasPrefix, type AttrValue, type ParsedCode, type ParsedTitle } from "./parse";
 
 export interface MatchFlags {
   /** تطابق کد با حذف پیشوند برند (DS- / DH- / TL-) */
@@ -50,16 +51,17 @@ const REL_RANK: Record<CodeRel, number> = { equal: 8, alias: 7, tail: 6, ext_seg
 const PRIMARY_ATTRS = new Set([
   "mp", "ch", "cap", "ram", "ports", "volt", "amp", "watt", "va", "ah", "uf", "kvar", "ka",
   "poles", "curve", "phase", "ingress", "len", "cm", "mm2", "dim", "cat", "ctype", "rg", "speed", "poe", "inch", "cabletype", "lens", "gen",
-  "access_model", "frequency", "buttons", "bluetooth", "encoding", "control_application", "shutter_motor",
+  "access_model", "frequency", "buttons", "bluetooth", "encoding", "protocol", "control_application", "shutter_motor",
 ]);
 const SOFT_ATTRS = new Set(["wifi", "res"]);
-const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding", "control_application", "shutter_motor"]);
+const EXACT_PRIMARY_ATTRS = new Set(["cap", "ram", "ch", "ports", "poles", "phase", "gen", "frequency", "buttons", "bluetooth", "encoding", "protocol", "control_application", "shutter_motor"]);
 const ATTR_LABEL: Record<string, string> = {
   mp: "رزولوشن (مگاپیکسل)",
   ch: "تعداد کانال",
   cap: "ظرفیت",
   ram: "حافظه رم",
   encoding: "انکودینگ/چیپ",
+  protocol: "نوع کدگذاری",
   ports: "تعداد پورت",
   volt: "ولتاژ",
   frequency: "فرکانس",
@@ -97,6 +99,7 @@ const ATTR_LABEL: Record<string, string> = {
 };
 
 export interface CompareOptions {
+  verifiedAliases?: ProductIdentityMemory["verifiedAliases"];
   priceRatio: number | null;
   anchorPriceToman?: number | null;
   rejectBelowPct: number;
@@ -122,6 +125,7 @@ export interface CompareResult {
   identityVeto?: string;
   supportsSubqApproval: boolean;
   hasConflict: boolean;
+  seriesMismatch: boolean;
   /** §5 سند رخداد — تعارض اثبات‌شدهٔ خانوادهٔ طراحی نام‌دار (هر دو طرف نام‌دار و ریشه‌ها واقعاً متفاوت) */
   familyConflict: boolean;
   /** مارکر خانوادهٔ نام‌دارِ بیان‌نشده در طرف مقابل (ابهام، نه تعارض) */
@@ -178,9 +182,28 @@ function segPrefix(shorter: string[], longer: string[]): boolean {
 /** نسبت طول کدِ کوتاه به بلند که از آن به بعد اختلاف «پسوند واریانت» است نه «ریشهٔ مدل» */
 const STEM_RATIO = 0.8;
 
+function contractedCode(short: ParsedCode, long: ParsedCode): boolean {
+  if (short.segs.length !== 1 || long.segs.length < 2) return false;
+  const first = long.segs[0];
+  if (first.length < 3 || !/[A-Z]/.test(first) || !/\d/.test(first) || !short.canon.startsWith(first)) return false;
+  const suffix = short.canon.slice(first.length);
+  return /^[A-Z]{1,3}$/.test(suffix) && long.segs.at(-1)!.endsWith(suffix) &&
+    /^\d{2,}$/.test(long.canon.slice(first.length, -suffix.length));
+}
+
+export function phoneticWordMatch(a: string, b: string): boolean {
+  const [fa, en] = /^[a-z]+$/.test(a) ? [b, a] : [a, b];
+  if (!/^[\u0600-\u06ff]{3,}$/u.test(fa) || !/^[a-z]{3,}$/.test(en)) return false;
+  const x = phoneticSkeleton(fa);
+  const y = phoneticSkeleton(en);
+  const min = Math.min(x.length, y.length);
+  return min >= 3 && (x === y || (min >= 4 && Math.abs(x.length - y.length) <= 1 && levenshtein(x, y) <= 1));
+}
+
 export function relateCodes(a: ParsedCode, b: ParsedCode): CodeRel {
   if (a.canon === b.canon) return "equal";
   const [s, l] = a.canon.length <= b.canon.length ? [a, b] : [b, a];
+  if (contractedCode(s, l)) return "tail";
   if (l.canon.endsWith(s.canon)) {
     const leftover = l.canon.slice(0, l.canon.length - s.canon.length);
     if (s.canon.length >= 4 && isAliasPrefix(leftover) && digitsOf(s.canon) >= 2) return "alias";
@@ -231,9 +254,19 @@ function isExactRemoteSpec(key: string): boolean {
   return key === "frequency" || key === "buttons" || key === "bluetooth";
 }
 
+// A chip identifier and an RF protocol can coexist. Compare each only to its own kind.
+function comparableAttrs({ attrs }: ParsedTitle): ParsedTitle["attrs"] {
+  const protocol = attrs.encoding?.filter((value) => encodingMode(String(value)));
+  if (!protocol?.length) return attrs;
+  const { encoding, ...other } = attrs;
+  const chips = encoding.filter((value) => !protocol.includes(value));
+  return chips.length ? { ...other, encoding: chips, protocol } : { ...other, protocol };
+}
+
 export function conflictingPrimarySpec(a: ParsedTitle, b: ParsedTitle): string | undefined {
-  for (const [key, left] of Object.entries(a.attrs)) {
-    const right = b.attrs[key];
+  const other = comparableAttrs(b);
+  for (const [key, left] of Object.entries(comparableAttrs(a))) {
+    const right = other[key];
     if (!PRIMARY_ATTRS.has(key) || !left.length || !right?.length) continue;
     const match = EXACT_PRIMARY_ATTRS.has(key) ? left.some((value) => right.includes(value)) : valuesIntersect(left, right);
     if (!match) return `${ATTR_LABEL[key] ?? key} متناقض است (${showVals(left)} در برابر ${showVals(right)})`;
@@ -272,11 +305,12 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   const veto = (cap: number, reason: string, identity = true): void => {
     vetoes.push({ cap, reason, identity });
   };
-  const block = (reason: string, marketingOnly = false): void => {
+  const block = (reason: string, reviewableBySubq = false): void => {
     blockers.push(reason);
-    hasIdentityBlocker ||= !marketingOnly;
+    hasIdentityBlocker ||= !reviewableBySubq;
   };
 
+  let seriesMismatch = false;
   const tCodes = t.codes.filter((x) => !x.inCompat);
   const cCodes = c.codes.filter((x) => !x.inCompat);
   const cCompatCodes = c.codes.filter((x) => x.inCompat);
@@ -384,6 +418,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   let relBest: CodeRel | null = null;
   let tcBest: ParsedCode | null = null;
   let ccBest: ParsedCode | null = null;
+  let supportedContraction = false;
 
   if (targetCoded) {
     if (!cCodes.length) {
@@ -395,7 +430,11 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
       const per = tCodes.map((tc) => {
         let best: { rel: CodeRel; cc: ParsedCode } | null = null;
         for (const cc of cCodes) {
-          const rel = relateCodes(tc, cc);
+          const rawRelation = relateCodes(tc, cc);
+          // A learned expansion only resolves the exact contracted pair, never a sibling.
+          const knownExpansion = rawRelation === "tail" && explicitBrandAgree && cCodes.length === 1 && tCodes.length === 1 &&
+            opt.verifiedAliases?.some((alias) => alias.kind === "model_code" && alias.value.toLowerCase() === cc.raw.toLowerCase());
+          const rel = knownExpansion ? "alias" : rawRelation;
           if (!best || REL_RANK[rel] > REL_RANK[best.rel]) best = { rel, cc };
         }
         return { tc, best: best as { rel: CodeRel; cc: ParsedCode } };
@@ -425,7 +464,9 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
         if (F.tailCodes) {
           logit += 3.4 * spec;
           notes.push(`کد ناقص منطبق: ${top.tc.raw} ⊂ ${top.best.cc.raw} (کد کامل تأیید نشد)`);
-          block("کد مدل محصول سایت ناقص است و فقط بخشی از کد کارت ترب را می‌پوشاند");
+          supportedContraction = explicitBrandAgree && tCodes.length === 1 && cCodes.length === 1 &&
+            (contractedCode(top.tc, top.best.cc) || contractedCode(top.best.cc, top.tc));
+          block("کد مدل محصول سایت ناقص است و فقط بخشی از کد کارت ترب را می‌پوشاند", supportedContraction);
         } else {
           veto(20, `کد مدل متفاوت است (${top.tc.raw} ≠ ${top.best.cc.raw})`);
         }
@@ -512,7 +553,9 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
 
   // ── ۶) مشخصات تایپ‌شده
   const idByCode = positiveId; // شناسایی مثبت از راه کد (equal/alias)
-  const attrKeys = new Set([...Object.keys(t.attrs), ...Object.keys(c.attrs)]);
+  const targetAttrs = comparableAttrs(t);
+  const candidateAttrs = comparableAttrs(c);
+  const attrKeys = new Set([...Object.keys(targetAttrs), ...Object.keys(candidateAttrs)]);
   const bothRemotes = t.head?.cls === "acc:remote" && c.head?.cls === "acc:remote";
   const sameRemoteFrequency = bothRemotes && t.attrs.frequency?.length === 1 && c.attrs.frequency?.length === 1 &&
     t.attrs.frequency[0] === c.attrs.frequency[0];
@@ -524,13 +567,14 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   const softConflicts: string[] = [];
   const multiValued: string[] = [];
   for (const key of attrKeys) {
-    const tv = t.attrs[key];
-    const cv = c.attrs[key];
+    const tv = targetAttrs[key];
+    const cv = candidateAttrs[key];
     const primary = PRIMARY_ATTRS.has(key);
     const remoteSpec = bothRemotes && isExactRemoteSpec(key);
     const label = ATTR_LABEL[key] ?? key;
     if (primary && ((tv?.length ?? 0) > 1 || (cv?.length ?? 0) > 1)) {
-      if (remoteSpec && F.attrConflicts) veto(18, `یک عنوان چند مقدار متفاوت برای ${label} دارد`);
+      if ((key === "encoding" || key === "protocol") && F.attrConflicts) block(`چند مقدار متفاوت برای ${label} گزارش شده است`);
+      else if (remoteSpec && F.attrConflicts) veto(18, `یک عنوان چند مقدار متفاوت برای ${label} دارد`);
       else multiValued.push(label);
     }
     if (tv?.length && cv?.length) {
@@ -597,6 +641,18 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     opt.descriptorPolicy,
   );
   const cWords = new Set(c.words.map(stem));
+  const matchedSeries = new Set<string>();
+  for (const word of descCmp.unmatchedTargetHard) {
+    const series = descCmp.unmatchedCandHard.find((other) => !matchedSeries.has(other) && phoneticWordMatch(word, other));
+    if (!series) continue;
+    cWords.add(stem(word));
+    matchedSeries.add(series);
+    notes.push(`هم‌خوانی آوایی نام سری: ${word} ↔ ${series}`);
+    const verified = opt.verifiedAliases?.some((alias) => alias.kind === "commercial_name" && alias.value.toLowerCase() === series);
+    if (!targetCoded && !verified && (attrMatches < 2 || !explicitBrandAgree || classMatch !== "match")) {
+      block("شباهت آوایی نام سری به شواهد فنی مستقل نیاز دارد");
+    }
+  }
   const cNorm = ` ${c.norm} `;
   let coverage = 1;
   if (descCmp.matchedColors.length > 0 && !targetCoded) {
@@ -657,11 +713,17 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   // ⇒ برای کالای بی‌کد مانع تایید خودکارند؛ توصیفات نرمِ ظاهر/جنس/شکل فقط ابهام (نیازمند بررسی) می‌سازند نه رد قطعی.
   const tStems = new Set(t.words.map(stem));
   const tNorm = ` ${t.norm} `;
-  const hardCandOnly = descCmp.unmatchedCandHard.filter((w) => !tStems.has(stem(w)) && !tNorm.includes(` ${w} `));
+  const hardCandOnly = descCmp.unmatchedCandHard.filter((w) => !matchedSeries.has(w) && !tStems.has(stem(w)) && !tNorm.includes(` ${w} `));
   if (!targetCoded) {
     const latin = hardCandOnly.filter((w) => /^[a-z]{3,}$/.test(w));
     const variant = [...new Set([...hardCandOnly.filter((w) => VARIANT_WORDS.has(w)), ...descCmp.strictVariantMismatch.filter((w) => !tStems.has(stem(w)) && !tNorm.includes(` ${w} `))])];
     const other = hardCandOnly.filter((w) => !/^[a-z]{3,}$/.test(w) && !VARIANT_WORDS.has(w));
+    // Penalize a competing name without turning an uncertain transliteration into a permanent veto.
+    if (latin.length && explicitBrandAgree && hardTargetWords.length === 1 && coverage === 0 &&
+        (attrMatches >= 2 || latin.some((word) => /^(?:مدل|model)$/.test(c.tokens[c.tokens.indexOf(word) - 1])))) {
+      seriesMismatch = true;
+      logit -= 4;
+    }
     if (latin.length) block(`کارت ترب نام سری/نسخهٔ لاتین دارد که در محصول سایت نیست («${latin.slice(0, 3).join("، ")}»)`);
     else if (variant.length) block(`کارت ترب واژهٔ نوع‌ساز دارد که در محصول سایت نیست («${variant.slice(0, 3).join("، ")}»)`);
     else if (other.length > (brand === "match" ? 3 : 1)) {
@@ -755,7 +817,10 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     attrMatches > 0 && hardTargetWords.length > 0 && hardCandOnly.length === 0 && onlyMarketingDifferences &&
     hardTargetWords.every((word) => cWords.has(stem(word)) || cNorm.includes(` ${word} `)) &&
     [...attrKeys].every((key) => !PRIMARY_ATTRS.has(key) ||
-      (t.attrs[key]?.length === 1 && c.attrs[key]?.length === 1 && t.attrs[key][0] === c.attrs[key][0]));
+      (targetAttrs[key]?.length === 1 && candidateAttrs[key]?.length === 1 && targetAttrs[key][0] === candidateAttrs[key][0]));
+
+  const contractionSupport = supportedContraction && !primaryUnverified && !primaryExtra &&
+    (classMatch === "match" || attrMatches > 0 || (!t.words.length && !c.words.length) || t.words.some((word) => c.words.includes(word)));
 
   // ───── ترکیب نهایی
   const reviewCap = Math.min(opt.approveAbovePct - 1, Math.max(opt.rejectBelowPct + 5, opt.approveAbovePct - 6));
@@ -771,6 +836,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     if (F.approveNeedsId && !positiveId) score = Math.min(score, reviewCap);
   }
   score = Math.max(0, Math.min(100, score));
+  if (seriesMismatch) score = Math.min(15, score);
   const verdict = vetoes.length ? "reject" : classifyThreeZoneScore(score, opt.rejectBelowPct, opt.approveAbovePct);
   if (verdict === "reject" && !rejectReason) {
     rejectReason = `امتیاز تطابق (${score}%) زیر خط قرمز رد ناظر (${opt.rejectBelowPct}%) است`;
@@ -798,9 +864,10 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     blockers,
     vetoes: vetoes.map((v) => v.reason),
     identityVeto,
-    supportsSubqApproval: !hasIdentityBlocker && !vetoes.length && !identityVeto && (idByCode || codelessIdentitySupport),
+    supportsSubqApproval: !hasIdentityBlocker && !vetoes.length && !identityVeto && (idByCode || codelessIdentitySupport || contractionSupport),
     hasConflict: vetoes.length > 0 || structuralConflicts.length > 0 || familyContentConflict || familyCmp.familyMismatch ||
       Boolean(c.evidenceConflicts?.length) || codeRel === "ext_seg" || codeRel === "ext_chars" || codeRel === "sibling",
+    seriesMismatch,
     familyConflict: familyCmp.familyMismatch,
     unexplainedFamily: [...familyCmp.unexplainedCandFamily, ...familyCmp.unexplainedTargetFamily],
     scoreComponents,

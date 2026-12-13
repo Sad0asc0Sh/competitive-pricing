@@ -147,7 +147,10 @@ test('bootstrap attempts stale lock cleanup once and tolerates a DB error during
   const dbModule = loadTsModule('src/db/index.ts')
   const bootstrap = loadTsModule('src/lib/services/bootstrap.ts')
   const previous = dbModule.db
-  const execute = t.mock.fn(async () => { throw new Error('cleanup unavailable') })
+  const execute = t.mock.fn(async (statement) => {
+    if (/ALTER TABLE products ADD COLUMN IF NOT EXISTS identity_memory jsonb/.test(dialect.sqlToQuery(statement).sql)) return {}
+    throw new Error('cleanup unavailable')
+  })
   dbModule.db = { execute, select: () => ({ from: () => ({ limit: async () => [{ id: 1 }] }) }) }
   t.mock.method(console, 'warn', () => {})
   bootstrap.resetBootstrapCache()
@@ -157,8 +160,9 @@ test('bootstrap attempts stale lock cleanup once and tolerates a DB error during
   })
   await Promise.all([bootstrap.ensureDefaults(), bootstrap.ensureDefaults()])
   await bootstrap.ensureDefaults()
-  assert.equal(execute.mock.callCount(), 1)
-  assert.match(dialect.sqlToQuery(execute.mock.calls[0].arguments[0]).sql, /update products set locked_until = null/)
+  assert.equal(execute.mock.callCount(), 2)
+  assert.match(dialect.sqlToQuery(execute.mock.calls[0].arguments[0]).sql, /ALTER TABLE products ADD COLUMN IF NOT EXISTS identity_memory jsonb/)
+  assert.match(dialect.sqlToQuery(execute.mock.calls[1].arguments[0]).sql, /update products set locked_until = null/)
 })
 
 test('API and scheduled scans respect DB locks, and manual retries respect another session', async (t) => {

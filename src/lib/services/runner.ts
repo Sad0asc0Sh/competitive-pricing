@@ -64,6 +64,7 @@ export interface RunOptions {
   manualSupplierQuotes?: SupplierQuote[];
   /** حالت اکتشاف ترب: interactive (پاسخ سریع) یا extended (تکمیل پوشش) */
   discoveryMode?: "interactive" | "extended";
+  forceDeepDiscovery?: boolean;
 }
 
 export interface RunSummary {
@@ -556,6 +557,7 @@ export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
           isSimulated,
           profileIdOverride: opts.profileId,
           discoveryMode: opts.discoveryMode,
+          forceDeepDiscovery: opts.forceDeepDiscovery,
         });
         outcomes.push(outcome);
         summary.decisionIds.push(outcome.id);
@@ -803,6 +805,7 @@ async function priceOneProduct(
     isSimulated?: boolean;
     profileIdOverride?: number;
     discoveryMode?: "interactive" | "extended";
+    forceDeepDiscovery?: boolean;
   },
 ): Promise<ProcessOutcome> {
   const manualOffers = opts?.manualOffers;
@@ -821,7 +824,7 @@ async function priceOneProduct(
     );
   }
 
-  const { config } = await getProfileConfig(opts?.profileIdOverride ?? product.profileId);
+  const { config, id: profileId, name: profileName } = await getProfileConfig(opts?.profileIdOverride ?? product.profileId);
   const supplierQuotes = manualSupplierQuotes ?? product.supplierQuotes ?? [];
   const supervisor = config.supervisor;
   const rejectBelowPct = supervisor.gates?.identity_match?.rejectBelowPct ?? supervisor.rejectBelowPct ?? 45;
@@ -866,6 +869,8 @@ async function priceOneProduct(
       torobPrk: product.torobPrk,
       knownPrks: graphHints.knownPrks,
       knownPrkHints: graphHints.knownPrkHints,
+      identityMemory: multiPrkGraphEnabled ? product.identityMemory : null,
+      forceDeepDiscovery: opts?.forceDeepDiscovery,
       torobDetailsUrl: product.torobDetailsUrl,
       torobLinkConfirmation: product.torobLinkConfirmation,
       costPrice: product.costPrice,
@@ -873,6 +878,7 @@ async function priceOneProduct(
       supplierQuotes,
       currentFinalPrice: product.currentFinalPrice,
       matchConfig: {
+        isSimulated,
         rejectBelowPct,
         approveAbovePct,
         minSellerCount: config.filters.minSellerCount,
@@ -904,6 +910,10 @@ async function priceOneProduct(
 
   await persistDiscoveryGraphAndCatalog({
     productId: product.id,
+    productName: product.name,
+    sku: product.sku,
+    knownPrkHints: graphHints.knownPrkHints,
+    identityMemory: product.identityMemory,
     source,
     multiPrkGraphEnabled,
     hybridIndexEnabled,
@@ -928,6 +938,20 @@ async function priceOneProduct(
     discountContext,
   };
   const result = runPricingPipeline(source, pricingContext);
+  if (source.torob && result.torobInquiry) {
+    const { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks,
+      newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks } = source.torob;
+    const diagnostics = { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks,
+      newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks };
+    Object.assign(result.torobInquiry, diagnostics);
+    for (const step of result.steps) {
+      if (step.step === "torob_inquiry") step.data = { ...step.data, ...diagnostics };
+      if (step.step === "subq_identity_review") {
+        step.message += ` · پروفایل ${profileName} (#${profileId}) · ${supervisor.mode}`;
+        step.data = { ...step.data, profileId, profileName, supervisor: { mode: supervisor.mode } };
+      }
+    }
+  }
   const subqBatchIdentity = source.torob?.subqBatchIdentity;
   if (subqBatchIdentity) {
     const { evaluatedCount, status: apiStatus, latencyMs } = subqBatchIdentity;

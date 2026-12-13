@@ -1,3 +1,4 @@
+import type { ProductIdentityMemory } from "@/lib/pricing/types";
 import { classifyDescriptorToken, type DescriptorPolicyConfig } from "@/lib/pricing/match/descriptors";
 import { brandDisplayAliases, CONTROL_PRODUCT_ALIASES, isAccessoryClass, SHUTTER_MOTOR_ALIASES } from "@/lib/pricing/match/lexicon";
 import { isAliasPrefix, parseTitle, type AttrValue, type ParsedCode, type ParsedTitle } from "@/lib/pricing/match/parse";
@@ -217,7 +218,7 @@ function hasSearchEvidence(title: ParsedTitle): boolean {
     !isLowSignalQualifier(word, title.head?.cls) && classifyDescriptorToken(word, title.head?.cls).group !== "marketing");
 }
 
-export function buildSearchQueryPlan(productName: string, sku?: string | null): PlannedSearchQuery[] {
+export function buildSearchQueryPlan(productName: string, sku?: string | null, verifiedAliases: ProductIdentityMemory["verifiedAliases"] = []): PlannedSearchQuery[] {
   const profile = decomposeTargetProduct(productName, sku);
   const plan: PlannedSearchQuery[] = [];
   const seenExact = new Set<string>();
@@ -245,6 +246,10 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null): 
   const rawCode = searchCodes.sort((a, b) => b.canon.length - a.canon.length)[0];
 
   add(coreName || productName, "exact", "fast", 100, true);
+  for (const { value, kind } of verifiedAliases) {
+    const query = kind === "commercial_name" ? [...headTokens, brandFa ?? brandEn, value].filter(Boolean).join(" ") : value;
+    add(query, kind === "model_code" ? "model_code" : "alternative_wording", "expand", 96);
+  }
 
   const aliases = profile.productClass ? CONTROL_PRODUCT_ALIASES[profile.productClass] : undefined;
   if (aliases) {
@@ -291,6 +296,8 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null): 
       if (brandFa) add(`${brandFa} ${original}`, "alternative_wording", "expand", 78);
       if (headTokens.length) add([...headTokens, brandFa ?? brandEn, original].filter(Boolean).join(" "), "alternative_wording", "expand", 75);
     }
+    const stem = rawCode.segs.length === 1 && /^([A-Z]+\d+)[A-Z]{1,3}$/.exec(rawCode.canon)?.[1];
+    if (stem && stem.length >= 3) add(stem, "broad_fallback", "expand", 72);
     if (rawCodeFromTitle) return plan;
   }
 
@@ -338,6 +345,7 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null): 
         (w) => w !== styleToken && !isLowSignalQualifier(w, "acc:remote") &&
           !marketingWords.includes(w) && !colorWords.includes(w) && !softStyleWords.includes(w),
       );
+      if (parsed.attrs.encoding?.includes("learning") && !functionalDescriptors.includes("لرن")) functionalDescriptors.unshift("لرن");
       const primaryDesc = functionalDescriptors[0] ?? colorWords[0] ?? softStyleWords[0] ?? words[0];
       const secondaryDesc = functionalDescriptors[1] ?? (functionalDescriptors[0] ? colorWords[0] ?? softStyleWords[0] : colorWords[1] ?? softStyleWords[1]);
       const pairedDesc = functionalDescriptors.slice(0, 2).join(" ");
@@ -466,8 +474,8 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null): 
   return plan;
 }
 
-export function buildSearchQueries(productName: string, sku?: string | null): string[] {
-  const plan = buildSearchQueryPlan(productName, sku);
+export function buildSearchQueries(productName: string, sku?: string | null, verifiedAliases?: ProductIdentityMemory["verifiedAliases"]): string[] {
+  const plan = buildSearchQueryPlan(productName, sku, verifiedAliases);
   const fast = plan.filter((item) => item.phase === "fast");
   const selected = fast.length >= 3 || plan.length <= 6 ? (fast.length ? fast : plan) : plan;
   return selected.slice(0, 6).map(({ query }) => query);

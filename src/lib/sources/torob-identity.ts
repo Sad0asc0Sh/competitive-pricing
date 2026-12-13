@@ -4,7 +4,18 @@ import { conflictingPrimarySpec, relateCodes } from "@/lib/pricing/match/compare
 import { areKnownBrandSetsCompatible, CONTROL_PRODUCT_ALIASES, isAccessoryClass, PACK_WORDS, VARIANT_WORDS } from "@/lib/pricing/match/lexicon";
 import { parseIdentityTitle, parseTitle, type ParsedTitle } from "@/lib/pricing/match/parse";
 import { normalizeText } from "@/lib/pricing/match/text";
-import type { RawOffer, SellerIdentityAssessment, TorobDataOrigin, TorobOfferIdentity, TorobPanelIdentityEvidence } from "@/lib/pricing/types";
+import type { ProductIdentityMemory, RawOffer, SellerIdentityAssessment, TorobDataOrigin, TorobOfferIdentity, TorobPanelIdentityEvidence } from "@/lib/pricing/types";
+
+export function withinDays(value: Date | string | null | undefined, now: Date, days: number): boolean {
+  const age = value ? now.getTime() - new Date(value).getTime() : NaN;
+  return age >= 0 && age <= days * 86_400_000;
+}
+
+export function freshAliases(memory: ProductIdentityMemory | null | undefined, now: Date) {
+  if (!Array.isArray(memory?.verifiedAliases)) return [];
+  return memory.verifiedAliases.filter((alias) => alias && typeof alias.value === "string" && alias.sourcePrk &&
+    withinDays(alias.verifiedAt, now, 30));
+}
 
 const REMOTE_FIELDS = ["frequency", "buttons", "bluetooth", "ch"] as const;
 const REMOTE_LABELS = { frequency: "فرکانس", buttons: "تعداد دکمه", bluetooth: "بلوتوث", ch: "تعداد کانال" };
@@ -313,7 +324,17 @@ export function assessDiscoveryEligibility(
     !sharedDetails &&
     (result.rawScore ?? result.score) < 28,
   );
+  // An unbranded target can still have independent descriptor and technical evidence.
+  const strongAlignment = sharedBrand
+    ? matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0
+    : !brands(targetTitle).length && matchedTechnicalAttrs.length >= 2 && sharedDescriptors.length > 0;
+  const lowSignal = result.rejected && result.score <= 15 && !ambiguousPack &&
+    (targetCodes.length > 0
+      ? !opts?.fromSimilarOrKnown && brands(targetTitle).length > 0 && !sharedBrand && !cardCodes.length
+      : !strongAlignment);
   const eligible =
+    !result.seriesMismatch &&
+    !lowSignal &&
     !alienRejectedCodeOnCodeless &&
     !extremeLowSignalRejected &&
     (sameClass || missingHeadOnCard || !targetTitle.head) &&
@@ -360,13 +381,15 @@ export function localPanelIdentityEvidence(
   result: ScoredCandidateResult, eligibility: DiscoveryEligibility, hardVeto: string | undefined,
   verification: { complete: boolean; adminConfirmed?: boolean; issue?: string },
 ): TorobPanelIdentityEvidence {
+  // A low-signal rejection can be revisited. Only a proven contradiction is a hard veto.
+  const rejected = hardVeto ?? (eligibility.eligible ? undefined : eligibility.reason);
   const confirmed = verification.complete && !result.hasConflict &&
     (result.status === "MATCH_CONFIRMED" || verification.adminConfirmed);
   return {
     prk: result.candidate.prk,
-    status: hardVeto ? "rejected" : confirmed ? "confirmed" : "ambiguous",
+    status: rejected ? "rejected" : confirmed ? "confirmed" : "ambiguous",
     noul: null,
-    reason: hardVeto ?? (!verification.complete
+    reason: rejected ?? (!verification.complete
       ? verification.issue ?? "جزئیات کارت در محدودهٔ فعلی استعلام کامل نشد"
       : verification.adminConfirmed ? "ارتباط ثبت‌شده با تأیید مدیر و بدون تعارض مشخصات"
       : confirmed ? result.notes.find((note) => note === SELLER_EVIDENCE_NOTE) ?? "تطابق محلی عنوان و مشخصات احراز شد"
@@ -742,6 +765,8 @@ export function inspectSellerOffers(
       );
       const cardHasMaterialContradiction = Boolean(
         structuralCardHasConflict ||
+        cardResult.seriesMismatch ||
+        cardResult.codeRelation === "tail" ||
         cardTitleConflictTarget ||
         cardSpecsConflictTarget ||
         cardUnexpected ||

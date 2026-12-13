@@ -417,6 +417,7 @@ async function runPricing(opts = {}) {
                     isSimulated,
                     profileIdOverride: opts.profileId,
                     discoveryMode: opts.discoveryMode,
+                    forceDeepDiscovery: opts.forceDeepDiscovery,
                 });
                 outcomes.push(outcome);
                 summary.decisionIds.push(outcome.id);
@@ -644,7 +645,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
     if (!manualOffers?.length && !(0, registry_1.isAllowedSourceType)(product.sourceType)) {
         throw new Error(`منبع «${product.sourceType}» برای محصول ${product.sku} مجاز نیست؛ فقط منبع واقعی «ترب» پشتیبانی می‌شود. منبع محصول را از صفحه محصولات اصلاح کنید.`);
     }
-    const { config } = await (0, bootstrap_1.getProfileConfig)(opts?.profileIdOverride ?? product.profileId);
+    const { config, id: profileId, name: profileName } = await (0, bootstrap_1.getProfileConfig)(opts?.profileIdOverride ?? product.profileId);
     const supplierQuotes = manualSupplierQuotes ?? product.supplierQuotes ?? [];
     const supervisor = config.supervisor;
     const rejectBelowPct = supervisor.gates?.identity_match?.rejectBelowPct ?? supervisor.rejectBelowPct ?? 45;
@@ -679,6 +680,8 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
         torobPrk: product.torobPrk,
         knownPrks: graphHints.knownPrks,
         knownPrkHints: graphHints.knownPrkHints,
+        identityMemory: multiPrkGraphEnabled ? product.identityMemory : null,
+        forceDeepDiscovery: opts?.forceDeepDiscovery,
         torobDetailsUrl: product.torobDetailsUrl,
         torobLinkConfirmation: product.torobLinkConfirmation,
         costPrice: product.costPrice,
@@ -686,6 +689,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
         supplierQuotes,
         currentFinalPrice: product.currentFinalPrice,
         matchConfig: {
+            isSimulated,
             rejectBelowPct,
             approveAbovePct,
             minSellerCount: config.filters.minSellerCount,
@@ -713,6 +717,10 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
     }
     await (0, torob_index_1.persistDiscoveryGraphAndCatalog)({
         productId: product.id,
+        productName: product.name,
+        sku: product.sku,
+        knownPrkHints: graphHints.knownPrkHints,
+        identityMemory: product.identityMemory,
         source,
         multiPrkGraphEnabled,
         hybridIndexEnabled,
@@ -735,6 +743,20 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
         discountContext,
     };
     const result = (0, engine_1.runPricingPipeline)(source, pricingContext);
+    if (source.torob && result.torobInquiry) {
+        const { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks, newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks } = source.torob;
+        const diagnostics = { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks,
+            newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks };
+        Object.assign(result.torobInquiry, diagnostics);
+        for (const step of result.steps) {
+            if (step.step === "torob_inquiry")
+                step.data = { ...step.data, ...diagnostics };
+            if (step.step === "subq_identity_review") {
+                step.message += ` · پروفایل ${profileName} (#${profileId}) · ${supervisor.mode}`;
+                step.data = { ...step.data, profileId, profileName, supervisor: { mode: supervisor.mode } };
+            }
+        }
+    }
     const subqBatchIdentity = source.torob?.subqBatchIdentity;
     if (subqBatchIdentity) {
         const { evaluatedCount, status: apiStatus, latencyMs } = subqBatchIdentity;
