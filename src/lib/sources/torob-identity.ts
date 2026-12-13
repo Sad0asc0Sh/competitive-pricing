@@ -26,6 +26,26 @@ function brands(title: ParsedTitle): string[] {
   return [...title.brands, ...title.impliedBrands];
 }
 
+function identityOverlap(target: ParsedTitle, card: ParsedTitle) {
+  const targetCodes = target.codes.filter((c) => !c.inCompat);
+  const cardCodes = card.codes.filter((c) => !c.inCompat);
+  const sharedModel = targetCodes.some((tc) =>
+    cardCodes.some((cc) => ["equal", "alias", "tail", "ext_seg", "stem"].includes(relateCodes(tc, cc))),
+  );
+  const targetBrands = brands(target);
+  const cardBrands = brands(card);
+  const sharedBrand = Boolean(targetBrands.length && cardBrands.length && areKnownBrandSetsCompatible(cardBrands, targetBrands));
+  const matchedTechnicalAttrs: string[] = [];
+  for (const [key, values] of Object.entries(target.attrs)) {
+    if (!values?.length) continue;
+    const hit = card.attrs[key]?.find((v) => values.includes(v));
+    if (hit !== undefined) matchedTechnicalAttrs.push(`${key}:${hit}`);
+  }
+  const brandedOrCoded = targetBrands.length > 0 || targetCodes.length > 0;
+  const hasIdentityMatch = sharedBrand || sharedModel || matchedTechnicalAttrs.length > 0;
+  return { targetCodes, cardCodes, sharedModel, sharedBrand, matchedTechnicalAttrs, brandedOrCoded, hasIdentityMatch };
+}
+
 export function conflictingEvidence(a: ParsedTitle, b: ParsedTitle): string | undefined {
   if (a.head && b.head && a.head.cls !== b.head.cls) return "نوع کالا با شواهد محصول یکسان نیست";
   if (!areKnownBrandSetsCompatible(brands(a), brands(b))) return "برند با شواهد محصول متناقض است";
@@ -216,11 +236,8 @@ export function assessDiscoveryEligibility(
     hardContradictions.push(`تعداد پک متفاوت (${targetTitle.pack.qty} ≠ ${card.pack.qty})`);
   }
 
-  const targetCodes = targetTitle.codes.filter((c) => !c.inCompat);
-  const cardCodes = card.codes.filter((c) => !c.inCompat);
-  const sharedModel = targetCodes.some((tc) =>
-    cardCodes.some((cc) => ["equal", "alias", "tail", "ext_seg", "stem"].includes(relateCodes(tc, cc))),
-  );
+  const { targetCodes, cardCodes, sharedModel, sharedBrand, matchedTechnicalAttrs, brandedOrCoded, hasIdentityMatch } =
+    identityOverlap(targetTitle, card);
   if (targetCodes.length > 0 && cardCodes.length > 0) {
     if (!sharedModel) hardContradictions.push("کد مدل فنی غیرمرتبط");
   } else if (!targetCodes.length && cardCodes.length > 0 && (card.pack || ambiguousPack)) {
@@ -258,15 +275,6 @@ export function assessDiscoveryEligibility(
         ? "PARENT_AMBIGUOUS"
         : "PARENT_COMPATIBLE";
 
-  const sharedBrand = Boolean(
-    brands(card).length && brands(targetTitle).length && areKnownBrandSetsCompatible(brands(card), brands(targetTitle)),
-  );
-  const matchedTechnicalAttrs: string[] = [];
-  for (const [key, values] of Object.entries(targetTitle.attrs)) {
-    if (!values?.length) continue;
-    const hit = card.attrs[key]?.find((v) => values.includes(v));
-    if (hit !== undefined) matchedTechnicalAttrs.push(`${key}:${hit}`);
-  }
   const sharedDescriptors = [
     ...descCmp.matchedColors.map((w) => `color:${w}`),
     ...card.words.filter((w) => targetTitle.words.includes(w) && !descCmp.matchedColors.includes(w)),
@@ -303,11 +311,12 @@ export function assessDiscoveryEligibility(
     descCmp.unmatchedCandHard.length === 0 &&
     (card.words.length <= 1 || matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0 || sharedBrand),
   );
+  const allowOriginOverlap = opts?.fromSimilarOrKnown && (!brandedOrCoded || !result.rejected || hasIdentityMatch);
   const hasOverlap =
     sharedDetails ||
     brandAnchor ||
     genericClassOnlyCard ||
-    Boolean(opts?.fromSimilarOrKnown && !controlProduct && sameClass);
+    Boolean(allowOriginOverlap && !controlProduct && sameClass);
 
   const alienRejectedCodeOnCodeless = Boolean(
     !opts?.fromSimilarOrKnown &&
@@ -317,21 +326,18 @@ export function assessDiscoveryEligibility(
     result.rejected,
   );
   const extremeLowSignalRejected = Boolean(
-    !opts?.fromSimilarOrKnown &&
+    !allowOriginOverlap &&
     result.rejected &&
     !ambiguousPack &&
+    !result.supportsSubqApproval &&
     !brandAnchor &&
     !sharedDetails &&
     (result.rawScore ?? result.score) < 28,
   );
-  // An unbranded target can still have independent descriptor and technical evidence.
-  const strongAlignment = sharedBrand
-    ? matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0
-    : !brands(targetTitle).length && matchedTechnicalAttrs.length >= 2 && sharedDescriptors.length > 0;
-  const lowSignal = result.rejected && result.score <= 15 && !ambiguousPack &&
-    (targetCodes.length > 0
-      ? !opts?.fromSimilarOrKnown && brands(targetTitle).length > 0 && !sharedBrand && !cardCodes.length
-      : !strongAlignment);
+  const lowSignal = result.rejected && !ambiguousPack && !result.supportsSubqApproval &&
+    (brandedOrCoded
+      ? matchedTechnicalAttrs.length === 0 && (result.score <= 15 || (!hasIdentityMatch && result.score <= 25))
+      : result.score <= 15 && !(matchedTechnicalAttrs.length >= 2 && sharedDescriptors.length > 0));
   const eligible =
     !result.seriesMismatch &&
     !lowSignal &&
@@ -791,7 +797,11 @@ export function inspectSellerOffers(
       result = reviewCard({ ...evidence.result, candidate }, target, "تعداد دکمه و تعداد اقلام بسته با شواهد موجود به‌طور مستقل احراز نشد");
     } else if (cardResult.rejected) {
       const anyReviewSeller = assessments.some(({ offer }) => offer.torobIdentity.status === "REVIEW_REQUIRED");
-      if (anyReviewSeller && !cardTitleConflictTarget && !cardSpecsConflictTarget && !cardUnexpected) {
+      const overlap = cardResult.parsed && identityOverlap(targetTitle, cardResult.parsed);
+      const plausible = (overlap && (!overlap.brandedOrCoded || overlap.hasIdentityMatch)) ||
+        assessments.some(({ offer }) => offer.torobIdentity.status === "MATCH_CONFIRMED");
+      if (anyReviewSeller && cardResult.score > 20 && plausible &&
+          !cardTitleConflictTarget && !cardSpecsConflictTarget && !cardUnexpected) {
         result = reviewCard(cardResult, target, "عنوان کارت و شواهد فروشنده برای احراز قطعی هویت کافی نیست");
       }
     }

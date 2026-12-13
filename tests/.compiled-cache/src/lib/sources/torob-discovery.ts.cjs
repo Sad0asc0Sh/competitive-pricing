@@ -147,6 +147,13 @@ function inspectDetails(target, targetTitle, card, read, confirmation, observati
     const { sellerCorroborated, sellerAssessments, offers, ambiguousPack, sellerMatches, subqCorroboratableOffers } = inspection;
     let result = inspection.result;
     const gateEligibility = (0, torob_identity_1.assessDiscoveryEligibility)(target, targetTitle, result);
+    // A complete seller review already considered corroboration. Discovery eligibility alone cannot reverse its rejection.
+    if (gateEligibility.eligible && result.rejected && extraction === "extracted" &&
+        sellerAssessments.some(({ status }) => status === "REVIEW_REQUIRED")) {
+        gateEligibility.eligible = false;
+        gateEligibility.probe = false;
+        gateEligibility.reason = result.rejectReason ?? "شواهد هویتی کارت برای بازبینی کافی نیست";
+    }
     const rejection = hardVeto ?? (gateEligibility.eligible ? undefined : gateEligibility.reason);
     if (rejection) {
         result = { ...cardResult, status: "IDENTITY_MISMATCH", verdict: "reject", rejected: true, needsReview: false,
@@ -406,12 +413,11 @@ function isHighAlignmentReviewCandidate(target, result, elig, meta) {
     return (plausiblePrice || meta?.retrievalOrigin === "similar_products") &&
         (elig.sharedDescriptors.length > 0 || (elig.matchedTechnicalAttrs.length > 0 && elig.sharedBrand) || elig.matchedTechnicalAttrs.length >= 2);
 }
-function scoreInspectionPriority(target, targetTitle, result, meta, codeless, knownPrkSet, knownPrkHints) {
-    const fromSimilarOrKnown = knownPrkSet.has(result.candidate.prk) ||
+function scoreInspectionPriority(target, targetTitle, result, meta, codeless, known, hint, confirmedHint) {
+    const fromSimilarOrKnown = known ||
         meta?.retrievalOrigin === "similar_products" ||
         meta?.retrievalOrigin === "known_prk" ||
         meta?.retrievalOrigin === "hybrid_index";
-    const hint = knownPrkHints?.get(result.candidate.prk);
     const resultForEligibility = meta && result.titleState !== "present" && (hint?.title || hint?.titleEn)
         ? (0, matcher_1.evaluateTorobCandidate)(target, { ...result.candidate, titleFa: hint.title ?? "", titleEn: hint.titleEn, specs: hint.specs })
         : result;
@@ -421,12 +427,14 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         ? { ...assessed, eligible: false, probe: false, hardContradictions: [veto], reason: veto }
         : assessed;
     if (!eligibility.eligible) {
-        return { priority: -100, probe: false, highAlignment: false, eligibility };
+        return { priority: -100, probe: false, highAlignment: false, eligibility, preferKnown: false };
     }
+    const preferKnown = known && (confirmedHint || (!resultForEligibility.rejected &&
+        (resultForEligibility.score >= 40 || resultForEligibility.supportsSubqApproval === true)));
     const probe = eligibility.probe || (codeless && result.rejected && result.score > 15);
     const highAlignment = isHighAlignmentReviewCandidate(target, result, eligibility, meta);
     let score = 0;
-    if (knownPrkSet.has(result.candidate.prk)) {
+    if (known && confirmedHint) {
         if (hint && hint.identityStatus === "MATCH_CONFIRMED" && (hint.externalCompetitorCount ?? 0) >= 2) {
             score += 150;
         }
@@ -437,8 +445,8 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
             score += 120;
         }
     }
-    if (meta?.retrievalOrigin === "similar_products")
-        score += 22;
+    if (result.supportsSubqApproval && !result.rejected)
+        score += 20;
     if (result.status === "MATCH_CONFIRMED")
         score += 100;
     else if (result.titleState !== "present")
@@ -489,7 +497,7 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
     const distinctQueries = meta?.observations.length ?? 0;
     score += Math.min(9, distinctQueries * 3);
     score += Math.min(6, Math.log2((result.candidate.sellerCount ?? 1) + 1) * 2);
-    return { priority: score, probe, highAlignment, eligibility };
+    return { priority: score, probe, highAlignment, eligibility, preferKnown };
 }
 function titleBucketKey(card) {
     const title = (0, text_1.normalizeText)(`${card.titleFa ?? ""} ${card.titleEn ?? ""}`);
@@ -710,12 +718,18 @@ async function resolveTorobSource(options) {
     const inspectionRanks = new Map();
     let ranked = [];
     let aiIdentityCheck = null;
+    const isAdminConfirmed = (prk) => (options.confirmation?.origin === "admin_review" && options.confirmation.prk === prk) ||
+        knownPrkHints.get(prk)?.adminConfirmed === true;
+    const rankForInspection = (result) => {
+        const { prk } = result.candidate;
+        return scoreInspectionPriority(target, targetTitle, result, candidates.get(prk), codeless, knownPrkSet.has(prk), knownPrkHints.get(prk), confirmedPrks.has(prk) || isAdminConfirmed(prk));
+    };
     const canInspect = (card) => {
         const known = inspectionRanks.get(card.prk);
         if (known)
             return known.eligibility.eligible;
         const result = (0, matcher_1.evaluateTorobCandidate)(target, card);
-        const rank = scoreInspectionPriority(target, targetTitle, result, candidates.get(card.prk), codeless, knownPrkSet, knownPrkHints);
+        const rank = rankForInspection(result);
         inspectionRanks.set(card.prk, rank);
         return rank.eligibility.eligible;
     };
@@ -1080,7 +1094,7 @@ async function resolveTorobSource(options) {
             if (!existing) {
                 newPrks++;
                 const scored = (0, matcher_1.evaluateTorobCandidate)(target, merged);
-                const p = scoreInspectionPriority(target, targetTitle, scored, metaEntry, codeless, knownPrkSet, knownPrkHints);
+                const p = rankForInspection(scored);
                 if (p.highAlignment || p.probe || (p.eligibility.eligible && provenance?.retrievalOrigin === "similar_products")) {
                     newPromising++;
                 }
@@ -1201,7 +1215,7 @@ async function resolveTorobSource(options) {
         ranked = outcome.allRanked;
         explanation = outcome.explanation;
         for (const r of ranked) {
-            const p = scoreInspectionPriority(target, targetTitle, r, candidates.get(r.candidate.prk), codeless, knownPrkSet, knownPrkHints);
+            const p = rankForInspection(r);
             inspectionRanks.set(r.candidate.prk, p);
         }
         return outcome;
@@ -1468,12 +1482,7 @@ async function resolveTorobSource(options) {
         if (searchFailure)
             return searchFailure;
     }
-    const isDirectOrAdminConfirmed = (prk) => {
-        const hint = knownPrkHints.get(prk);
-        return prk === options.prk ||
-            (options.confirmation?.origin === "admin_review" && options.confirmation.prk === prk) ||
-            (hint != null && "adminConfirmed" in hint && hint.adminConfirmed === true);
-    };
+    const isDirectOrAdminConfirmed = (prk) => prk === options.prk || isAdminConfirmed(prk);
     const blockedByKnownPrkHint = (prk) => {
         if (!rejectedHints.has(prk) || isDirectOrAdminConfirmed(prk))
             return false;
@@ -1496,7 +1505,7 @@ async function resolveTorobSource(options) {
         skippedRejectedPrks.add(prk);
         return true;
     };
-    const buildInspectionOrder = (detailCapOverride) => {
+    const buildInspectionOrder = ({ detailCap = budgets.maxDetails, similarOnly = false } = {}) => {
         if (directLookup && options.prk && !inspectedPrks.has(options.prk)) {
             return {
                 cards: [{ prk: options.prk, titleFa: "", detailsUrl: options.detailsUrl },
@@ -1507,12 +1516,15 @@ async function resolveTorobSource(options) {
         if (fast || directLookup) {
             const cards = ranked.filter(({ candidate }) => !knownPrkSet.has(candidate.prk) && !inspectedPrks.has(candidate.prk) &&
                 inspectionRanks.get(candidate.prk)?.eligibility.eligible)
+                .sort((a, b) => inspectionRanks.get(b.candidate.prk).priority - inspectionRanks.get(a.candidate.prk).priority)
                 .slice(0, 2).map((result) => result.candidate);
             return { cards, hasHighPriorityLeft: () => true };
         }
         const scored = ranked
             .flatMap((result) => {
             const { prk } = result.candidate;
+            if (similarOnly && !candidates.get(prk)?.similarSeedPrk)
+                return [];
             if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
                 return [];
             const rank = inspectionRanks.get(prk);
@@ -1547,16 +1559,15 @@ async function resolveTorobSource(options) {
         }
         // انصاف بازرسی: بلوک‌های «شناخته‌شده» و «تأییدشده» در کل اجرا (نه فقط این shortlist) حداکثر نصف
         // سهمیهٔ جزئیات را می‌گیرند تا کارت‌های تازهٔ کشف‌شده (تک‌فروشنده/عنوان متفاوت) گرسنه نشوند.
-        const capBase = detailCapOverride ?? budgets.maxDetails;
-        const preferenceSlotCap = Math.max(1, Math.ceil(capBase / 2));
+        const preferenceSlotCap = Math.max(1, Math.ceil(detailCap / 2));
         const knownAlreadyInspected = [...inspectedPrks].filter((prk) => knownPrkSet.has(prk)).length;
         const confirmedAlreadyInspected = inspected.filter((i) => i.result.status === "MATCH_CONFIRMED").length;
-        // 1. Known PRKs (cached hints) first — bounded so fresh discoveries keep inspection capacity.
+        // 1. Give credible hints bounded preference, but account for stale rejections even once the quota fills.
         let knownAdded = 0;
         for (const prk of knownPrkSet) {
-            if (knownAlreadyInspected + knownAdded >= preferenceSlotCap)
-                break;
-            if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
+            if (similarOnly && !candidates.get(prk)?.similarSeedPrk)
+                continue;
+            if (picked.has(prk) || inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
                 continue;
             const current = candidates.get(prk)?.card;
             const hint = knownPrkHints.get(prk);
@@ -1564,7 +1575,14 @@ async function resolveTorobSource(options) {
             if (!current && !(0, text_1.normalizeText)(hintTitle) && !(0, text_1.normalizeText)(hint?.titleEn) && !isDirectOrAdminConfirmed(prk))
                 continue;
             const known = current ?? { prk, titleFa: hintTitle, titleEn: hint?.titleEn, specs: hint?.specs };
-            if (canInspect(known) && addCard(known, false))
+            if (!canInspect(known)) {
+                if (!isDirectOrAdminConfirmed(prk))
+                    skippedRejectedPrks.add(prk);
+                continue;
+            }
+            skippedRejectedPrks.delete(prk);
+            if (knownAlreadyInspected + knownAdded < preferenceSlotCap && inspectionRanks.get(prk)?.preferKnown &&
+                addCard(known, false))
                 knownAdded++;
         }
         // 2. Top MATCH_CONFIRMED candidates (never starved, but sharing the quota fairly).
@@ -1606,29 +1624,20 @@ async function resolveTorobSource(options) {
         // 6. Overflow pass only if space remains after diverse pass.
         for (const item of scored)
             addCard(item.result.candidate, false);
-        const highPriorityPrks = new Set(scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || knownPrkSet.has(s.result.candidate.prk))
+        const highPriorityPrks = new Set(scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || s.preferKnown)
             .map((s) => s.result.candidate.prk));
-        const effectiveCap = detailCapOverride ?? budgets.maxDetails;
         return {
-            cards: shortlist.slice(0, Math.max(0, effectiveCap - inspected.length)),
+            cards: shortlist.slice(0, Math.max(0, detailCap - inspected.length)),
             hasHighPriorityLeft: (doneSet) => [...highPriorityPrks].some((prk) => !doneSet.has(prk)),
         };
     };
-    const eligibleInSearch = ranked.filter(({ candidate: { prk } }) => !blockedByKnownPrkHint(prk) && inspectionRanks.get(prk)?.eligibility.eligible);
-    const confirmedSearchCount = eligibleInSearch.filter((r) => r.status === "MATCH_CONFIRMED").length;
-    const reserveDetailCount = (!fast && !directLookup && confirmed.length < budgets.maxDetails &&
-        options.similar &&
-        budgets.maxDetails >= 6 &&
-        budgets.maxSearchRequests > 0 &&
-        eligibleInSearch.length >= budgets.maxDetails &&
-        eligibleInSearch.some((r) => !r.rejected))
-        ? (budgets.maxDetails >= 8 && (confirmedSearchCount === 0 || (codeless && fastQueries.length <= 4 && confirmedSearchCount <= 1)) && eligibleInSearch.length > budgets.maxDetails ? 2 : 1)
-        : 0;
-    const reserveDetailSlotForSimilar = reserveDetailCount > 0;
+    const reserveDetailSlotForSimilar = !fast && !directLookup && options.similar != null && budgets.maxSearchRequests > 0 &&
+        budgets.maxDetails >= 6 && confirmed.length < budgets.maxDetails - 1;
+    const reserveDetailCount = reserveDetailSlotForSimilar ? (budgets.maxDetails >= 8 ? 2 : 1) : 0;
     const initialPlan = fast
         ? { cards: confirmed.map(({ prk }) => ({ prk, titleFa: "", detailsUrl: prk === (options.prk ?? options.cachedPrk) ? options.detailsUrl : null })),
             hasHighPriorityLeft: () => true }
-        : buildInspectionOrder(Math.max(confirmed.length, budgets.maxDetails - reserveDetailCount));
+        : buildInspectionOrder({ detailCap: Math.max(1, budgets.maxDetails - reserveDetailCount) });
     if (!initialPlan.cards.length) {
         if (extractionIssue)
             return fail("EXTRACTION_INCOMPLETE", "ساختار بعضی پاسخ‌ها یا شناسه‌های کارت ترب قابل استخراج نبود");
@@ -1875,7 +1884,8 @@ async function resolveTorobSource(options) {
                 break;
             const simGain = ingestSimilar(simDecoded, seedPrk);
             if (inspected.length < budgets.maxDetails && simDecoded.candidates.length) {
-                await inspectShortlist(buildInspectionOrder());
+                // Keep unused slots available to later seeds until the final backfill.
+                await inspectShortlist(buildInspectionOrder({ similarOnly: reserveDetailSlotForSimilar }));
             }
             if (mode !== "extended" && simGain.newPromising > 0 && searchRequestsUsed === budgets.maxSearchRequests - 1)
                 break;

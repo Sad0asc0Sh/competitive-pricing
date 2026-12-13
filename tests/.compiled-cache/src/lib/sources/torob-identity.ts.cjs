@@ -34,6 +34,25 @@ exports.SELLER_EVIDENCE_NOTE = "عنوان یا مشخصات مستقل فروش
 function brands(title) {
     return [...title.brands, ...title.impliedBrands];
 }
+function identityOverlap(target, card) {
+    const targetCodes = target.codes.filter((c) => !c.inCompat);
+    const cardCodes = card.codes.filter((c) => !c.inCompat);
+    const sharedModel = targetCodes.some((tc) => cardCodes.some((cc) => ["equal", "alias", "tail", "ext_seg", "stem"].includes((0, compare_1.relateCodes)(tc, cc))));
+    const targetBrands = brands(target);
+    const cardBrands = brands(card);
+    const sharedBrand = Boolean(targetBrands.length && cardBrands.length && (0, lexicon_1.areKnownBrandSetsCompatible)(cardBrands, targetBrands));
+    const matchedTechnicalAttrs = [];
+    for (const [key, values] of Object.entries(target.attrs)) {
+        if (!values?.length)
+            continue;
+        const hit = card.attrs[key]?.find((v) => values.includes(v));
+        if (hit !== undefined)
+            matchedTechnicalAttrs.push(`${key}:${hit}`);
+    }
+    const brandedOrCoded = targetBrands.length > 0 || targetCodes.length > 0;
+    const hasIdentityMatch = sharedBrand || sharedModel || matchedTechnicalAttrs.length > 0;
+    return { targetCodes, cardCodes, sharedModel, sharedBrand, matchedTechnicalAttrs, brandedOrCoded, hasIdentityMatch };
+}
 function conflictingEvidence(a, b) {
     if (a.head && b.head && a.head.cls !== b.head.cls)
         return "نوع کالا با شواهد محصول یکسان نیست";
@@ -200,9 +219,7 @@ function assessDiscoveryEligibility(target, targetTitle, result, opts) {
     else if (targetTitle.pack && card.pack && targetTitle.pack.qty != null && card.pack.qty != null && targetTitle.pack.qty !== card.pack.qty) {
         hardContradictions.push(`تعداد پک متفاوت (${targetTitle.pack.qty} ≠ ${card.pack.qty})`);
     }
-    const targetCodes = targetTitle.codes.filter((c) => !c.inCompat);
-    const cardCodes = card.codes.filter((c) => !c.inCompat);
-    const sharedModel = targetCodes.some((tc) => cardCodes.some((cc) => ["equal", "alias", "tail", "ext_seg", "stem"].includes((0, compare_1.relateCodes)(tc, cc))));
+    const { targetCodes, cardCodes, sharedModel, sharedBrand, matchedTechnicalAttrs, brandedOrCoded, hasIdentityMatch } = identityOverlap(targetTitle, card);
     if (targetCodes.length > 0 && cardCodes.length > 0) {
         if (!sharedModel)
             hardContradictions.push("کد مدل فنی غیرمرتبط");
@@ -232,15 +249,6 @@ function assessDiscoveryEligibility(target, targetTitle, result, opts) {
             : descCmp.hasSoftDescriptorDifference
                 ? "PARENT_AMBIGUOUS"
                 : "PARENT_COMPATIBLE";
-    const sharedBrand = Boolean(brands(card).length && brands(targetTitle).length && (0, lexicon_1.areKnownBrandSetsCompatible)(brands(card), brands(targetTitle)));
-    const matchedTechnicalAttrs = [];
-    for (const [key, values] of Object.entries(targetTitle.attrs)) {
-        if (!values?.length)
-            continue;
-        const hit = card.attrs[key]?.find((v) => values.includes(v));
-        if (hit !== undefined)
-            matchedTechnicalAttrs.push(`${key}:${hit}`);
-    }
     const sharedDescriptors = [
         ...descCmp.matchedColors.map((w) => `color:${w}`),
         ...card.words.filter((w) => targetTitle.words.includes(w) && !descCmp.matchedColors.includes(w)),
@@ -273,29 +281,27 @@ function assessDiscoveryEligibility(target, targetTitle, result, opts) {
         !cardCodes.length &&
         descCmp.unmatchedCandHard.length === 0 &&
         (card.words.length <= 1 || matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0 || sharedBrand));
+    const allowOriginOverlap = opts?.fromSimilarOrKnown && (!brandedOrCoded || !result.rejected || hasIdentityMatch);
     const hasOverlap = sharedDetails ||
         brandAnchor ||
         genericClassOnlyCard ||
-        Boolean(opts?.fromSimilarOrKnown && !controlProduct && sameClass);
+        Boolean(allowOriginOverlap && !controlProduct && sameClass);
     const alienRejectedCodeOnCodeless = Boolean(!opts?.fromSimilarOrKnown &&
         !targetCodes.length &&
         cardCodes.length > 0 &&
         !sharedBrand &&
         result.rejected);
-    const extremeLowSignalRejected = Boolean(!opts?.fromSimilarOrKnown &&
+    const extremeLowSignalRejected = Boolean(!allowOriginOverlap &&
         result.rejected &&
         !ambiguousPack &&
+        !result.supportsSubqApproval &&
         !brandAnchor &&
         !sharedDetails &&
         (result.rawScore ?? result.score) < 28);
-    // An unbranded target can still have independent descriptor and technical evidence.
-    const strongAlignment = sharedBrand
-        ? matchedTechnicalAttrs.length > 0 || sharedDescriptors.length > 0
-        : !brands(targetTitle).length && matchedTechnicalAttrs.length >= 2 && sharedDescriptors.length > 0;
-    const lowSignal = result.rejected && result.score <= 15 && !ambiguousPack &&
-        (targetCodes.length > 0
-            ? !opts?.fromSimilarOrKnown && brands(targetTitle).length > 0 && !sharedBrand && !cardCodes.length
-            : !strongAlignment);
+    const lowSignal = result.rejected && !ambiguousPack && !result.supportsSubqApproval &&
+        (brandedOrCoded
+            ? matchedTechnicalAttrs.length === 0 && (result.score <= 15 || (!hasIdentityMatch && result.score <= 25))
+            : result.score <= 15 && !(matchedTechnicalAttrs.length >= 2 && sharedDescriptors.length > 0));
     const eligible = !result.seriesMismatch &&
         !lowSignal &&
         !alienRejectedCodeOnCodeless &&
@@ -706,7 +712,11 @@ function inspectSellerOffers(target, targetTitle, cardResult, offers, context) {
         }
         else if (cardResult.rejected) {
             const anyReviewSeller = assessments.some(({ offer }) => offer.torobIdentity.status === "REVIEW_REQUIRED");
-            if (anyReviewSeller && !cardTitleConflictTarget && !cardSpecsConflictTarget && !cardUnexpected) {
+            const overlap = cardResult.parsed && identityOverlap(targetTitle, cardResult.parsed);
+            const plausible = (overlap && (!overlap.brandedOrCoded || overlap.hasIdentityMatch)) ||
+                assessments.some(({ offer }) => offer.torobIdentity.status === "MATCH_CONFIRMED");
+            if (anyReviewSeller && cardResult.score > 20 && plausible &&
+                !cardTitleConflictTarget && !cardSpecsConflictTarget && !cardUnexpected) {
                 result = reviewCard(cardResult, target, "عنوان کارت و شواهد فروشنده برای احراز قطعی هویت کافی نیست");
             }
         }
