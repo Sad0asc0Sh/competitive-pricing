@@ -42,7 +42,7 @@ async function safeJsonFetch(url, init) {
         };
     }
 }
-function RunButton({ productIds, cardRangeFrom, cardRangeTo, label = "اجرای استعلام", className = "btn-primary", onDone, }) {
+function RunButton({ productIds, forceDeepDiscovery, discoveryMode, cardRangeFrom, cardRangeTo, label = "اجرای استعلام", className = "btn-primary", onDone, }) {
     const router = (0, navigation_1.useRouter)();
     const toast = (0, ui_1.useToast)();
     const [pending, start] = (0, react_1.useTransition)();
@@ -56,7 +56,7 @@ function RunButton({ productIds, cardRangeFrom, cardRangeTo, label = "اجرای
                     const { ok, data } = await safeJsonFetch("/api/runs", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify(bodyPayload),
+                        body: JSON.stringify({ ...bodyPayload, forceDeepDiscovery, discoveryMode }),
                     });
                     if (ok) {
                         const runId = typeof data.runId === "number" ? data.runId : undefined;

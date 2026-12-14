@@ -23,7 +23,7 @@ const subq = { enabled: true, mode: 'hybrid_subq_and_local', apiKey: 'fixture-ke
   baseUrl: 'https://fixture.invalid/v1', model: 'subq-snap-preview', rejectBelowPct: 45, approveAbovePct: 80 }
 const match = (name, titleFa, verifiedAliases) => evaluate({ productName: name, verifiedAliases }, { prk: 'card', titleFa })
 const confirmed = (prk, title = productName) => ({ prk, title, identityStatus: 'MATCH_CONFIRMED', lastVerifiedAt: daysAgo(1) })
-const recent = { verifiedAliases: [], lastDeepDiscoveryAt: daysAgo(1), updatedAt: daysAgo(1) }
+const recent = { verifiedAliases: [], lastDeepDiscoveryAt: daysAgo(0.5), updatedAt: daysAgo(0.5) }
 
 test('consonant skeletons resolve bilingual series only with corroboration and never equate the three models', () => {
   for (const [fa, en, key] of [['لنکس', 'Lenex', 'lnks'], ['پرایم', 'Prime', 'prm'], ['یونیکس', 'Unix', 'nks'], ['سایلکس', 'Silex', 'slks']]) {
@@ -319,7 +319,7 @@ test('deep → fast → incremental → drift preserves market coverage, live pr
     assert.ok(!calls.details.includes('wrong'))
     if (report.discoveryPath === 'fast_known_prks') {
       assert.equal(calls.search, 0)
-      assert.deepEqual(calls.similar, ['seed'])
+      assert.deepEqual(calls.similar, identityMemory.lastCoverageStatus === 'SUFFICIENT' ? ['seed'] : ['seed', 'expanded'])
       assert.ok(overlap)
       assert.deepEqual(report.skippedRejectedPrks, ['wrong'])
     }
@@ -347,7 +347,7 @@ test('deep → fast → incremental → drift preserves market coverage, live pr
   assert.deepEqual(second.sellers.map((o) => o.shopId).sort(), first.sellers.map((o) => o.shopId).sort())
   assert.equal(second.sellers.find((o) => o.shopId === 'expanded-0').price, 620000)
   assert.equal(second.coverage.status, first.coverage.status)
-  assert.deepEqual([first.torobRequests, second.torobRequests], [6, 4])
+  assert.deepEqual([first.torobRequests, second.torobRequests], [6, 5])
   assert.deepEqual([first.calls.search, second.calls.search], [2, 0])
   assert.equal(identityMemory.verifiedAliases[0].verifiedAt, now.toISOString(), 'reuse does not renew aliases')
   t.diagnostic('Equal coverage, 2 panels and 5 sellers. ' + [first, second].map((r) =>
@@ -398,7 +398,7 @@ test('the confirmed set has priority over new PRKs with bounded parallelism and 
     }))
     assert.deepEqual(seeds, ['known-6'])
     assert.equal(peak, 2)
-    assert.equal(calls.length, Math.min(maxDetails, cards.length + 2))
+    assert.equal(calls.length, Math.min(maxDetails, cards.length + 3))
     assert.ok(calls.slice(0, 7).every((key) => key.startsWith('known-')))
     assert.equal(result.torob.missingConfirmedPrks.length, Math.max(0, 7 - maxDetails))
     assert.equal(result.torob.coverage.status, 'partial')
@@ -522,6 +522,454 @@ test('a limited search budget preserves one probe, including when a direct link 
     assert.equal(result.torob.coverage.yieldContinuationRequestsUsed, 0)
   }
 })
+
+test('Decision #530 replay keeps four stale low-score links out and finds a corroborated tail on the second seed', async (t) => {
+  const batches = subqMock(t)
+  const seeds = Array.from({ length: 4 }, (_, i) => panel('seed-' + i, productName))
+  const stale = Array.from({ length: 4 }, (_, i) => panel('noise-' + i, kind, 17))
+  const tail = panel('tail', expanded)
+  const conflicts = [panel('suffix', sibling), panel('series', expanded.replace('SG8', 'SG9'))]
+  const knownPrkHints = [
+    ...seeds.map(({ prk }) => ({ ...confirmed(prk), externalCompetitorCount: 1 })),
+    ...stale.map((card, i) => ({ ...reviewHint(card), confidence: (5 + i) / 100, lastVerifiedAt: daysAgo(45) })),
+  ]
+  const expected = [...seeds, tail].map((card) => card.offers[0].shopId)
+  for (const mode of ['hybrid_subq_and_local', 'local_instant_only']) {
+    const probes = []
+    const result = await resolveTorobSource(fixture([...seeds, ...stale, tail, ...conflicts], {
+      matchConfig: { subqIdentityConfig: { ...subq, mode } },
+      knownPrkHints, identityMemory: { ...recent, lastDeepDiscoveryAt: daysAgo(0.5), lastCoverageStatus: 'SPARSE' },
+      similar: async ({ prk }) => {
+        probes.push(prk)
+        const hits = prk === seeds[1].prk ? [tail, ...conflicts] : stale
+        return { data: { results: hits.map(row) } }
+      },
+    }))
+    const report = result.torob
+    const accepted = result.offers.filter((o) => o.torobIdentity.status === 'MATCH_CONFIRMED')
+    const good = accepted.filter((o) => expected.includes(o.shopId)).length
+    t.diagnostic(`#530 ${mode}: precision ${good}/${accepted.length}, recall ${good}/${expected.length}, ${probes.length} probes, ${report.subqCalls} SubQ`)
+    assert.equal(report.discoveryPath, 'fast_known_prks')
+    assert.equal(probes.length, 3)
+    assert.equal(new Set(probes).size, 3)
+    assert.equal(report.marketCoverageStatus, 'SPARSE')
+    assert.equal(report.similarProbesExecuted, 3)
+    assert.deepEqual([report.mcpSimilarAttempts, report.mcpSimilarFallbacks], [0, 0])
+    assert.deepEqual(report.newSimilarPrksFound, ['tail', 'suffix', 'series'])
+    assert.deepEqual(report.newSimilarPrksInspected, ['tail'])
+    assert.deepEqual(report.rejectedPanelPrks.slice().sort(), ['series', 'suffix'])
+    assert.equal(result.offers.length, 5)
+    assert.ok(result.offers.every((o) => expected.includes(o.shopId)))
+    assert.equal(good, mode === 'local_instant_only' ? 4 : 5)
+    assert.equal(report.uniqueConfirmedExternalSellers, good)
+    if (mode === 'local_instant_only') assert.deepEqual(report.reviewPanelPrks, ['tail'])
+  }
+  assert.deepEqual(batches, [[expanded]])
+})
+
+test('coverage deduplicates a shop across three PRKs and channels, excluding own, unusable and review rows', async () => {
+  const seeds = ['one', 'two', 'three'].map((prk) => panel(prk, productName, 6))
+  for (const card of seeds) {
+    const [shared, own, ad, out, unreliable, review] = card.offers
+    Object.assign(shared, { shopId: card.prk === 'three' ? undefined : 'same', shopName: 'Same Shop',
+      sellerType: card.prk === 'two' ? 'in_person' : 'online' })
+    own.shopId = 'our-shop'
+    ad.isAd = true
+    out.inStock = false
+    unreliable.priceUnreliable = true
+    review.listingTitle = null
+  }
+  const gray = panel('gray', expanded)
+  const result = await resolveTorobSource(fixture([...seeds, gray], {
+    matchConfig: { ownShopIds: ['our-shop'] },
+    identityMemory: recent,
+    knownPrkHints: seeds.map(({ prk }) => ({ ...confirmed(prk), externalCompetitorCount: 2 })),
+    similar: async () => ({ data: { products: [row(gray)] } }),
+  }))
+  const report = result.torob
+  assert.equal(report.similarProbesExecuted, 3)
+  assert.equal(report.selectedPanelPrks.length, 3)
+  assert.deepEqual(report.reviewPanelPrks, ['gray'])
+  assert.equal(report.uniqueConfirmedExternalSellers, 1)
+  assert.equal(report.coverage.uniqueConfirmedExternalSellers, 1)
+  assert.equal(report.marketCoverageStatus, 'SPARSE')
+  assert.ok(report.coverageReasons.length)
+  assert.ok(result.offers.some((o) => o.torobIdentity.status === 'REVIEW_REQUIRED'))
+  assert.ok(result.offers.some((o) => o.shopId === 'our-shop'))
+})
+
+test('forced discovery reads fresh search, similar and panel data even with a warm cache', async () => {
+  const cache = new TorobDiscoveryCache()
+  const cards = [panel('seed', productName, 4), panel('other', expanded)]
+  let searches = 0
+  let probes = 0
+  const details = []
+  const options = fixture(cards, {
+    cache, matchConfig: {},
+    search: async () => { searches++; return { data: { products: [row(cards[0])] } } },
+    details: async ({ prk }) => { details.push(prk); return { data: cards.find((c) => c.prk === prk) } },
+    similar: async () => { probes++; return { data: { products: [row(cards[1])] } } },
+  })
+  await resolveTorobSource(options)
+  const before = [searches, probes, details.length]
+  const forced = await resolveTorobSource({ ...options, forceDeepDiscovery: true, mode: 'extended' })
+  assert.ok(searches > before[0] && probes > before[1] && details.length > before[2])
+  assert.equal(forced.torob.discoveryPath, 'deep_discovery')
+  assert.deepEqual(forced.torob.newSimilarPrksInspected, ['other'])
+  assert.equal(forced.torob.coverage.mode, 'extended')
+})
+
+test('fast discovery counts a failed detail only as found and stops probing after a challenge', async () => {
+  const seeds = ['one', 'two', 'three'].map((prk) => panel(prk, productName))
+  const other = panel('missing', expanded)
+  const source = await resolveTorobSource(fixture(seeds, {
+    identityMemory: recent, knownPrkHints: seeds.map(({ prk }) => confirmed(prk)), matchConfig: {},
+    similar: async () => ({ data: { products: [row(other)] } }),
+  }))
+  assert.deepEqual(source.torob.newSimilarPrksFound, ['missing'])
+  assert.deepEqual(source.torob.newSimilarPrksInspected, [])
+  assert.equal(source.torob.marketCoverageStatus, 'UNKNOWN')
+  assert.equal(source.torob.uninspectedDueToBudgetCount, 0)
+  const restricted = await resolveTorobSource(fixture(seeds, {
+    identityMemory: recent, knownPrkHints: seeds.map(({ prk }) => confirmed(prk)),
+    similar: async () => ({ challenged: true }), priceTrend: async () => assert.fail('no more requests'),
+  }))
+  assert.equal(restricted.torob.similarProbesExecuted, 1)
+  assert.equal(restricted.torob.marketCoverageStatus, 'UNKNOWN')
+})
+
+test('8 of 8 reserves one slot only for strong similar evidence and preserves the deferred confirmed link', async () => {
+  const seeds = Array.from({ length: 8 }, (_, i) => panel('full-' + i, productName))
+  const tail = panel('strong', expanded)
+  const weak = panel('weak', unbranded)
+  const hints = seeds.map(({ prk }, i) => ({ ...confirmed(prk), isPrimary: i === 7, externalCompetitorCount: i === 6 ? 3 : 1 }))
+  for (const path of ['fast', 'deep', 'direct']) {
+    for (const strong of [true, false]) {
+      const calls = []
+      const deferred = 'full-5'
+      const source = await resolveTorobSource(fixture(seeds, {
+        matchConfig: {}, knownPrkHints: hints, budgets: { maxDetails: 8, maxSearchRequests: 12 },
+        identityMemory: path === 'fast' ? recent : null,
+        prk: path === 'direct' ? 'full-7' : undefined,
+        // An unverified search title must not overwrite a deferred link.
+        search: async () => ({ data: { results: [row(panel(deferred, sibling))] } }),
+        similar: async () => ({ data: { results: (strong ? [weak, tail] : [weak]).map(row) } }),
+        details: async ({ prk }) => {
+          calls.push(prk)
+          return { data: [...seeds, tail, weak].find((c) => c.prk === prk) }
+        },
+      }))
+      const r = source.torob
+      assert.equal(calls.length, 8, path)
+      assert.deepEqual(calls.slice(0, 2), ['full-7', 'full-6'])
+      assert.equal(calls.at(-1), strong ? tail.prk : deferred)
+      assert.deepEqual(r.newSimilarPrksInspected, strong ? [tail.prk] : [])
+      assert.deepEqual(r.missingConfirmedPrks, strong ? [deferred] : [])
+      assert.equal(r.uninspectedDueToBudgetCount, strong ? 2 : 1) // the weaker panel also remains
+      assert.equal(r.budgetExhaustedReason, 'details_requests')
+      assert.ok(!r.rejectedPanelPrks.includes(deferred))
+      assert.ok(!r.torobEvidence.some((ev) => ev.prk === deferred && ev.status === 'rejected'))
+      assert.ok(!r.discoveryDiagnostics.some((d) => d.prk === deferred && d.classification === 'CONFIRMED_INCOMPATIBLE'))
+      if (strong) {
+        assert.ok(!r.search.candidates.some((c) => c.prk === deferred && c.status === 'IDENTITY_MISMATCH'))
+        assert.ok(!buildLinkRecordsFromSource({ productId: 1, source, now }).some((link) => link.prk === deferred))
+      }
+    }
+  }
+})
+
+test('clean zero-gain discovery advances 24h → 72h → 168h, caps at five and verifies a small market', async () => {
+  const seed = panel('small', productName)
+  const hints = [{ ...confirmed(seed.prk), externalCompetitorCount: 1 }]
+  const run = (identityMemory, overrides) => resolveTorobSource(fixture([seed], {
+    knownPrkHints: hints, identityMemory, matchConfig: {}, similar: async () => ({ data: { products: [] } }), ...overrides,
+  }))
+  let memory = { ...recent, lastCoverageStatus: 'SPARSE' }
+  for (const [streak, hours] of [[0, 24], [1, 72], [2, 168]]) {
+    const before = await run({ ...memory, lastDeepDiscoveryAt: daysAgo((hours - 0.1) / 24) })
+    assert.equal(before.torob.discoveryPath, 'fast_known_prks')
+    assert.match(before.torob.discoveryPathReason, new RegExp(String(hours)))
+    assert.equal(nextIdentityMemory(memory, before, now, hints).consecutiveZeroGainDiscoveries, streak)
+    const due = await run({ ...memory, lastDeepDiscoveryAt: daysAgo(hours / 24) })
+    assert.equal(due.torob.discoveryPath, 'deep_discovery')
+    assert.equal(due.torob.marketCoverageStatus, streak ? 'SUFFICIENT' : 'SPARSE')
+    memory = nextIdentityMemory(memory, due, now, hints)
+    assert.equal(memory.consecutiveZeroGainDiscoveries, streak + 1)
+    assert.equal(memory.lastDeepDiscoveryAt, now.toISOString())
+    assert.equal(memory.lastCoverageStatus, due.torob.marketCoverageStatus)
+    assert.equal(memory.lastConfirmedExternalSellers, 1)
+    assert.ok(memory.identityFingerprint)
+  }
+  for (let i = 0; i < 4; i++) {
+    memory = nextIdentityMemory(memory, await run(memory, { forceDeepDiscovery: true }), now, hints)
+  }
+  assert.equal(memory.consecutiveZeroGainDiscoveries, 5)
+})
+
+test('stable fragmented coverage retains the earned seven-day interval and multiple fast seeds', async () => {
+  const cards = Array.from({ length: 4 }, (_, i) => panel('single-' + i, productName))
+  const hints = cards.map(({ prk }) => ({ ...confirmed(prk), externalCompetitorCount: 1 }))
+  const run = (identityMemory, forceDeepDiscovery) => resolveTorobSource(fixture(cards, {
+    knownPrkHints: hints, identityMemory, forceDeepDiscovery, matchConfig: {},
+    similar: async () => ({ data: { products: [] } }),
+  }))
+  let memory
+  for (let i = 0; i < 2; i++) {
+    memory = nextIdentityMemory(memory, await run(memory, true), now, hints)
+  }
+  assert.equal(memory.consecutiveZeroGainDiscoveries, 2)
+  assert.equal(memory.lastConfirmedExternalSellers, 4)
+  assert.equal(memory.lastCoverageStatus, 'SPARSE')
+  const { torob } = await run({ ...memory, lastDeepDiscoveryAt: daysAgo(4) }, false)
+  assert.equal(torob.discoveryPath, 'fast_known_prks')
+  assert.equal(torob.similarProbesExecuted, 3)
+})
+
+test('unreadable, challenged, incomplete, truncated and budget-limited discovery never earns a clean run', async () => {
+  const seed = panel('stable', productName, 4)
+  const hints = [{ ...confirmed(seed.prk), externalCompetitorCount: 4 }]
+  const memory = { ...recent, consecutiveZeroGainDiscoveries: 1, lastConfirmedExternalSellers: 4 }
+  for (const [name, overrides, status] of [
+    ['blocked', { search: async () => ({ blocked: true }) }, 'UNKNOWN'],
+    ['challenged', { similar: async () => ({ challenged: true }) }, 'UNKNOWN'],
+    ['offline', { details: async () => ({ unavailable: true }) }, 'UNKNOWN'],
+    ['search error', { search: async () => { throw new Error('offline') } }, 'UNKNOWN'],
+    ['unreadable', { search: async () => ({ data: {} }) }, 'UNKNOWN'],
+    ['empty', { details: async () => ({ data: panel(seed.prk, productName, 0) }) }, 'UNKNOWN'],
+    ['seller cut', { details: async () => ({ data: { ...seed, offersTruncated: true } }) }, 'SPARSE'],
+    ['search cut', { search: async () => ({ data: { products: [row(seed)], truncated: true } }) }, 'SPARSE'],
+    ['detail budget', { knownPrkHints: [...hints, confirmed('other')], budgets: { maxDetails: 1 } }, 'SPARSE'],
+  ]) {
+    const source = await resolveTorobSource(fixture([seed], { identityMemory: memory, knownPrkHints: hints,
+      matchConfig: {}, forceDeepDiscovery: true, ...overrides }))
+    const next = nextIdentityMemory(memory, source, now, overrides.knownPrkHints || hints)
+    assert.equal(source.torob.marketCoverageStatus, status, name)
+    assert.equal(next.lastCoverageStatus, status, name)
+    assert.ok(next.consecutiveZeroGainDiscoveries <= 1, name)
+    if (status === 'SPARSE') assert.equal(next.consecutiveZeroGainDiscoveries, 0, name)
+  }
+})
+
+test('fresh evidence overrides stored sufficiency on fast gains, seller loss, drift, stale hints and product edits', async () => {
+  const cards = [panel('main', productName, 4), panel('second', productName)]
+  const hints = cards.map((card) => ({ ...confirmed(card.prk), externalCompetitorCount: card.offers.length }))
+  const run = (overrides) => resolveTorobSource(fixture(cards, { matchConfig: {}, knownPrkHints: hints,
+    similar: async () => ({ data: { products: [] } }), ...overrides }))
+  const clean = await run()
+  const memory = { ...nextIdentityMemory(null, clean, now, hints), consecutiveZeroGainDiscoveries: 3, lastDeepDiscoveryAt: daysAgo(4) }
+  assert.equal(memory.lastCoverageStatus, 'SUFFICIENT')
+  const fast = await run({ identityMemory: memory })
+  assert.equal(fast.torob.discoveryPath, 'fast_known_prks')
+  assert.equal(fast.torob.similarProbesExecuted, 1)
+  for (const counts of [[1, 1], [4, null], [undefined, 1]]) {
+    const stale = hints.map((h, i) => ({ ...h, externalCompetitorCount: counts[i] }))
+    const check = await run({ identityMemory: memory, knownPrkHints: stale })
+    assert.equal(check.torob.discoveryPath, 'deep_discovery')
+    assert.match(check.torob.discoveryPathReason, /24/)
+  }
+  const gain = panel('fresh', productName)
+  for (const [name, overrides, expectedPath] of [
+    ['fast gain', { similar: async () => ({ data: { products: [row(gain)] } }),
+      details: async ({ prk }) => ({ data: [...cards, gain].find((c) => c.prk === prk) }) }, 'fast_known_prks'],
+    ['drop', { details: async ({ prk }) => ({ data: panel(prk, productName) }) }, 'fast_known_prks'],
+    ['drift', { details: async ({ prk }) => ({ data: prk === 'second' ? panel(prk, sibling) : cards[0] }) }, 'deep_discovery'],
+    ['title', { productName: productName + ' ویژه' }, 'deep_discovery'],
+    ['sku', { sku: 'edited' }, 'deep_discovery'],
+    ['new search panel', { forceDeepDiscovery: true, search: async () => ({ data: { products: [row(gain)] } }),
+      details: async ({ prk }) => ({ data: [...cards, gain].find((c) => c.prk === prk) }) }, 'deep_discovery'],
+  ]) {
+    const source = await run({ identityMemory: memory, ...overrides })
+    const next = nextIdentityMemory(memory, source, now, hints)
+    assert.equal(source.torob.discoveryPath, expectedPath, name)
+    assert.equal(next.consecutiveZeroGainDiscoveries, 0, name)
+    if (name !== 'new search panel') assert.notEqual(next.lastCoverageStatus, 'SUFFICIENT', name)
+    if (name === 'title' || name === 'sku') assert.notEqual(next.identityFingerprint, memory.identityFingerprint)
+  }
+})
+
+test('the manual API validates each deep option before starting a run and forwards a single product', async (t) => {
+  t.mock.method(load('src/lib/auth.ts'), 'requireAdminAuth', async () => null)
+  const runner = t.mock.method(load('src/lib/services/runner.ts'), 'runPricing', async () => ({ runId: 18 }))
+  const { POST } = load('src/app/api/runs/route.ts')
+  const post = (body) => POST(new Request('http://localhost/api/runs', { method: 'POST', body: JSON.stringify(body) }))
+  for (const option of [{ forceDeepDiscovery: true }, { discoveryMode: 'extended' }]) {
+    for (const productIds of [undefined, [], null, 1, [0], [-1], [null], [1.5], ['1'], [true], [1, 2], [1, 1]]) {
+      assert.equal((await post({ ...option, productIds })).status, 400)
+    }
+    for (const mixed of [{ cardRangeFrom: 0 }, { cardRangeTo: 5 }, { category: 'category' }, { category: '' }]) {
+      assert.equal((await post({ ...option, productIds: [1], ...mixed })).status, 400)
+    }
+  }
+  for (const invalid of [null, [], { forceDeepDiscovery: 'true' }, { discoveryMode: 'unknown' }]) {
+    assert.equal((await post(invalid)).status, 400)
+  }
+  assert.equal(runner.mock.callCount(), 0)
+  for (const body of [
+    { productIds: [11], forceDeepDiscovery: true, discoveryMode: 'extended', runMode: 'shadow' },
+    { productIds: [11, 12], forceDeepDiscovery: false, discoveryMode: 'interactive' },
+    { cardRangeFrom: 1, cardRangeTo: 5 },
+  ]) {
+    assert.equal((await post(body)).status, 200)
+    const [opts] = runner.mock.calls.at(-1).arguments
+    for (const key of Object.keys(body)) assert.deepEqual(opts[key], body[key])
+  }
+})
+
+test('only live runs recover old pending_sync prices or publish campaign expiry, and persist inquiry diagnostics in every mode', async (t) => {
+  const { runPricing } = load('src/lib/services/runner.ts')
+  const config = structuredClone(load('src/lib/pricing/types.ts').DEFAULT_PROFILE_CONFIG)
+  config.supervisor.mode = 'local_instant_only'
+  config.discovery.multiPrkGraphEnabled = config.discovery.hybridIndexEnabled = false
+  const bootstrap = load('src/lib/services/bootstrap.ts')
+  t.mock.method(bootstrap, 'ensureDefaults', async () => {})
+  t.mock.method(bootstrap, 'getProfileConfig', async () => ({ id: 2, name: 'fixture', config }))
+  t.mock.method(bootstrap, 'logActivity', async () => {})
+  const product = { id: 11, name: productName, sku: '11', costPrice: 350000, sourceType: 'torob', status: 'active',
+    currentCampaign: 'timed_sale', currentCampaignEndsAt: new Date(Date.now() + 60000), currentFinalPrice: 610000,
+    lastDecisionId: 41, supplierQuotes: [] }
+  const stuck = { id: 42, productId: product.id, steps: [], source: 'torob', status: 'pending_sync', pushAttempts: 0,
+    createdAt: new Date(Date.now() - 3600000), basePrice: 600000, finalPrice: 600000, campaignType: 'none' }
+  const push = t.mock.method(load('src/lib/store/connectors.ts'), 'pushToStore', async () => ({ ok: true, message: 'confirmed' }))
+  const schema = load('src/db/schema.ts')
+  const database = load('src/db/index.ts')
+  const before = database.db
+  require('./helpers/product-lock-pool.cjs').installLockPool(t)
+  t.after(() => { database.db = before })
+  const decisions = []
+  const decisionReads = []
+  database.db = {
+    execute: async () => ({ rows: [{ id: product.id }] }),
+    select: (projection) => ({ from: (table) => {
+      const fullDecisionRead = table === schema.priceDecisions && !projection
+      const rows = table === schema.products ? [product] : fullDecisionRead ? [stuck] : []
+      return {
+        where() { return this }, orderBy() { return this },
+        limit: async (limit) => {
+          // Recovery selects the backlog, applyDecision then loads the individual decision.
+          if (fullDecisionRead) decisionReads.push(limit)
+          return rows
+        },
+        then: (resolve) => resolve(rows),
+      }
+    } }),
+    insert: (table) => ({ values: (values) => {
+      if (table === schema.priceDecisions) decisions.push(JSON.parse(JSON.stringify(values)))
+      return { returning: async () => [{ ...values, id: decisions.length + 100 }] }
+    } }),
+    update: () => ({ set: () => ({ where: async () => {} }) }),
+  }
+  const cards = [panel('seed', productName, 4), panel('gray', expanded)]
+  const source = await resolveTorobSource(fixture(cards, {
+    identityMemory: recent, knownPrkHints: [confirmed('seed')],
+    matchConfig: { subqIdentityConfig: { ...subq, mode: 'local_instant_only' } },
+    similar: async () => ({ data: { products: [row(cards[1])] } }),
+  }))
+  t.mock.method(load('src/lib/sources/registry.ts'), 'fetchFromSource', async () => structuredClone(source))
+  const pipeline = t.mock.method(load('src/lib/pricing/engine.ts'), 'runPricingPipeline')
+  for (const opts of [
+    { runMode: 'shadow' }, { runMode: 'simulate' }, { trigger: 'shadow' }, { isSimulated: true },
+    { runMode: 'live', manualOffers: [{ price: 1, shopName: 'fixture' }] }, { runMode: 'live' },
+  ]) {
+    const run = await runPricing({ productIds: [product.id], ...opts })
+    const live = opts.runMode === 'live' && !opts.manualOffers
+    assert.equal(run.runMode === 'live', live)
+    assert.deepEqual(decisionReads, live ? [50, 1] : [])
+    assert.deepEqual(push.mock.calls.map((c) => c.arguments[0].decisionId), live ? [42, 41] : [])
+    const decision = decisions.at(-1)
+    const data = decision.steps.find((s) => s.step === 'torob_inquiry')?.data
+    assert.ok(data, run.lastError || 'missing torob_inquiry')
+    const result = pipeline.mock.calls.at(-1).result
+    for (const key of ['discoveryPath', 'discoveryPathReason', 'marketCoverageStatus', 'coverageReasons',
+      'similarProbesExecuted', 'mcpSimilarAttempts', 'mcpSimilarFallbacks', 'newSimilarPrksFound', 'newSimilarPrksInspected',
+      'uniqueConfirmedExternalSellers', 'uninspectedDueToBudgetCount', 'stoppingReason', 'budgetExhaustedReason',
+      'subqCalls', 'subqBatchIdentity']) {
+      assert.ok(Object.hasOwn(data, key), key)
+      assert.deepEqual(data[key], source.torob[key], key)
+      assert.deepEqual(result.torobInquiry[key], data[key], key)
+    }
+    assert.ok(result.offers.every((o) => !o.included || o.torobIdentity.status === 'MATCH_CONFIRMED'))
+  }
+  assert.equal(decisions.length, 6)
+})
+
+for (const fast of [true, false]) {
+  const path = fast ? 'fast_known_prks' : 'deep_discovery'
+  test(`hybrid SubQ matrix on ${path} protects known panels and requires independent evidence`, async (t) => {
+    const known = panel('known', productName)
+    const local = panel('local', productName)
+    const tail = panel('tail', expanded)
+    const missing = panel('unproven', expanded.replace('-', '_'))
+    missing.offers[0].listingTitle = null
+    const conflicts = [panel('model', sibling), panel('brand', productName.replace(brand, 'Hikvision'))]
+    const cards = [known, local, tail, missing, ...conflicts]
+    const options = { knownPrkHints: [confirmed(known.prk)], identityMemory: fast ? recent : null,
+      similar: async () => ({ data: { products: cards.map(row) } }) }
+    const batches = subqMock(t)
+    const source = await resolveTorobSource(fixture(cards, options))
+    const r = source.torob
+    const evidence = (prk) => r.panelEvidence.find((p) => p.prk === prk)
+    assert.equal(r.discoveryPath, path)
+    assert.equal(r.subqCalls, 1)
+    assert.equal(r.subqBatchIdentity.status, 'ok')
+    assert.deepEqual(batches, [[local.titleFa, tail.titleFa, missing.titleFa]])
+    assert.deepEqual(r.reusedConfirmedPrks, [known.prk])
+    assert.equal(evidence(known.prk).subqScorePct, undefined)
+    assert.deepEqual(r.subqBatchIdentity.downgradedPrks, [])
+    assert.deepEqual(r.subqBatchIdentity.confirmedPrks.sort(), ['local', 'tail'])
+    assert.equal(evidence(local.prk).localScore, 99)
+    assert.equal(evidence(tail.prk).localScore, 74)
+    assert.equal(evidence(tail.prk).subqScorePct, 99)
+    assert.deepEqual(r.selectedPanelPrks.slice().sort(), ['known', 'local', 'tail'])
+    assert.deepEqual(r.reviewPanelPrks, ['unproven'])
+    assert.deepEqual(r.rejectedPanelPrks.slice().sort(), ['brand', 'model'])
+    assert.equal(r.uniqueConfirmedExternalSellers, 3)
+    assert.equal(source.offers.find((o) => o.shopId === 'unproven-0').torobIdentity.status, 'REVIEW_REQUIRED')
+    const next = nextIdentityMemory(options.identityMemory, source, now, options.knownPrkHints)
+    assert.deepEqual(next.verifiedAliases.map((a) => [a.source, a.sourcePrk, a.value]), [['subq', 'tail', 'SG8-805Q']])
+
+    const changed = panel('changed', sibling)
+    const drift = await resolveTorobSource(fixture([known, changed], { ...options,
+      knownPrkHints: [confirmed(known.prk), confirmed(changed.prk)], similar: async () => ({ data: { results: [] } }) }))
+    assert.equal(drift.torob.discoveryPath, 'deep_discovery')
+    assert.equal(drift.torob.driftFallbackTriggered, fast)
+    assert.deepEqual(drift.torob.driftedPrks, [changed.prk])
+    assert.deepEqual(drift.torob.selectedPanelPrks, [known.prk])
+    assert.equal(drift.torob.subqCalls, 0)
+    assert.equal(batches.length, 1)
+
+    const own = panel('our-panel', expanded)
+    const ownOnly = await resolveTorobSource(fixture([known, own], {
+      ...options, matchConfig: { subqIdentityConfig: subq, ownShopIds: [own.offers[0].shopId] },
+      similar: async () => ({ data: { products: [row(own)] } }),
+    }))
+    assert.deepEqual(ownOnly.torob.selectedPanelPrks, [known.prk])
+    assert.equal(ownOnly.torob.panelEvidence.find((p) => p.prk === own.prk).identityStatus, 'REVIEW_REQUIRED')
+    assert.deepEqual(ownOnly.torob.learnedAliases, [])
+  })
+
+  for (const failure of ['timeout', 'error']) {
+    test(`hybrid SubQ ${failure} on ${path} cannot promote or learn an unverified tail`, async (t) => {
+      const cards = [panel('known', productName), panel('tail', expanded)]
+      const fetch = t.mock.method(globalThis, 'fetch', async () => {
+        if (failure === 'timeout') throw new DOMException('timeout', 'AbortError')
+        return new Response(null, { status: 500 })
+      })
+      const source = await resolveTorobSource(fixture(cards, {
+        knownPrkHints: [confirmed('known')], identityMemory: fast ? recent : undefined,
+        similar: async () => ({ data: { products: cards.map(row) } }),
+      }))
+      assert.equal(source.torob.discoveryPath, path)
+      assert.equal(fetch.mock.callCount(), 1)
+      assert.equal(source.torob.subqBatchIdentity.status, 'error')
+      assert.equal(source.torob.marketCoverageStatus, 'UNKNOWN')
+      assert.deepEqual(source.torob.selectedPanelPrks, ['known'])
+      assert.deepEqual(source.torob.reviewPanelPrks, ['tail'])
+      assert.deepEqual(source.torob.learnedAliases, [])
+      assert.equal(source.torob.uniqueConfirmedExternalSellers, 1)
+      assert.equal(source.offers.find((o) => o.shopId === 'tail-0').torobIdentity.status, 'REVIEW_REQUIRED')
+    })
+  }
+}
 
 const testUrl = process.env.TOROB_TEST_DATABASE_URL
 test('PostgreSQL round trip retains catalog evidence and identity across simulation, failed reads and drift', { skip: !testUrl }, async (t) => {

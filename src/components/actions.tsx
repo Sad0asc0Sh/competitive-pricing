@@ -35,6 +35,8 @@ export async function safeJsonFetch(
 
 export function RunButton({
   productIds,
+  forceDeepDiscovery,
+  discoveryMode,
   cardRangeFrom,
   cardRangeTo,
   label = "اجرای استعلام",
@@ -42,6 +44,8 @@ export function RunButton({
   onDone,
 }: {
   productIds?: number[];
+  forceDeepDiscovery?: boolean;
+  discoveryMode?: "interactive" | "extended";
   cardRangeFrom?: number;
   cardRangeTo?: number;
   label?: string;
@@ -70,7 +74,7 @@ export function RunButton({
             const { ok, data } = await safeJsonFetch("/api/runs", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(bodyPayload),
+              body: JSON.stringify({ ...bodyPayload, forceDeepDiscovery, discoveryMode }),
             });
             if (ok) {
               const runId = typeof data.runId === "number" ? data.runId : undefined;

@@ -17,7 +17,7 @@ import { runPricingPipeline } from "@/lib/pricing/engine";
 import { summarizeOwnPriceHistory } from "@/lib/pricing/own-price-history";
 import { resolveSupplyCost } from "@/lib/pricing/sourcing";
 import { formatSupervisorRejectMessage } from "@/lib/pricing/systemone-supervisor";
-import type { PricingContext, PricingProfileConfig, RawOffer, SupplierQuote, TorobInquiryStatus } from "@/lib/pricing/types";
+import type { PricingContext, PricingProfileConfig, RawOffer, SupplierQuote, TorobDiscoveryMetrics, TorobInquiryStatus } from "@/lib/pricing/types";
 import { fetchFromSource, isAllowedSourceType } from "@/lib/sources/registry";
 import { extractPrk } from "@/lib/sources/torob";
 import { loadProductDiscoveryHints, persistDiscoveryGraphAndCatalog } from "@/lib/sources/torob-index";
@@ -407,9 +407,6 @@ export async function recoverStuckAppliedDecisions(limit = 50): Promise<number> 
 }
 
 export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
-  await ensureDefaults();
-  await recoverStuckAppliedDecisions();
-
   const rawTrigger = opts.trigger ?? opts.triggeredBy ?? "manual";
   const normalizedTrigger = rawTrigger === "scheduled" ? "schedule" : rawTrigger;
   const hasManualOffers =
@@ -427,6 +424,12 @@ export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
     : runMode === "shadow"
       ? "shadow_torob"
       : "live_torob";
+
+  await ensureDefaults();
+  // Recovery can publish an older decision, even for a product outside this run.
+  if (runMode === "live" && !isSimulated) {
+    await recoverStuckAppliedDecisions();
+  }
 
   const hasRange = Boolean((opts.cardRangeFrom && opts.cardRangeFrom > 0) || (opts.cardRangeTo && opts.cardRangeTo > 0));
   let targets: Product[];
@@ -939,10 +942,31 @@ async function priceOneProduct(
   };
   const result = runPricingPipeline(source, pricingContext);
   if (source.torob && result.torobInquiry) {
-    const { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks,
-      newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks } = source.torob;
-    const diagnostics = { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks,
-      newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks };
+    const trace = source.torob;
+    const diagnostics: TorobDiscoveryMetrics = {
+      discoveryPath: trace.discoveryPath,
+      discoveryPathReason: trace.discoveryPathReason,
+      marketCoverageStatus: trace.marketCoverageStatus,
+      coverageReasons: trace.coverageReasons,
+      similarProbesExecuted: trace.similarProbesExecuted,
+      mcpSimilarAttempts: trace.mcpSimilarAttempts,
+      mcpSimilarFallbacks: trace.mcpSimilarFallbacks,
+      newSimilarPrksFound: trace.newSimilarPrksFound,
+      newSimilarPrksInspected: trace.newSimilarPrksInspected,
+      uniqueConfirmedExternalSellers: trace.uniqueConfirmedExternalSellers,
+      uninspectedDueToBudgetCount: trace.uninspectedDueToBudgetCount,
+      stoppingReason: trace.coverage?.stoppingReason,
+      budgetExhaustedReason: trace.coverage?.budgetExhaustedReason,
+      elapsedMs: trace.elapsedMs,
+      torobRequests: trace.torobRequests,
+      subqCalls: trace.subqCalls,
+      subqBatchIdentity: trace.subqBatchIdentity,
+      reusedConfirmedPrks: trace.reusedConfirmedPrks,
+      skippedRejectedPrks: trace.skippedRejectedPrks,
+      driftFallbackTriggered: trace.driftFallbackTriggered,
+      driftedPrks: trace.driftedPrks,
+      missingConfirmedPrks: trace.missingConfirmedPrks,
+    };
     Object.assign(result.torobInquiry, diagnostics);
     for (const step of result.steps) {
       if (step.step === "torob_inquiry") step.data = { ...step.data, ...diagnostics };
@@ -957,7 +981,7 @@ async function priceOneProduct(
     const { evaluatedCount, status: apiStatus, latencyMs } = subqBatchIdentity;
     const metrics = { evaluatedCount, apiStatus, latencyMs };
     for (const step of result.steps) {
-      if (step.step === "torob_inquiry") step.data = { ...step.data, ...metrics, subqBatchIdentity };
+      if (step.step === "torob_inquiry") step.data = { ...step.data, ...metrics };
       if (step.step === "supervisor") step.data = { ...step.data, ...metrics };
     }
   }

@@ -214,7 +214,7 @@ export function ProductDetailClient({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 lg:justify-end">
             <div className="w-full sm:w-auto">
               <RunButton
                 productIds={[product.id]}
@@ -222,6 +222,13 @@ export function ProductDetailClient({
                 className="btn-primary w-full sm:w-auto"
               />
             </div>
+            <RunButton
+              productIds={[product.id]}
+              forceDeepDiscovery
+              discoveryMode="extended"
+              label="کشف عمیق مجدد"
+              className="btn-secondary w-full sm:w-auto"
+            />
             <ProductStatusToggle id={product.id} status={product.status} />
             <DeleteProductButton id={product.id} name={product.name} />
           </div>

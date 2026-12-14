@@ -201,6 +201,7 @@ export interface TorobOfferIdentity {
 }
 
 export type TorobCoverageStatus = "complete_within_scope" | "partial" | "uncertain" | "unavailable";
+export type MarketCoverageStatus = "SUFFICIENT" | "SPARSE" | "UNKNOWN";
 
 export type TorobStoppingReason =
   | "scope_completed"
@@ -213,7 +214,7 @@ export type TorobStoppingReason =
   | "access_restricted"
   | "direct_prk_lookup";
 
-export interface TorobCoverageDiagnostics {
+export interface TorobCoverageDiagnostics extends TorobDiscoveryMetrics {
   mode: "interactive" | "extended";
   status: TorobCoverageStatus;
   stoppingReason: TorobStoppingReason;
@@ -408,11 +409,27 @@ export interface ProductIdentityMemory {
   verifiedAttrs?: Record<string, (string | number)[]>;
   lastDeepDiscoveryAt?: string | null;
   lastSimilarProbeAt?: string | null;
+  consecutiveZeroGainDiscoveries?: number;
+  lastCoverageStatus?: MarketCoverageStatus;
+  lastConfirmedExternalSellers?: number;
+  identityFingerprint?: string;
   updatedAt: string;
 }
 
 export interface TorobDiscoveryMetrics {
   discoveryPath?: "fast_known_prks" | "deep_discovery";
+  discoveryPathReason?: string;
+  marketCoverageStatus?: MarketCoverageStatus;
+  coverageReasons?: string[];
+  similarProbesExecuted?: number;
+  mcpSimilarAttempts?: number;
+  mcpSimilarFallbacks?: number;
+  newSimilarPrksInspected?: string[];
+  uniqueConfirmedExternalSellers?: number;
+  uninspectedDueToBudgetCount?: number;
+  stoppingReason?: TorobStoppingReason;
+  budgetExhaustedReason?: TorobCoverageDiagnostics["budgetExhaustedReason"];
+  subqBatchIdentity?: TorobSubqBatchIdentity;
   elapsedMs?: number;
   torobRequests?: number;
   subqCalls?: number;
@@ -425,6 +442,7 @@ export interface TorobDiscoveryMetrics {
 }
 
 export interface TorobSourceAssessment extends TorobDiscoveryMetrics {
+  identityFingerprint?: string;
   learnedAliases?: ProductIdentityMemory["verifiedAliases"];
   status: TorobInquiryStatus;
   reason: string;
@@ -442,7 +460,6 @@ export interface TorobSourceAssessment extends TorobDiscoveryMetrics {
   panelEvidence?: PanelCompetitiveEvidence[];
   torobEvidence?: TorobPanelIdentityEvidence[];
   subqReview?: TorobSubqReview;
-  subqBatchIdentity?: TorobSubqBatchIdentity;
   discoveryDiagnostics?: TorobPrkDiagnostic[];
   selectedPanelPrks?: string[];
   selfOnlyPanelPrks?: string[];

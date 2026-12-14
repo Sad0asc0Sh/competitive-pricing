@@ -13,6 +13,7 @@ const index_ts_1 = require("../../db/index.ts");
 const matcher_1 = require("../pricing/matcher");
 const parse_1 = require("../pricing/match/parse");
 const text_1 = require("../pricing/match/text");
+const torob_discovery_1 = require("./torob-discovery");
 const torob_identity_1 = require("./torob-identity");
 const PERSIAN_NUMBER_WORD_BY_VALUE = new Map(Object.entries(text_1.NUMBER_WORDS).map(([word, num]) => [num, word]));
 const CONTROLLED_SYNONYM_MAP = [
@@ -574,12 +575,13 @@ function nextIdentityMemory(previous, source, now, knownPrkHints = []) {
     const report = source.torob;
     if (!report?.discoveryPath)
         return;
+    const { marketCoverageStatus, consecutiveZeroGainDiscoveries, deep, changed } = (0, torob_discovery_1.assessMarketCoverage)(previous, source, knownPrkHints);
     const invalid = new Set([
         ...(report.driftedPrks ?? []),
         ...(report.rejectedPanelPrks ?? []).filter((prk) => !report.missingConfirmedPrks?.includes(prk)),
         ...knownPrkHints.filter((h) => h.relationStatus === "rejected").map((h) => h.prk),
     ]);
-    const kept = (0, torob_identity_1.freshAliases)(previous, now).filter((alias) => !invalid.has(alias.sourcePrk));
+    const kept = changed ? [] : (0, torob_identity_1.freshAliases)(previous, now).filter((alias) => !invalid.has(alias.sourcePrk));
     const verified = new Map(kept.map((a) => [`${a.sourcePrk}|${a.kind}|${a.value}`, a]));
     if (source.ok && report.status === "MATCH_CONFIRMED" && report.identityStatus === "MATCH_CONFIRMED") {
         for (const alias of report.learnedAliases ?? []) {
@@ -591,13 +593,17 @@ function nextIdentityMemory(previous, source, now, knownPrkHints = []) {
         }
     }
     const stamp = now.toISOString();
-    const deep = report.discoveryPath === "deep_discovery" && source.ok && report.identityStatus === "MATCH_CONFIRMED" &&
-        report.search?.queries.some((q) => q.rows != null && !q.issue) && !report.missingConfirmedPrks?.length;
+    const baseline = changed ? undefined : previous;
     return {
-        ...(previous?.verifiedAttrs && !invalid.size ? { verifiedAttrs: previous.verifiedAttrs } : {}),
+        ...(baseline?.verifiedAttrs && !invalid.size ? { verifiedAttrs: baseline.verifiedAttrs } : {}),
         verifiedAliases: [...verified.values()].sort((a, b) => b.verifiedAt.localeCompare(a.verifiedAt)).slice(0, 40),
-        lastDeepDiscoveryAt: deep ? stamp : previous?.lastDeepDiscoveryAt ?? null,
-        lastSimilarProbeAt: report.coverage?.similarProbesExecuted ? stamp : previous?.lastSimilarProbeAt ?? null,
+        identityFingerprint: report.identityFingerprint ?? baseline?.identityFingerprint,
+        lastCoverageStatus: marketCoverageStatus,
+        consecutiveZeroGainDiscoveries,
+        lastConfirmedExternalSellers: marketCoverageStatus === "UNKNOWN" ? baseline?.lastConfirmedExternalSellers
+            : report.uniqueConfirmedExternalSellers,
+        lastDeepDiscoveryAt: deep ? stamp : baseline?.lastDeepDiscoveryAt ?? null,
+        lastSimilarProbeAt: report.coverage?.similarProbesExecuted ? stamp : baseline?.lastSimilarProbeAt ?? null,
         updatedAt: stamp,
     };
 }

@@ -324,8 +324,63 @@ function DiscoveryDiagnosticsSection({ diagnostics }: { diagnostics?: TorobPrkDi
   );
 }
 
+const budgetLabels = {
+  none: "به سقف نرسید",
+  search_time: "زمان جست‌وجو",
+  search_requests: "تعداد جست‌وجو",
+  details_time: "زمان دریافت جزئیات",
+  details_requests: "تعداد درخواست جزئیات",
+};
+const marketLabels = { SUFFICIENT: "کافی", SPARSE: "محدود", UNKNOWN: "نامشخص" };
+
+function DiscoverySummary({ audit }: { audit: TorobInquiryAudit }) {
+  const batch = audit.subqBatchIdentity;
+  const counts = [
+    ["رقیب مستقل تأییدشده", audit.uniqueConfirmedExternalSellers],
+    ["کاوش مشابه‌ها", audit.similarProbesExecuted],
+    ["درخواست MCP مشابه‌ها", audit.mcpSimilarAttempts],
+    ["درخواست جایگزین", audit.mcpSimilarFallbacks],
+    ["پنل مشابه تازه", audit.newSimilarPrksFound?.length],
+    ["پنل تازه بررسی‌شده", audit.newSimilarPrksInspected?.length],
+    ["بررسی‌نشده به دلیل بودجه", audit.uninspectedDueToBudgetCount],
+    ["درخواست SubQ", audit.subqCalls],
+  ] as const;
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-3 leading-5">
+      <div className="flex flex-wrap items-center gap-2">
+        {audit.discoveryPath && <strong>{audit.discoveryPath === "fast_known_prks" ? "بررسی سریع پنل‌های قبلی" : "کشف عمیق"}</strong>}
+        {audit.marketCoverageStatus && <span className="badge bg-slate-100">پوشش بازار {marketLabels[audit.marketCoverageStatus]}</span>}
+        {audit.discoveryPathReason && <span dir="auto">{audit.discoveryPathReason}</span>}
+      </div>
+      {!!audit.coverageReasons?.length && <p>{audit.coverageReasons.join(" · ")}</p>}
+      <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {counts.map(([label, count]) => count != null && (
+          <div key={label} className="rounded-md bg-slate-50 px-2 py-1">
+            <dt className="text-slate-600">{label}</dt>
+            <dd className="text-sm font-bold text-slate-900">{faNum(count)}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="flex flex-wrap gap-x-4">
+        {audit.stoppingReason && <span>علت توقف · {stoppingLabels[audit.stoppingReason]}</span>}
+        {audit.budgetExhaustedReason && <span>محدودیت بودجه · {budgetLabels[audit.budgetExhaustedReason]}</span>}
+      </div>
+      {batch && <p>SubQ · {batch.reason || batch.status} · {faNum(batch.evaluatedCount)} ارزیابی · {faNum(batch.confirmedPrks.length)} تأیید · {faNum(batch.downgradedPrks.length)} ارجاع به بازبینی · {faNum(batch.latencyMs)} میلی‌ثانیه</p>}
+      {!!audit.newSimilarPrksFound?.length && (
+        <details className="break-words">
+          <summary className="cursor-pointer">شناسهٔ پنل‌های مشابه تازه</summary>
+          <p>کشف‌شده · <bdi dir="ltr">{audit.newSimilarPrksFound.join(", ")}</bdi></p>
+          <p>بررسی‌شده · <bdi dir="ltr">{audit.newSimilarPrksInspected?.join(", ") || "—"}</bdi></p>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export function TorobSearchDetails({ audit }: { audit?: TorobInquiryAudit }) {
-  if (!audit?.search && !audit?.candidate && !audit?.coverage && !audit?.panelEvidence?.length && !audit?.discoveryDiagnostics?.length) return null;
+  if (!audit) return null;
+  const hasSummary = audit.discoveryPath || audit.marketCoverageStatus || audit.similarProbesExecuted != null;
+  if (!hasSummary && !audit.search && !audit.candidate && !audit.coverage && !audit.panelEvidence?.length && !audit.discoveryDiagnostics?.length) return null;
   const queries = audit.search?.queries ?? [];
   const cards = audit.search?.candidates?.length ? audit.search.candidates : audit.candidate ? [audit.candidate] : [];
   const counts = audit.offerIdentityCounts;
@@ -335,6 +390,7 @@ export function TorobSearchDetails({ audit }: { audit?: TorobInquiryAudit }) {
   return (
     <details className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-700">
       <summary className="cursor-pointer font-semibold">شواهد جست‌وجو و تطبیق ترب</summary>
+      {hasSummary && <DiscoverySummary audit={audit} />}
       <TorobPanelComparison panels={audit?.panelEvidence} />
       <DiscoveryDiagnosticsSection diagnostics={diagnostics} />
       {coverage && covStyle && (
@@ -342,7 +398,7 @@ export function TorobSearchDetails({ audit }: { audit?: TorobInquiryAudit }) {
           <div className="flex flex-wrap items-center gap-2">
             <span className={`badge ${covStyle.cls}`}>{covStyle.label}</span>
             <span>حالت: {coverage.mode === "extended" ? "توسعه‌یافته" : "تعاملی"}</span>
-            <span>توقف: {stoppingLabels[coverage.stoppingReason]}</span>
+            {!audit.stoppingReason && <span>علت توقف · {stoppingLabels[coverage.stoppingReason]}</span>}
           </div>
           <p className="text-slate-600">
             {faNum(coverage.queriesExecuted)}/{faNum(coverage.queriesGenerated)} پرس‌وجو ·{" "}

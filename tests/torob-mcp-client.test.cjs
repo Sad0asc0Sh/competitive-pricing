@@ -20,6 +20,123 @@ function market(prices) {
   return prices.map((p, i) => ({ ...mcpOffer({ shop: `ف${i}`, price: p, ageDays: 0.2 + i * 0.1, score: 4.7, votes: 90 }), product_title: NAME }))
 }
 
+function similarFixture(t) {
+  const rpc = (structuredContent) => Response.json({ result: { structuredContent } })
+  let clock = NOW.getTime()
+  let similarReply
+  let attempts = 0
+  let offline = false
+  t.mock.method(Date, 'now', () => clock)
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const { params } = JSON.parse(init.body)
+    if (params.name === 'similar_products') {
+      attempts++
+      return similarReply()
+    }
+    if (params.name === 'search_products') return offline ? new Response(null, { status: 503 }) : rpc({ products: [GOOD] })
+    if (params.name === 'product_details') return rpc({ ...GOOD, offers: market([2380000, 2390000, 2400000, 2410000]) })
+    return rpc({ series: [] })
+  })
+  const hints = [{ prk: GOOD.prk, title: GOOD.name_fa, identityStatus: 'MATCH_CONFIRMED', lastVerifiedAt: NOW, externalCompetitorCount: 4 }]
+  return async (reply, { elapsed = 250, fallback = async () => ({ data: { results: [] } }), cache, skipMcp = false, timeoutMs = 1200 } = {}) => {
+    const calls = []
+    attempts = 0
+    offline = skipMcp
+    similarReply = () => {
+      clock += elapsed
+      return typeof reply === 'function' ? reply() : rpc(reply)
+    }
+    const source = await client.fetchViaTorobMcpServer({
+      mcpUrl: 'http://fake', productName: NAME, now: NOW, knownPrkHints: hints, cache,
+      budgets: { searchTimeoutMs: timeoutMs, maxSearchRequests: 12 },
+      fallbackSearch: async () => ({ data: { products: [GOOD] } }),
+      fallbackSimilar: async (card, limit, remaining) => {
+        calls.push([card.prk, limit, remaining])
+        return fallback()
+      },
+    })
+    const report = source.torob
+    for (const trace of [report, report.coverage]) {
+      assert.equal(trace.similarProbesExecuted, 1)
+      assert.equal(trace.mcpSimilarAttempts, attempts)
+      assert.equal(trace.mcpSimilarFallbacks, calls.length)
+    }
+    return { source, report, calls, attempts, hints }
+  }
+}
+
+test('similar_products uses one residual deadline for schema errors, tool errors, early timeouts and valid empty results', async (t) => {
+  const run = similarFixture(t)
+  for (const reply of [
+    {}, { products: [{}] }, { results: [] }, { products: [] },
+    () => new Response('bad json'),
+    () => new Response(null, { status: 503 }),
+    () => Response.json({ result: { isError: true, content: [{ type: 'text', text: 'tool failed' }] } }),
+    () => { throw new DOMException('early timeout', 'TimeoutError') },
+  ]) {
+    const { calls, attempts, report } = await run(reply, { fallback: async () => ({ data: { products: [SIBLING] } }) })
+    assert.equal(attempts, 1)
+    assert.deepEqual(calls, [[GOOD.prk, 30, 950]])
+    assert.deepEqual(report.newSimilarPrksFound, [SIBLING.prk])
+    assert.deepEqual(report.newSimilarPrksInspected, [])
+    assert.equal(report.coverage.sourceUnavailable, false)
+  }
+  const valid = await run({ products: [GOOD] })
+  assert.deepEqual([valid.attempts, valid.calls.length], [1, 0])
+  const broken = await run({ bad: true }, { elapsed: 600 })
+  assert.deepEqual(broken.calls, [[GOOD.prk, 30, 600]])
+  for (const [payload, elapsed, unavailable] of [[{}, 700, true], [{ products: [] }, 400, false], [{}, 1200, true]]) {
+    const { calls, report } = await run(payload, { elapsed })
+    assert.equal(calls.length, 0)
+    assert.equal(report.coverage.sourceUnavailable, unavailable)
+  }
+})
+
+test('similar_products never bypasses an access restriction or advances the zero-gain counter after both reads fail', async (t) => {
+  const run = similarFixture(t)
+  const { nextIdentityMemory } = loadTsModule('src/lib/sources/torob-index.ts')
+  for (const reply of [{ challenged: true }, { blocked: true }, ...[401, 403, 429, 490].map((status) => () => new Response(null, { status }))]) {
+    const { calls, report } = await run(reply)
+    assert.equal(calls.length, 0)
+    assert.equal(report.coverage.accessRestricted, true)
+    assert.equal(report.marketCoverageStatus, 'UNKNOWN')
+  }
+  const exhausted = await run(() => new Promise(() => {}), { elapsed: 0, timeoutMs: 25 })
+  assert.equal(exhausted.report.marketCoverageStatus, 'UNKNOWN')
+  assert.equal(exhausted.calls.length, 0)
+  for (const fallback of [
+    async () => ({ unavailable: true }), async () => ({ data: {} }),
+    async () => { throw new Error('offline') }, async () => ({ challenged: true }),
+    () => new Promise(() => {}),
+  ]) {
+    const { source, report, calls, hints } = await run({}, { timeoutMs: 520, elapsed: 10, fallback })
+    assert.deepEqual(calls, [[GOOD.prk, 30, 510]])
+    assert.equal(report.marketCoverageStatus, 'UNKNOWN')
+    const memory = nextIdentityMemory(null, source, NOW, hints)
+    assert.equal(memory.consecutiveZeroGainDiscoveries, 0)
+    assert.equal(memory.lastDeepDiscoveryAt, null)
+  }
+})
+
+test('similar_products counts actual MCP and fallback calls separately on cache hits, joins and endpoint outages', async (t) => {
+  const { TorobDiscoveryCache } = loadTsModule('src/lib/sources/torob-cache.ts')
+  const run = similarFixture(t)
+  const cache = new TorobDiscoveryCache()
+  const cold = await run({ products: [] }, { cache })
+  const hit = await run({ products: [] }, { cache })
+  const offline = await run({}, { skipMcp: true })
+  assert.deepEqual([cold, hit, offline].map(({ attempts, calls }) => [attempts, calls.length]), [[1, 1], [0, 0], [0, 1]])
+  assert.deepEqual(offline.calls, [[GOOD.prk, 30, 1200]])
+  const joined = new TorobDiscoveryCache()
+  let finish
+  const inFlight = joined.runSingleFlight('similar', GOOD.prk + '|30', () => new Promise((resolve) => { finish = resolve }))
+  const request = run({}, { cache: joined })
+  setImmediate(() => finish({ data: { products: [] } }))
+  const result = await request
+  await inFlight.promise
+  assert.deepEqual([result.attempts, result.calls.length], [0, 0])
+})
+
 test('buildSearchQueries: نام کامل ← کد مدل ← برند+کد، بدون تکرار', () => {
   const qs = client.buildSearchQueries(NAME, null)
   assert.equal(qs[0], NAME)

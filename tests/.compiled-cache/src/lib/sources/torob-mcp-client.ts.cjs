@@ -276,21 +276,43 @@ function fetchViaTorobMcpServer(opts) {
             }
             return decoded;
         },
-        similar: async (card, limit, timeoutMs) => {
-            if (endpointUnavailable && fallbackSimilar)
-                return fallbackSimilar(card, limit, timeoutMs);
-            const started = Date.now();
-            const discoveredAddress = detailsAddress(card);
-            const out = await callTorobMcpToolWithDiag(mcpUrl, "similar_products", {
-                prk: card.prk,
-                ...(discoveredAddress ? { details_url: discoveredAddress } : {}),
-                limit,
-            }, timeoutMs);
-            const remaining = timeoutMs - (Date.now() - started);
-            if (out.endpointUnavailable && fallbackSimilar && remaining > 200) {
-                return fallbackSimilar(card, limit, remaining);
+        similar: async (card, limit, timeoutMs, onAttempt) => {
+            const deadline = Date.now() + timeoutMs;
+            let timer;
+            // A single timer also bounds callbacks that do not honour their transport timeout.
+            const timeout = new Promise((resolve) => {
+                timer = setTimeout(() => resolve({ data: null, unavailable: true, issue: "similar_timeout" }), timeoutMs);
+            });
+            try {
+                let out = { data: null, unavailable: true, endpointUnavailable: true };
+                if (!endpointUnavailable || !fallbackSimilar) {
+                    const address = detailsAddress(card);
+                    onAttempt("mcp");
+                    const attempt = callTorobMcpToolWithDiag(mcpUrl, "similar_products", {
+                        prk: card.prk, ...(address ? { details_url: address } : {}), limit,
+                    }, Math.max(0, deadline - Date.now()));
+                    out = await Promise.race([attempt, timeout]);
+                }
+                const payload = (0, torob_payload_1.record)(out.data);
+                if (out.blocked || out.challenged || payload?.blocked === true || payload?.challenged === true) {
+                    return { blocked: true, challenged: out.challenged || payload?.challenged === true, origin: "torob_mcp" };
+                }
+                const original = { ...out, origin: "torob_mcp", data: out.data ?? undefined };
+                if (!fallbackSimilar || out.issue === "similar_timeout")
+                    return original;
+                const decoded = out.data == null ? null : (0, torob_payload_1.decodeTorobSearch)(out.data, limit);
+                const broken = out.endpointUnavailable || out.unavailable || out.issue || !decoded || decoded.issue;
+                if (!broken && decoded.candidates.length)
+                    return original;
+                const remaining = deadline - Date.now();
+                if (remaining <= (broken ? 500 : 800))
+                    return original;
+                onAttempt("fallback");
+                return await Promise.race([fallbackSimilar(card, limit, remaining), timeout]);
             }
-            return { ...out, origin: "torob_mcp", data: out.data ?? undefined };
+            finally {
+                clearTimeout(timer);
+            }
         },
         priceTrend: async (card) => {
             if (endpointUnavailable)

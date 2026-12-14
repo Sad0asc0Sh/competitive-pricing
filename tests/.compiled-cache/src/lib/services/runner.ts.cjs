@@ -270,8 +270,6 @@ async function recoverStuckAppliedDecisions(limit = 50) {
     }
 }
 async function runPricing(opts = {}) {
-    await (0, bootstrap_1.ensureDefaults)();
-    await recoverStuckAppliedDecisions();
     const rawTrigger = opts.trigger ?? opts.triggeredBy ?? "manual";
     const normalizedTrigger = rawTrigger === "scheduled" ? "schedule" : rawTrigger;
     const hasManualOffers = Array.isArray(opts.manualOffers)
@@ -288,6 +286,11 @@ async function runPricing(opts = {}) {
         : runMode === "shadow"
             ? "shadow_torob"
             : "live_torob";
+    await (0, bootstrap_1.ensureDefaults)();
+    // Recovery can publish an older decision, even for a product outside this run.
+    if (runMode === "live" && !isSimulated) {
+        await recoverStuckAppliedDecisions();
+    }
     const hasRange = Boolean((opts.cardRangeFrom && opts.cardRangeFrom > 0) || (opts.cardRangeTo && opts.cardRangeTo > 0));
     let targets;
     const extendedRefresh = normalizedTrigger === "schedule" && opts.discoveryMode === "extended";
@@ -744,9 +747,31 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
     };
     const result = (0, engine_1.runPricingPipeline)(source, pricingContext);
     if (source.torob && result.torobInquiry) {
-        const { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks, newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks } = source.torob;
-        const diagnostics = { discoveryPath, elapsedMs, torobRequests, subqCalls, reusedConfirmedPrks, skippedRejectedPrks,
-            newSimilarPrksFound, driftFallbackTriggered, driftedPrks, missingConfirmedPrks };
+        const trace = source.torob;
+        const diagnostics = {
+            discoveryPath: trace.discoveryPath,
+            discoveryPathReason: trace.discoveryPathReason,
+            marketCoverageStatus: trace.marketCoverageStatus,
+            coverageReasons: trace.coverageReasons,
+            similarProbesExecuted: trace.similarProbesExecuted,
+            mcpSimilarAttempts: trace.mcpSimilarAttempts,
+            mcpSimilarFallbacks: trace.mcpSimilarFallbacks,
+            newSimilarPrksFound: trace.newSimilarPrksFound,
+            newSimilarPrksInspected: trace.newSimilarPrksInspected,
+            uniqueConfirmedExternalSellers: trace.uniqueConfirmedExternalSellers,
+            uninspectedDueToBudgetCount: trace.uninspectedDueToBudgetCount,
+            stoppingReason: trace.coverage?.stoppingReason,
+            budgetExhaustedReason: trace.coverage?.budgetExhaustedReason,
+            elapsedMs: trace.elapsedMs,
+            torobRequests: trace.torobRequests,
+            subqCalls: trace.subqCalls,
+            subqBatchIdentity: trace.subqBatchIdentity,
+            reusedConfirmedPrks: trace.reusedConfirmedPrks,
+            skippedRejectedPrks: trace.skippedRejectedPrks,
+            driftFallbackTriggered: trace.driftFallbackTriggered,
+            driftedPrks: trace.driftedPrks,
+            missingConfirmedPrks: trace.missingConfirmedPrks,
+        };
         Object.assign(result.torobInquiry, diagnostics);
         for (const step of result.steps) {
             if (step.step === "torob_inquiry")
@@ -763,7 +788,7 @@ async function priceOneProduct(product, runId, campaigns, cardIndex, opts) {
         const metrics = { evaluatedCount, apiStatus, latencyMs };
         for (const step of result.steps) {
             if (step.step === "torob_inquiry")
-                step.data = { ...step.data, ...metrics, subqBatchIdentity };
+                step.data = { ...step.data, ...metrics };
             if (step.step === "supervisor")
                 step.data = { ...step.data, ...metrics };
         }
