@@ -4,10 +4,11 @@ import { CardRangeRunner, RunButton } from "@/components/actions";
 import { DashboardDecisionsSection, type DashboardDecisionItem } from "@/components/dashboard-client";
 import { campaignColor, campaignLabel, faDate, faNum, pct, statusColor, statusLabel, toIsoString } from "@/lib/format";
 import { ensureDefaults } from "@/lib/services/bootstrap";
+import { operationalDecisionFilter } from "@/lib/services/runner";
 import { getAIStatus } from "@/lib/ai/config";
 import { getStoreStatus } from "@/lib/store/connectors";
 import { getTorobRelayStatus } from "@/lib/torob-relay/config";
-import { count, desc, eq, sql } from "drizzle-orm";
+import { and, count, desc, eq, sql } from "drizzle-orm";
 import Link from "next/link";
 
 export const dynamic = "force-dynamic";
@@ -18,11 +19,12 @@ export default async function DashboardPage() {
     await Promise.all([
       db.select({ total: count() }).from(products),
       db.select({ needsReview: count() }).from(products).where(eq(products.status, "needs_review")),
-      db.select({ pending: count() }).from(priceDecisions).where(eq(priceDecisions.status, "pending_review")),
+      db.select({ pending: count() }).from(priceDecisions).where(and(operationalDecisionFilter, eq(priceDecisions.status, "pending_review"))),
       db
         .select({ d: priceDecisions, name: products.name, sku: products.sku })
         .from(priceDecisions)
         .innerJoin(products, eq(products.id, priceDecisions.productId))
+        .where(operationalDecisionFilter)
         .orderBy(desc(priceDecisions.createdAt))
         .limit(10),
       db.select().from(priceRuns).orderBy(desc(priceRuns.startedAt)).limit(5),

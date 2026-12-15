@@ -5,6 +5,7 @@ exports.default = ReviewPage;
 const jsx_runtime_1 = require("react/jsx-runtime");
 const listing_1 = require("../../lib/pricing/listing");
 const format_1 = require("../../lib/format");
+const runner_1 = require("../../lib/services/runner");
 const index_ts_1 = require("../../db/index.ts");
 const schema_1 = require("../../db/schema");
 const review_client_1 = require("@/components/review-client");
@@ -64,7 +65,7 @@ async function ReviewPage() {
         })
             .from(schema_1.priceDecisions)
             .innerJoin(schema_1.products, (0, drizzle_orm_1.eq)(schema_1.products.id, schema_1.priceDecisions.productId))
-            .where((0, drizzle_orm_1.inArray)(schema_1.priceDecisions.status, ["pending_review", "sync_failed", "pending_sync"]))
+            .where((0, drizzle_orm_1.and)(runner_1.operationalDecisionFilter, (0, drizzle_orm_1.inArray)(schema_1.priceDecisions.status, ["pending_review", "sync_failed", "pending_sync"])))
             .orderBy((0, drizzle_orm_1.desc)(schema_1.priceDecisions.createdAt)),
         index_ts_1.db
             .select({
@@ -75,7 +76,7 @@ async function ReviewPage() {
         })
             .from(schema_1.priceDecisions)
             .innerJoin(schema_1.products, (0, drizzle_orm_1.eq)(schema_1.products.id, schema_1.priceDecisions.productId))
-            .where((0, drizzle_orm_1.eq)(schema_1.priceDecisions.status, "rejected"))
+            .where((0, drizzle_orm_1.and)(runner_1.operationalDecisionFilter, (0, drizzle_orm_1.eq)(schema_1.priceDecisions.status, "rejected")))
             .orderBy((0, drizzle_orm_1.desc)(schema_1.priceDecisions.createdAt))
             .limit(40),
     ]);

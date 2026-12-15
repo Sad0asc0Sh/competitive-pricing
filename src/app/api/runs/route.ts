@@ -1,7 +1,8 @@
 import { requireAdminAuth } from "@/lib/auth";
 import type { RawOffer } from "@/lib/pricing/types";
+import { ProfileNotFoundError, requireProfile } from "@/lib/services/bootstrap";
 import { listRunsWithDecisionCounts } from "@/lib/services/run-history";
-import { runPricing, type RunOptions } from "@/lib/services/runner";
+import { isSingleShadowProfileRun, runPricing, type RunOptions } from "@/lib/services/runner";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -38,12 +39,16 @@ export async function POST(req: Request) {
       cardRangeFrom?: number;
       cardRangeTo?: number;
       runMode?: "live" | "shadow" | "simulate";
+      profileId?: number;
       forceDeepDiscovery?: boolean;
       discoveryMode?: "interactive" | "extended";
       isSimulated?: boolean;
       manualOffers?: { shopName: string; price: number; lastChangedDaysAgo?: number; isAd?: boolean; inStock?: boolean }[];
     };
     if (!body || typeof body !== "object" || Array.isArray(body) ||
+        (body.runMode !== undefined && !["live", "shadow", "simulate"].includes(body.runMode)) ||
+        (body.isSimulated !== undefined && typeof body.isSimulated !== "boolean") ||
+        (body.manualOffers !== undefined && !Array.isArray(body.manualOffers)) ||
         (body.forceDeepDiscovery !== undefined && typeof body.forceDeepDiscovery !== "boolean") ||
         (body.discoveryMode !== undefined && !["interactive", "extended"].includes(body.discoveryMode))) {
       return NextResponse.json({ error: "درخواست استعلام نامعتبر است" }, { status: 400 });
@@ -55,6 +60,12 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "برای کشف عمیق فقط یک شناسهٔ معتبر محصول بفرستید" }, { status: 400 });
       }
     }
+    if (body.profileId !== undefined) {
+      if (!isSingleShadowProfileRun(body)) {
+        return NextResponse.json({ error: "انتخاب پروفایل فقط برای اجرای سایه روی یک محصول مجاز است" }, { status: 400 });
+      }
+      await requireProfile(body.profileId);
+    }
     const manualOffers: RawOffer[] | undefined = body.manualOffers?.map((o) => ({
       shopName: o.shopName,
       price: Number(o.price),
@@ -65,6 +76,7 @@ export async function POST(req: Request) {
     const runOpts: RunOptions = {
       trigger: "manual",
       productIds: body.productIds,
+      profileId: body.profileId,
       forceDeepDiscovery: body.forceDeepDiscovery,
       discoveryMode: body.discoveryMode,
       category: body.category,
@@ -75,8 +87,14 @@ export async function POST(req: Request) {
       ...(typeof body.isSimulated === "boolean" ? { isSimulated: body.isSimulated } : {}),
     };
     const summary = await runPricing(runOpts);
+    if (summary.errorCode === "PROFILE_NOT_FOUND") {
+      return NextResponse.json({ ...summary, error: summary.lastError }, { status: 404 });
+    }
     return NextResponse.json(summary);
   } catch (e) {
+    if (e instanceof ProfileNotFoundError) {
+      return NextResponse.json({ error: e.message, errorCode: "PROFILE_NOT_FOUND" }, { status: 404 });
+    }
     console.error("[API /api/runs] POST error:", e);
     return NextResponse.json(
       { error: e instanceof Error ? e.message : "خطا در اجرای استعلام قیمت‌گذاری" },

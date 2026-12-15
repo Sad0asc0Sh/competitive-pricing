@@ -86,17 +86,21 @@ async function POST(req, { params }) {
         return server_1.NextResponse.json({ ok: false, error: "شناسه تصمیم نامعتبر است" }, { status: 400 });
     }
     const body = (await req.json().catch(() => ({})));
-    const action = body.action;
-    const force = body.force === true;
+    const [d] = await index_ts_1.db.select().from(schema_1.priceDecisions).where((0, drizzle_orm_1.eq)(schema_1.priceDecisions.id, decisionId)).limit(1);
+    if (!d) {
+        return server_1.NextResponse.json({ ok: false, error: "تصمیم یافت نشد", message: "تصمیم یافت نشد" }, { status: 404 });
+    }
+    // All POST actions, including relinking and forced retries, require an operational decision.
+    const block = runnerService.experimentalDecisionBlock(d);
+    if (block)
+        return server_1.NextResponse.json({ ...block, error: block.message }, { status: 409 });
+    const action = body?.action;
+    const force = body?.force === true;
     if (action === "reject") {
         await runnerService.rejectDecision(decisionId);
         return server_1.NextResponse.json({ ok: true, message: "تصمیم رد شد" });
     }
     if (action === "relink_torob") {
-        const [d] = await index_ts_1.db.select().from(schema_1.priceDecisions).where((0, drizzle_orm_1.eq)(schema_1.priceDecisions.id, decisionId)).limit(1);
-        if (!d) {
-            return server_1.NextResponse.json({ ok: false, error: "تصمیم یافت نشد", message: "تصمیم یافت نشد" }, { status: 404 });
-        }
         const rawUrl = typeof body.torobUrl === "string" ? body.torobUrl.trim() : "";
         const prk = (0, torob_1.extractPrk)(rawUrl, rawUrl);
         if (!prk || prk.length < 3) {
@@ -147,10 +151,6 @@ async function POST(req, { params }) {
     }
     if (action !== "approve" && action !== "retry_sync") {
         return server_1.NextResponse.json({ ok: false, error: "action نامعتبر" }, { status: 400 });
-    }
-    const [d] = await index_ts_1.db.select().from(schema_1.priceDecisions).where((0, drizzle_orm_1.eq)(schema_1.priceDecisions.id, decisionId)).limit(1);
-    if (!d) {
-        return server_1.NextResponse.json({ ok: false, error: "تصمیم یافت نشد", message: "تصمیم یافت نشد" }, { status: 404 });
     }
     const [p] = await index_ts_1.db.select().from(schema_1.products).where((0, drizzle_orm_1.eq)(schema_1.products.id, d.productId)).limit(1);
     const hasHumanOverride = action === "approve" &&

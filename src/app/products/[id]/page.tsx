@@ -7,7 +7,8 @@ import {
   type SerializedProductDetail,
 } from "@/components/product-detail-client";
 import { parsePositiveInt, toIsoString } from "@/lib/format";
-import { desc, eq } from "drizzle-orm";
+import { operationalDecisionFilter } from "@/lib/services/runner";
+import { and, desc, eq } from "drizzle-orm";
 import { notFound } from "next/navigation";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +29,7 @@ export default async function ProductDetailPage({ params }: { params: Promise<{ 
   const decisions = await db
     .select()
     .from(priceDecisions)
-    .where(eq(priceDecisions.productId, p.id))
+    .where(and(operationalDecisionFilter, eq(priceDecisions.productId, p.id)))
     .orderBy(desc(priceDecisions.createdAt))
     .limit(20);
   const latest = decisions[0];

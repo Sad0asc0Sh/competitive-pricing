@@ -7,6 +7,7 @@ const index_ts_1 = require("../../../db/index.ts");
 const schema_1 = require("../../../db/schema");
 const product_detail_client_1 = require("@/components/product-detail-client");
 const format_1 = require("../../../lib/format");
+const runner_1 = require("../../../lib/services/runner");
 const drizzle_orm_1 = require("drizzle-orm");
 const navigation_1 = require("next/navigation");
 exports.dynamic = "force-dynamic";
@@ -26,7 +27,7 @@ async function ProductDetailPage({ params }) {
     const decisions = await index_ts_1.db
         .select()
         .from(schema_1.priceDecisions)
-        .where((0, drizzle_orm_1.eq)(schema_1.priceDecisions.productId, p.id))
+        .where((0, drizzle_orm_1.and)(runner_1.operationalDecisionFilter, (0, drizzle_orm_1.eq)(schema_1.priceDecisions.productId, p.id)))
         .orderBy((0, drizzle_orm_1.desc)(schema_1.priceDecisions.createdAt))
         .limit(20);
     const latest = decisions[0];

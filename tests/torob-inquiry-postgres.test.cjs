@@ -24,6 +24,7 @@ test('PostgreSQL runner and authenticated review persist extracted offers and sc
   const schema = loadTsModule('src/db/schema.ts')
   const { products, priceDecisions, competitorOffers } = schema
   const { runPricing, applyDecision } = loadTsModule('src/lib/services/runner.ts')
+  const push = t.mock.method(loadTsModule('src/lib/store/connectors.ts'), 'pushToStore', async () => assert.fail('unexpected push'))
   const route = loadTsModule('src/app/api/decisions/[id]/route.ts')
   const productsRoute = loadTsModule('src/app/api/products/[id]/route.ts')
   const { createSessionToken, SESSION_COOKIE } = loadTsModule('src/lib/auth.ts')
@@ -42,7 +43,8 @@ test('PostgreSQL runner and authenticated review persist extracted offers and sc
     sku: fixture.product.sku, name: fixture.product.name, costPrice: fixture.product.costPrice, sourceType: 'torob',
   }).returning()
   try {
-    await runPricing({ trigger: 'manual', productIds: [product.id], runMode: 'shadow' })
+    // The operational relink workflow requires a live decision, even on this isolated fixture.
+    await runPricing({ trigger: 'manual', productIds: [product.id], runMode: 'live' })
     const [selectedProduct] = await db.select().from(products).where(eq(products.id, product.id))
     assert.equal(selectedProduct.torobPrk, null)
     assert.ok(selectedProduct.lastDecisionId)
@@ -76,6 +78,27 @@ test('PostgreSQL runner and authenticated review persist extracted offers and sc
     const trace = await route.GET(request('GET'), params)
     assert.equal(trace.status, 200)
     assert.equal((await trace.json()).offers.length, 2)
+
+    const shadow = await runPricing({ trigger: 'shadow', productIds: [product.id], runMode: 'shadow' })
+    const [shadowId] = shadow.decisionIds
+    assert.ok(shadowId > decisionId)
+    const shadowParams = { params: Promise.resolve({ id: String(shadowId) }) }
+    assert.equal((await route.GET(request('GET'), shadowParams)).status, 200)
+    assert.equal((await applyDecision(shadowId, { force: true })).code, 'SHADOW_DECISION_NOT_PUBLISHABLE')
+    const shadowCalls = fake.calls.length
+    const blocked = await route.POST(request('POST', {
+      action: 'relink_torob', torobUrl: `https://torob.com/p/${fixture.prk}/`, confirmIdentity: true,
+    }), shadowParams)
+    assert.equal(blocked.status, 409)
+    assert.equal(fake.calls.length, shadowCalls)
+    const [unchanged] = await db.select().from(products).where(eq(products.id, product.id))
+    assert.equal(unchanged.lastDecisionId, decisionId)
+    assert.equal(unchanged.torobLinkConfirmation, null)
+    assert.equal(unchanged.torobUrl, selectedProduct.torobUrl)
+    assert.equal(unchanged.torobPrk, selectedProduct.torobPrk)
+    const [pending] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId))
+    assert.equal(pending.status, 'pending_review')
+
     const callsBefore = fake.calls.length
     const relinked = await route.POST(request('POST', {
       action: 'relink_torob', torobUrl: `https://torob.com/p/${fixture.prk}/`, confirmIdentity: true,
@@ -109,6 +132,7 @@ test('PostgreSQL runner and authenticated review persist extracted offers and sc
     assert.equal(revised.torobLinkConfirmation, null)
     const stale = await applyDecision(next.id, { force: true })
     assert.equal(stale.code, 'TOROB_REVIEW_REQUIRED')
+    assert.equal(push.mock.callCount(), 0)
   } finally {
     await db.delete(products).where(eq(products.id, product.id))
   }

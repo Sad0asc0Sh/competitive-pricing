@@ -33,8 +33,10 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.ProfileNotFoundError = void 0;
 exports.resetBootstrapCache = resetBootstrapCache;
 exports.ensureDefaults = ensureDefaults;
+exports.requireProfile = requireProfile;
 exports.getProfileConfig = getProfileConfig;
 exports.findConfigConflicts = findConfigConflicts;
 exports.mergeConfig = mergeConfig;
@@ -178,13 +180,30 @@ async function runEnsureDefaults() {
     }
     bootstrapped = true;
 }
-async function getProfileConfig(profileId) {
-    await ensureDefaults();
+class ProfileNotFoundError extends Error {
+    constructor(id) {
+        super(`پروفایل انتخاب‌شده یافت نشد (#${id})`);
+    }
+}
+exports.ProfileNotFoundError = ProfileNotFoundError;
+// Validate an explicit override without bootstrapping defaults or reading provider secrets.
+async function requireProfile(profileId) {
+    const [profile] = await index_ts_1.db.select({ id: schema_1.pricingProfiles.id, name: schema_1.pricingProfiles.name })
+        .from(schema_1.pricingProfiles).where((0, drizzle_orm_1.eq)(schema_1.pricingProfiles.id, profileId)).limit(1);
+    if (!profile)
+        throw new ProfileNotFoundError(profileId);
+    return profile;
+}
+async function getProfileConfig(profileId, options) {
+    if (!options?.strict)
+        await ensureDefaults();
     if (profileId) {
         const r = await index_ts_1.db.select().from(schema_1.pricingProfiles).where((0, drizzle_orm_1.eq)(schema_1.pricingProfiles.id, profileId)).limit(1);
         if (r[0])
             return withProfileAudit(r[0]);
     }
+    if (options?.strict)
+        throw new ProfileNotFoundError(profileId);
     const d = await index_ts_1.db.select().from(schema_1.pricingProfiles).where((0, drizzle_orm_1.eq)(schema_1.pricingProfiles.isDefault, true)).limit(1);
     if (d[0])
         return withProfileAudit(d[0]);

@@ -1,5 +1,6 @@
 import { decisionPanels } from "@/lib/pricing/listing";
 import { toIsoString } from "@/lib/format";
+import { operationalDecisionFilter } from "@/lib/services/runner";
 import { db } from "@/db";
 import { competitorOffers, priceDecisions, products } from "@/db/schema";
 import type { TorobCandidateTrace, TorobInquiryReport } from "@/lib/pricing/types";
@@ -11,7 +12,7 @@ import {
   type ReviewRejectedItem,
   type ReviewSupervisorGate,
 } from "@/components/review-client";
-import { asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 
@@ -72,7 +73,7 @@ export default async function ReviewPage() {
       })
       .from(priceDecisions)
       .innerJoin(products, eq(products.id, priceDecisions.productId))
-      .where(inArray(priceDecisions.status, ["pending_review", "sync_failed", "pending_sync"]))
+      .where(and(operationalDecisionFilter, inArray(priceDecisions.status, ["pending_review", "sync_failed", "pending_sync"])))
       .orderBy(desc(priceDecisions.createdAt)),
     db
       .select({
@@ -83,7 +84,7 @@ export default async function ReviewPage() {
       })
       .from(priceDecisions)
       .innerJoin(products, eq(products.id, priceDecisions.productId))
-      .where(eq(priceDecisions.status, "rejected"))
+      .where(and(operationalDecisionFilter, eq(priceDecisions.status, "rejected")))
       .orderBy(desc(priceDecisions.createdAt))
       .limit(40),
   ]);

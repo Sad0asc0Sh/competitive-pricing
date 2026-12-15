@@ -138,12 +138,29 @@ async function runEnsureDefaults(): Promise<void> {
   bootstrapped = true;
 }
 
-export async function getProfileConfig(profileId?: number | null): Promise<{ id: number; name: string; config: PricingProfileConfig }> {
-  await ensureDefaults();
+export class ProfileNotFoundError extends Error {
+  constructor(id: number | null | undefined) {
+    super(`پروفایل انتخاب‌شده یافت نشد (#${id})`);
+  }
+}
+
+// Validate an explicit override without bootstrapping defaults or reading provider secrets.
+export async function requireProfile(profileId: number) {
+  const [profile] = await db.select({ id: pricingProfiles.id, name: pricingProfiles.name })
+    .from(pricingProfiles).where(eq(pricingProfiles.id, profileId)).limit(1);
+  if (!profile) throw new ProfileNotFoundError(profileId);
+  return profile;
+}
+
+export async function getProfileConfig(
+  profileId?: number | null, options?: { strict?: boolean },
+): Promise<{ id: number; name: string; config: PricingProfileConfig }> {
+  if (!options?.strict) await ensureDefaults();
   if (profileId) {
     const r = await db.select().from(pricingProfiles).where(eq(pricingProfiles.id, profileId)).limit(1);
     if (r[0]) return withProfileAudit(r[0]);
   }
+  if (options?.strict) throw new ProfileNotFoundError(profileId);
   const d = await db.select().from(pricingProfiles).where(eq(pricingProfiles.isDefault, true)).limit(1);
   if (d[0]) return withProfileAudit(d[0]);
   const any = await db.select().from(pricingProfiles).limit(1);

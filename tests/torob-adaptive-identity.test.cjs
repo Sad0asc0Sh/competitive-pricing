@@ -787,6 +787,54 @@ test('fresh evidence overrides stored sufficiency on fast gains, seller loss, dr
   }
 })
 
+test('one conflicting seller blocks every corroboratable row on a SubQ-approved tail panel', async (t) => {
+  const batches = subqMock(t)
+  const target = brandOnly + ' مدل RX4K'
+  const title = target.replace('RX4K', 'RX4-641K')
+  const known = panel('existing', target, 2)
+  const scored = match(target, title)
+  assert.equal(scored.codeRelation, 'tail')
+  assert.equal(scored.supportsSubqApproval, true)
+  const config = structuredClone(load('src/lib/pricing/types.ts').DEFAULT_PROFILE_CONFIG)
+  const { runPricingPipeline } = load('src/lib/pricing/engine.ts')
+  for (const conflict of [false, true]) {
+    const candidate = panel('candidate', title, 7)
+    const [, , shared, own, missing, incomplete, control] = candidate.offers
+    shared.shopId = known.offers[0].shopId
+    shared.shopName = known.offers[0].shopName
+    config.filters.ownShopIds = [own.shopId]
+    missing.listingTitle = null
+    incomplete.listingTitle = kind
+    // Change only the last row. The same four rows are eligible before the batch.
+    control.listingTitle = conflict ? title.replace(/K$/, 'P') : null
+    const before = inspectSellerOffers({ productName: target }, parseTitle(target), scored, candidate.offers,
+      { complete: true, truncated: false, cardSource: 'product_details' })
+    assert.deepEqual(before.subqCorroboratableOffers, [0, 1, 2, 3])
+    assert.equal(before.sellerAssessments.filter((s) => s.conflictingAttributes.length).length, Number(conflict))
+    assert.ok(before.sellerAssessments.slice(0, 6).every((s) => s.status === 'REVIEW_REQUIRED'))
+    const source = await resolveTorobSource(fixture([known, candidate], {
+      productName: target, knownPrkHints: [confirmed(known.prk, target)],
+      matchConfig: { subqIdentityConfig: subq, ownShopIds: config.filters.ownShopIds },
+    }))
+    const report = source.torob
+    const ev = report.panelEvidence.find((p) => p.prk === candidate.prk)
+    assert.deepEqual(report.subqBatchIdentity.confirmedPrks, [candidate.prk])
+    assert.deepEqual([ev.localScore, ev.subqScorePct, ev.identityStatus], [74, 99, 'MATCH_CONFIRMED'])
+    const statuses = ev.sellerAssessments.map((s) => s.status)
+    assert.deepEqual(statuses.slice(0, 4), Array(4).fill(conflict ? 'REVIEW_REQUIRED' : 'MATCH_CONFIRMED'))
+    assert.deepEqual(statuses.slice(4), ['REVIEW_REQUIRED', 'REVIEW_REQUIRED', conflict ? 'IDENTITY_MISMATCH' : 'REVIEW_REQUIRED'])
+    assert.equal(ev.confirmedCompetitorCount, conflict ? 0 : 3)
+    assert.equal(report.selectedPanelPrks.includes(candidate.prk), !conflict)
+    assert.equal(report.uniqueConfirmedExternalSellers, conflict ? 2 : 4)
+    const result = runPricingPipeline(source, { productId: 1, productName: target, now, costPrice: 350000, config })
+    const included = result.offers.filter((o) => o.included)
+    assert.ok(included.every((o) => o.torobIdentity.status === 'MATCH_CONFIRMED' && o.shopId !== own.shopId))
+    assert.equal(included.filter((o) => o.shopId === shared.shopId).length, 1)
+    assert.equal(included.filter((o) => o.torobIdentity.prk === candidate.prk).length, conflict ? 0 : 2)
+  }
+  assert.deepEqual(batches, [[title], [title]])
+})
+
 test('the manual API validates each deep option before starting a run and forwards a single product', async (t) => {
   t.mock.method(load('src/lib/auth.ts'), 'requireAdminAuth', async () => null)
   const runner = t.mock.method(load('src/lib/services/runner.ts'), 'runPricing', async () => ({ runId: 18 }))
@@ -812,6 +860,98 @@ test('the manual API validates each deep option before starting a run and forwar
     assert.equal((await post(body)).status, 200)
     const [opts] = runner.mock.calls.at(-1).arguments
     for (const key of Object.keys(body)) assert.deepEqual(opts[key], body[key])
+  }
+})
+
+const postRun = (body) => load('src/app/api/runs/route.ts').POST(
+  new Request('http://localhost/api/runs', { method: 'POST', body: JSON.stringify(body) }))
+const shadowRequest = { runMode: 'shadow', profileId: 77, productIds: [10] }
+
+test('only an authenticated single-product shadow request may override a profile at both boundaries', async (t) => {
+  const auth = t.mock.method(load('src/lib/auth.ts'), 'requireAdminAuth', async () => new Response(null, { status: 401 }))
+  const bootstrap = load('src/lib/services/bootstrap.ts')
+  const lookup = t.mock.method(bootstrap, 'requireProfile', async (id) => {
+    if (id !== shadowRequest.profileId) throw new bootstrap.ProfileNotFoundError(id)
+    return { id, name: 'validation' }
+  })
+  const service = load('src/lib/services/runner.ts')
+  const direct = service.runPricing
+  const runner = t.mock.method(service, 'runPricing', async () => ({ runId: 1 }))
+  assert.equal((await postRun(shadowRequest)).status, 401)
+  auth.mock.mockImplementation(async () => null)
+  for (const change of [
+    { runMode: 'live' }, { runMode: 'simulate' }, { runMode: undefined }, { runMode: undefined, trigger: 'shadow' },
+    { isSimulated: true }, { isSimulated: 'false' }, { manualOffers: [{ shopName: 'a', price: 42 }] },
+    { manualOffers: { 10: [{ shopName: 'b', price: 42 }] } }, { manualOffers: null },
+    { category: '' }, { category: 'any' }, { cardRangeFrom: 0 }, { cardRangeTo: 1 }, { cardRangeTo: null },
+    { trigger: 'schedule' }, { triggeredBy: 'scheduled' },
+    ...[undefined, null, 10, [], [0], [-4], [1.5], ['10'], [true], [10, 11], [10, 10]].map((productIds) => ({ productIds })),
+    ...[null, 0, -1, 0.1, '77', false, [], {}, 2147483648].map((profileId) => ({ profileId })),
+  ]) {
+    const body = { ...shadowRequest, ...change }
+    assert.equal((await postRun(body)).status, 400, JSON.stringify(change))
+    await assert.rejects(direct(body), /پروفایل/)
+  }
+  assert.equal(lookup.mock.callCount(), 0)
+  const missing = { ...shadowRequest, profileId: 78 }
+  assert.equal((await postRun(missing)).status, 404)
+  await assert.rejects(direct(missing), bootstrap.ProfileNotFoundError)
+  assert.equal(runner.mock.callCount(), 0)
+  for (const forceDeepDiscovery of [true, false]) {
+    const body = { ...shadowRequest, forceDeepDiscovery, discoveryMode: forceDeepDiscovery ? 'extended' : 'interactive' }
+    assert.equal((await postRun(body)).status, 200)
+    const [opts] = runner.mock.calls.at(-1).arguments
+    for (const key of Object.keys(body)) assert.deepEqual(opts[key], body[key])
+  }
+  assert.equal(runner.mock.callCount(), 2)
+})
+
+test('experimental decisions are read-only even for authenticated actions, human edits and forced retries', async (t) => {
+  const auth = t.mock.method(load('src/lib/auth.ts'), 'requireAdminAuth', async () => new Response(null, { status: 401 }))
+  const service = load('src/lib/services/runner.ts')
+  const { POST } = load('src/app/api/decisions/[id]/route.ts')
+  const rerun = t.mock.method(service, 'runPricing', async () => assert.fail('unexpected live run'))
+  const push = t.mock.method(load('src/lib/store/connectors.ts'), 'pushToStore', async () => assert.fail('unexpected push'))
+  const db = load('src/db/index.ts')
+  const original = db.db
+  t.after(() => { db.db = original })
+  let decision
+  const reads = t.mock.fn((table) => {
+    assert.equal(table, load('src/db/schema.ts').priceDecisions)
+    return { where: () => ({ limit: async () => [decision] }) }
+  })
+  // No mutation or product read is available to any of the paths under test.
+  db.db = { select: () => ({ from: reads }) }
+  const post = (action, force = false) => POST(new Request('http://localhost/api/decisions/9', {
+    method: 'POST', body: JSON.stringify({ action, force, finalPrice: 610000, torobUrl: 'https://torob.com/p/test-link/', confirmIdentity: true }),
+  }), { params: Promise.resolve({ id: '9' }) })
+  assert.equal((await post('reject')).status, 401)
+  assert.equal(reads.mock.callCount(), 0)
+  auth.mock.mockImplementation(async () => null)
+  for (const origin of [
+    { validationSource: 'shadow_torob' }, { validationSource: 'simulated' },
+    { isSimulated: true }, { source: 'simulate', validationSource: null },
+  ]) {
+    decision = { id: 9, productId: 10, steps: [], status: 'pending_review', source: 'torob', basePrice: 610000,
+      finalPrice: 610000, isSimulated: false, validationSource: 'live_torob', ...origin }
+    const code = origin.validationSource === 'shadow_torob' ? 'SHADOW_DECISION_NOT_PUBLISHABLE' : 'SIMULATED_DECISION_BLOCKED'
+    for (const action of ['approve', 'apply', 'relink_torob', 'reject', 'retry_sync', 'force']) {
+      for (const force of [false, true]) {
+        const res = await post(action, force)
+        assert.equal(res.status, 409, action)
+        assert.equal((await res.json()).code, code)
+      }
+    }
+    assert.equal((await service.applyDecision(9, { force: true })).code, code)
+    assert.equal((await service.applyDecisionToStore(9)).code, code)
+    assert.equal((await service.retryDecisionSync(9, { force: true })).code, code)
+    assert.equal((await service.applyHumanOverrideToDecision(9, { finalPrice: 610000 })).ok, false)
+    await service.rejectDecision(9)
+  }
+  assert.equal(rerun.mock.callCount(), 0)
+  assert.equal(push.mock.callCount(), 0)
+  for (const validationSource of [undefined, null, 'live_torob']) {
+    assert.equal(service.isExperimentalDecision({ source: 'torob', validationSource }), false)
   }
 })
 
@@ -972,6 +1112,200 @@ for (const fast of [true, false]) {
 }
 
 const testUrl = process.env.TOROB_TEST_DATABASE_URL
+
+// Session-local tables keep the queue tests independent of all other PostgreSQL test workers.
+async function shadowDatabase(t) {
+  const url = new URL(testUrl)
+  assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.pathname.endsWith('_test'))
+  const client = new (require('pg').Client)({ connectionString: testUrl })
+  await client.connect()
+  const database = load('src/db/index.ts')
+  const original = database.db
+  const bootstrap = load('src/lib/services/bootstrap.ts')
+  t.after(async () => {
+    database.db = original
+    bootstrap.resetBootstrapCache()
+    await client.query('ROLLBACK')
+    await client.end()
+  })
+  await client.query('BEGIN')
+  for (const table of ['products', 'pricing_profiles', 'price_runs', 'price_decisions', 'competitor_offers',
+    'activity_logs', 'discount_campaigns', 'schedules', 'torob_catalog_cards', 'product_torob_links']) {
+    await client.query(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL) ON COMMIT DROP`)
+  }
+  // Only the test table accepts the legacy null marker.
+  await client.query('ALTER TABLE pg_temp.price_decisions ALTER COLUMN validation_source DROP NOT NULL')
+  database.db = require('drizzle-orm/node-postgres').drizzle(client)
+  require('./helpers/product-lock-pool.cjs').installLockPool(t)
+  database.pool.query = client.query.bind(client)
+  bootstrap.resetBootstrapCache({ bootstrapped: true })
+  const config = structuredClone(load('src/lib/pricing/types.ts').DEFAULT_PROFILE_CONFIG)
+  config.supervisor.mode = 'local_instant_only'
+  config.discovery.hybridIndexEnabled = false
+  await client.query('INSERT INTO pricing_profiles (id,name,is_default,config) VALUES (1,$1,true,$2)', ['base', config])
+  await client.query('INSERT INTO products (id,sku,name,cost_price,profile_id,needs_refresh) VALUES (10,$1,$2,350000,1,true)',
+    ['10', productName])
+  const push = t.mock.method(load('src/lib/store/connectors.ts'), 'pushToStore', async () => ({ ok: true, message: 'fixture' }))
+  return { client, config, push, bootstrap, runner: load('src/lib/services/runner.ts') }
+}
+
+test('PostgreSQL shadow profile reports and learns twice while operational state stays intact, including simulation', { skip: !testUrl }, async (t) => {
+  const { client, config, push, runner } = await shadowDatabase(t)
+  t.mock.method(load('src/lib/auth.ts'), 'requireAdminAuth', async () => null)
+  const batches = subqMock(t)
+  t.mock.method(load('src/lib/ai/config.ts'), 'resolveSubqRuntime', async () => ({ ...subq, providerDisabled: false }))
+  const name = 'Hybrid validation fixture'
+  config.supervisor.mode = 'hybrid_subq_and_local'
+  await client.query('INSERT INTO pricing_profiles (id,name,config) VALUES (77,$1,$2)', [name, config])
+  await client.query(`INSERT INTO price_decisions (product_id,source,status,validation_source)
+    VALUES (10,'torob','pending_review',NULL),(10,'torob','pending_review','live_torob')`)
+  await client.query(`UPDATE products SET last_decision_id=(SELECT max(id) FROM price_decisions),
+    current_hard_floor_price=355000, replacement_cost=355555, replacement_cost_at=now(),
+    selected_supplier_name='original', last_checked_at=now() - interval '1 day'`)
+  const state = async () => (await client.query(`SELECT to_jsonb(p)-'identity_memory' AS product,
+    (SELECT to_jsonb(f) FROM pricing_profiles f WHERE f.id=1) AS base,
+    (SELECT jsonb_agg(d ORDER BY d.id) FROM price_decisions d WHERE d.validation_source IS NULL OR d.validation_source='live_torob') AS live
+    FROM products p WHERE p.id=10`)).rows[0]
+  const before = await state()
+  const seed = panel('seed', productName, 4)
+  const variant = panel('tail', expanded)
+  const fetch = t.mock.method(load('src/lib/sources/registry.ts'), 'fetchFromSource', async (p) =>
+    resolveTorobSource(fixture([seed, variant], {
+      now: new Date(), identityMemory: p.identityMemory, knownPrkHints: p.knownPrkHints,
+      forceDeepDiscovery: p.forceDeepDiscovery, matchConfig: p.matchConfig,
+      similar: async () => ({ data: { products: [row(variant)] } }),
+    })))
+  const learning = async () => (await client.query(`SELECT identity_memory,
+    (SELECT jsonb_agg(l ORDER BY l.prk) FROM product_torob_links l WHERE product_id=10) AS links
+    FROM products WHERE id=10`)).rows[0]
+  for (const forceDeepDiscovery of [true, false]) {
+    const discoveryMode = forceDeepDiscovery ? 'extended' : 'interactive'
+    const response = await postRun({ ...shadowRequest, forceDeepDiscovery, discoveryMode })
+    const summary = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(summary.pendingReview, 1, summary.lastError)
+    assert.deepEqual([summary.profileId, summary.profileName], [77, name])
+    const { rows: [decision] } = await client.query('SELECT * FROM price_decisions WHERE run_id=$1', [summary.runId])
+    assert.equal(decision.validation_source, 'shadow_torob')
+    const step = (key) => decision.steps.find((s) => s.step === key).data
+    for (const key of ['subq_identity_review', 'shadow_validation', 'torob_inquiry']) {
+      assert.deepEqual([step(key).profileId, step(key).profileName], [77, name], key)
+    }
+    assert.equal(step('subq_identity_review').supervisor.mode, config.supervisor.mode)
+    assert.equal(step('torob_inquiry').coverage.mode, discoveryMode)
+    assert.equal(step('torob_inquiry').discoveryPath, forceDeepDiscovery ? 'deep_discovery' : 'fast_known_prks')
+    assert.equal(step('torob_inquiry').subqCalls, forceDeepDiscovery ? 1 : 0)
+    const learned = await learning()
+    assert.deepEqual(learned.links.map((link) => link.prk), ['seed', 'tail'])
+    assert.deepEqual(learned.identity_memory.verifiedAliases.map((alias) => alias.sourcePrk), ['tail'])
+    assert.deepEqual(await state(), before)
+  }
+  assert.equal(fetch.mock.calls[1].arguments[0].identityMemory.verifiedAliases[0].sourcePrk, 'tail')
+  assert.equal(batches.length, 1)
+  const learned = await learning()
+  for (const options of [{ runMode: 'simulate' }, { isSimulated: true }, { manualOffers: [{ shopName: 'a', price: 600000 }] }]) {
+    const summary = await runner.runPricing({ ...options, productIds: [10] })
+    assert.equal(summary.runMode, 'simulate')
+    assert.equal(summary.pendingReview, 1, summary.lastError)
+    assert.deepEqual(await state(), before)
+    assert.deepEqual(await learning(), learned)
+    await runner.rejectDecision(summary.decisionIds[0])
+    assert.deepEqual(await state(), before)
+  }
+  assert.equal(push.mock.callCount(), 0)
+})
+
+test('PostgreSQL deleted profile fails at execution without default fallback or any inquiry', { skip: !testUrl }, async (t) => {
+  const { client, bootstrap, config, push } = await shadowDatabase(t)
+  t.mock.method(load('src/lib/auth.ts'), 'requireAdminAuth', async () => null)
+  const fetch = t.mock.method(load('src/lib/sources/registry.ts'), 'fetchFromSource', async () => assert.fail('unexpected inquiry'))
+  assert.equal((await postRun(shadowRequest)).status, 404)
+  assert.equal((await client.query('SELECT id FROM price_runs')).rowCount, 0)
+  await client.query("INSERT INTO pricing_profiles (id,name,config) VALUES (77,'temporary',$1)", [config])
+  const getProfileConfig = bootstrap.getProfileConfig
+  const lookup = t.mock.method(bootstrap, 'getProfileConfig', async (...args) => {
+    await client.query('DELETE FROM pricing_profiles WHERE id=77')
+    return getProfileConfig(...args)
+  })
+  const response = await postRun(shadowRequest)
+  const summary = await response.json()
+  assert.equal(response.status, 404)
+  assert.equal(summary.errorCode, 'PROFILE_NOT_FOUND')
+  assert.equal(summary.failed, 1)
+  assert.equal(lookup.mock.callCount(), 1)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(push.mock.callCount(), 0)
+  assert.equal((await getProfileConfig(77)).id, 1) // ordinary callers retain legacy behavior
+  assert.deepEqual((await client.query('SELECT profile_id,last_decision_id FROM products')).rows, [{ profile_id: 1, last_decision_id: null }])
+})
+
+test('PostgreSQL recovery and sync exclude experiments before limits and latest selection, including legacy live rows', { skip: !testUrl }, async (t) => {
+  const { client, runner, push } = await shadowDatabase(t)
+  const add = (id, marker, status = 'pending_sync', simulated = false, source = 'torob') =>
+    client.query(`INSERT INTO price_decisions
+      (id, product_id, source, status, is_simulated, validation_source, created_at, base_price, final_price, push_status)
+      VALUES ($1,10,$2,$3,$4,$5,now() - interval '30 minutes',610000,610000,$6)`,
+    [id, source, status, simulated, marker, status === 'applied' ? 'pushed' : null])
+  const get = async (id) => (await client.query('SELECT * FROM price_decisions WHERE id=$1', [id])).rows[0]
+  await add(1, 'shadow_torob')
+  await add(2, 'simulated', 'sync_failed')
+  await add(3, 'live_torob', 'pending_sync', true)
+  await add(4, null, 'pending_sync', false, 'simulate')
+  await add(5, null)
+  await add(50, 'shadow_torob', 'applied')
+  await add(51, 'simulated')
+  const experiments = async () => (await client.query(
+    'SELECT * FROM price_decisions WHERE id IN (1, 2, 3, 4, 50, 51) ORDER BY id')).rows
+  const snapshots = await experiments()
+  const sent = () => push.mock.calls.map((c) => c.arguments[0].decisionId)
+  assert.equal(await runner.recoverStuckAppliedDecisions(1), 1)
+  assert.deepEqual(sent(), [5])
+  assert.equal((await get(5)).status, 'applied')
+  await add(6, 'live_torob', 'sync_failed')
+  await add(7, null)
+  // The newer operational row is beyond the first batch. No stale price may go out.
+  const first = await runner.reconcilePendingDecisions({ limit: 1, force: true })
+  assert.deepEqual([first.checked, first.superseded, first.synced], [1, 1, 0])
+  assert.equal((await get(6)).status, 'superseded')
+  assert.deepEqual(sent(), [5])
+  const second = await runner.reconcilePendingDecisions({ productId: 10, force: true })
+  assert.deepEqual([second.checked, second.superseded, second.synced], [1, 0, 1])
+  assert.deepEqual(sent(), [5, 7])
+  await add(8, null)
+  await add(9, 'live_torob')
+  assert.equal(await runner.recoverStuckAppliedDecisions(), 2)
+  assert.equal((await get(8)).status, 'superseded')
+  assert.deepEqual(sent(), [5, 7, 9])
+  assert.equal(await runner.recoverStuckAppliedDecisions(), 0)
+  assert.equal((await runner.reconcilePendingDecisions()).checked, 0)
+  assert.deepEqual(await experiments(), snapshots)
+})
+
+test('PostgreSQL operational review filters precede latest selection and live runs leave experimental reviews alone', { skip: !testUrl }, async (t) => {
+  const { client, runner, push } = await shadowDatabase(t)
+  const { db } = load('src/db/index.ts')
+  const { priceDecisions } = load('src/db/schema.ts')
+  const { desc } = require('drizzle-orm')
+  const latest = async () => (await db.select({ id: priceDecisions.id }).from(priceDecisions)
+    .where(runner.operationalDecisionFilter).orderBy(desc(priceDecisions.id)).limit(1))[0].id
+  await client.query(`INSERT INTO price_decisions (product_id,source,status,validation_source)
+    VALUES (10,'torob','pending_review',NULL),(10,'torob','pending_review','live_torob'),
+      (10,'torob','pending_review','shadow_torob'),(10,'simulate','pending_review','simulated')`)
+  const { rows } = await client.query('SELECT id FROM price_decisions ORDER BY id')
+  assert.equal(await latest(), rows[1].id)
+  // A pre-hardening last_decision_id must not be sent by the live campaign expiry guard.
+  await client.query(`UPDATE products SET last_decision_id=$1,current_campaign='timed_sale',
+    current_campaign_ends_at=now() + interval '1 minute',current_final_price=610000`, [rows[2].id])
+  const source = await resolveTorobSource(fixture([panel('live', productName, 4)], { matchConfig: {} }))
+  t.mock.method(load('src/lib/sources/registry.ts'), 'fetchFromSource', async () => source)
+  const run = await runner.runPricing({ runMode: 'live', productIds: [10] })
+  assert.equal(run.pendingReview, 1, run.lastError)
+  assert.equal(await latest(), run.decisionIds[0])
+  assert.deepEqual((await client.query('SELECT status FROM price_decisions ORDER BY id')).rows.map((d) => d.status),
+    ['superseded', 'superseded', 'pending_review', 'pending_review', 'pending_review'])
+  assert.equal(push.mock.callCount(), 0)
+})
+
 test('PostgreSQL round trip retains catalog evidence and identity across simulation, failed reads and drift', { skip: !testUrl }, async (t) => {
   const url = new URL(testUrl)
   assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.pathname.endsWith('_test'))

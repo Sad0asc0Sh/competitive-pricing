@@ -63,18 +63,22 @@ export async function POST(req: Request, { params }: Ctx) {
     torobUrl?: string;
     confirmIdentity?: boolean;
   };
-  const action = body.action;
-  const force = body.force === true;
+  const [d] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId)).limit(1);
+  if (!d) {
+    return NextResponse.json({ ok: false, error: "تصمیم یافت نشد", message: "تصمیم یافت نشد" }, { status: 404 });
+  }
+  // All POST actions, including relinking and forced retries, require an operational decision.
+  const block = runnerService.experimentalDecisionBlock(d);
+  if (block) return NextResponse.json({ ...block, error: block.message }, { status: 409 });
+
+  const action = body?.action;
+  const force = body?.force === true;
   if (action === "reject") {
     await runnerService.rejectDecision(decisionId);
     return NextResponse.json({ ok: true, message: "تصمیم رد شد" });
   }
 
   if (action === "relink_torob") {
-    const [d] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId)).limit(1);
-    if (!d) {
-      return NextResponse.json({ ok: false, error: "تصمیم یافت نشد", message: "تصمیم یافت نشد" }, { status: 404 });
-    }
     const rawUrl = typeof body.torobUrl === "string" ? body.torobUrl.trim() : "";
     const prk = extractPrk(rawUrl, rawUrl);
     if (!prk || prk.length < 3) {
@@ -130,10 +134,6 @@ export async function POST(req: Request, { params }: Ctx) {
     return NextResponse.json({ ok: false, error: "action نامعتبر" }, { status: 400 });
   }
 
-  const [d] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId)).limit(1);
-  if (!d) {
-    return NextResponse.json({ ok: false, error: "تصمیم یافت نشد", message: "تصمیم یافت نشد" }, { status: 404 });
-  }
   const [p] = await db.select().from(products).where(eq(products.id, d.productId)).limit(1);
 
   const hasHumanOverride =

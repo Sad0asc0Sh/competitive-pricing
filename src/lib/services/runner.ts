@@ -22,8 +22,8 @@ import { fetchFromSource, isAllowedSourceType } from "@/lib/sources/registry";
 import { extractPrk } from "@/lib/sources/torob";
 import { loadProductDiscoveryHints, persistDiscoveryGraphAndCatalog } from "@/lib/sources/torob-index";
 import { buildIdempotencyKey, pushToStore, type PushResult } from "@/lib/store/connectors";
-import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { ensureDefaults, getProfileConfig, logActivity } from "./bootstrap";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, not, or, sql } from "drizzle-orm";
+import { ensureDefaults, getProfileConfig, logActivity, ProfileNotFoundError, requireProfile } from "./bootstrap";
 
 const PG_INT4_MIN = -2_147_483_648;
 const PG_INT4_MAX = 2_147_483_647;
@@ -46,6 +46,30 @@ const MAX_AUTO_SYNC_ATTEMPTS = 5;
 export type RunMode = "live" | "shadow" | "simulate";
 export type ValidationSource = "live_torob" | "shadow_torob" | "simulated";
 
+type DecisionOrigin = Pick<PriceDecision, "source" | "validationSource" | "isSimulated">;
+
+export function isExperimentalDecision(d: DecisionOrigin): boolean {
+  return d.isSimulated || d.validationSource === "shadow_torob" || d.validationSource === "simulated" || d.source === "simulate";
+}
+
+// SQL counterpart of isExperimentalDecision. Legacy NULL markers are operational.
+// Apply this before ordering, limiting or choosing one decision per product.
+export const operationalDecisionFilter = sql<boolean>`(
+  ${priceDecisions.isSimulated} IS NOT TRUE
+  AND ${priceDecisions.validationSource} IS DISTINCT FROM 'shadow_torob'
+  AND ${priceDecisions.validationSource} IS DISTINCT FROM 'simulated'
+  AND ${priceDecisions.source} IS DISTINCT FROM 'simulate'
+)`;
+
+export function experimentalDecisionBlock(d: DecisionOrigin) {
+  if (!isExperimentalDecision(d)) return null;
+  return {
+    ok: false as const,
+    code: d.validationSource === "shadow_torob" ? "SHADOW_DECISION_NOT_PUBLISHABLE" : "SIMULATED_DECISION_BLOCKED",
+    message: "تصمیم سایه یا شبیه‌سازی فقط برای بررسی است و امکان تغییر یا ارسال به فروشگاه ندارد",
+  };
+}
+
 export interface RunOptions {
   trigger?: "manual" | "schedule" | "api" | "shadow";
   triggeredBy?: "manual" | "scheduled" | "schedule" | "api" | "shadow";
@@ -67,9 +91,22 @@ export interface RunOptions {
   forceDeepDiscovery?: boolean;
 }
 
+export function isSingleShadowProfileRun(opts: RunOptions): boolean {
+  const validId = (id: unknown) => typeof id === "number" && Number.isInteger(id) && id > 0 && id <= PG_INT4_MAX;
+  return validId(opts.profileId) && opts.runMode === "shadow" &&
+    (opts.isSimulated === undefined || opts.isSimulated === false) &&
+    (opts.manualOffers === undefined || (Array.isArray(opts.manualOffers) && opts.manualOffers.length === 0)) &&
+    Array.isArray(opts.productIds) && opts.productIds.length === 1 && validId(opts.productIds[0]) &&
+    opts.category === undefined && opts.cardRangeFrom === undefined && opts.cardRangeTo === undefined &&
+    opts.trigger !== "schedule" && opts.triggeredBy !== "schedule" && opts.triggeredBy !== "scheduled";
+}
+
 export interface RunSummary {
   runId: number;
   runMode?: RunMode;
+  profileId?: number;
+  profileName?: string;
+  errorCode?: "PROFILE_NOT_FOUND";
   isSimulated?: boolean;
   total: number;
   applied: number;
@@ -279,6 +316,7 @@ async function computeOwnDiscountContext(
       .from(priceDecisions)
       .where(
         and(
+          operationalDecisionFilter,
           eq(priceDecisions.productId, productId),
           eq(priceDecisions.status, "applied"),
           eq(priceDecisions.pushStatus, "pushed"),
@@ -316,6 +354,7 @@ async function loadOwnRecentPrices(
       .from(priceDecisions)
       .where(
         and(
+          operationalDecisionFilter,
           eq(priceDecisions.productId, productId),
           eq(priceDecisions.status, "applied"),
           eq(priceDecisions.pushStatus, "pushed"),
@@ -327,6 +366,25 @@ async function loadOwnRecentPrices(
     // گارد کمکی است؛ خطای دیتابیس جریان قیمت‌گذاری را نمی‌شکند
   }
   return Array.from(out);
+}
+
+// Check the whole operational queue, even when the newer row falls outside this batch's limit.
+async function supersedeOlderSync(d: PriceDecision): Promise<ApplyDecisionResult | undefined> {
+  const [newer] = await db.select({ id: priceDecisions.id }).from(priceDecisions)
+    .where(and(
+      operationalDecisionFilter,
+      eq(priceDecisions.productId, d.productId),
+      inArray(priceDecisions.status, ["applied", "pending_sync", "sync_failed"]),
+      gt(priceDecisions.id, d.id),
+    ))
+    .orderBy(desc(priceDecisions.id))
+    .limit(1);
+  if (!newer) return;
+  const message = `تصمیم جدیدتر #${newer.id} برای همگام‌سازی این محصول ثبت شده است (superseded)`;
+  await db.update(priceDecisions)
+    .set({ status: "superseded", pushStatus: "superseded", pushError: message, lastPushAttemptAt: new Date() })
+    .where(and(operationalDecisionFilter, eq(priceDecisions.id, d.id)));
+  return { ok: false, code: "DECISION_SUPERSEDED", status: "superseded", pushStatus: "superseded", message };
 }
 
 /**
@@ -341,6 +399,7 @@ export async function recoverStuckAppliedDecisions(limit = 50): Promise<number> 
       .from(priceDecisions)
       .where(
         and(
+          operationalDecisionFilter,
           or(
             and(eq(priceDecisions.status, "applied"), isNull(priceDecisions.pushStatus), lt(priceDecisions.createdAt, cutoff)),
             and(
@@ -355,33 +414,8 @@ export async function recoverStuckAppliedDecisions(limit = 50): Promise<number> 
       .limit(limit);
 
     for (const d of stuck) {
-      // اگر تصمیم جدیدتری برای همین محصول با موفقیت push شده، بازپخش تصمیم قدیمی
-      // قیمت فروشگاه را عقب می‌برد؛ قدیمی را superseded علامت می‌زنیم.
-      const [newerPushed] = await db
-        .select({ id: priceDecisions.id })
-        .from(priceDecisions)
-        .where(
-          and(
-            eq(priceDecisions.productId, d.productId),
-            eq(priceDecisions.status, "applied"),
-            eq(priceDecisions.pushStatus, "pushed"),
-            gt(priceDecisions.id, d.id),
-          ),
-        )
-        .limit(1);
-      if (newerPushed) {
-        await db
-          .update(priceDecisions)
-          .set({
-            status: "superseded",
-            pushStatus: "superseded",
-            pushError: `تصمیم جدیدتر #${newerPushed.id} قبلاً push شده است (recovery superseded)`,
-            lastPushAttemptAt: new Date(),
-          })
-          .where(eq(priceDecisions.id, d.id));
-        continue;
-      }
-
+      if (isExperimentalDecision(d)) continue;
+      if (await supersedeOlderSync(d)) continue;
       const res = await applyDecision(d.id, null);
       if (!res.ok) {
         await db
@@ -407,6 +441,11 @@ export async function recoverStuckAppliedDecisions(limit = 50): Promise<number> 
 }
 
 export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
+  // Direct service callers must obey the same scope as POST /api/runs, before any recovery or writes.
+  if (opts.profileId !== undefined && !isSingleShadowProfileRun(opts)) {
+    throw new Error("انتخاب پروفایل فقط برای اجرای سایه روی یک محصول مجاز است");
+  }
+  const override = opts.profileId !== undefined ? await requireProfile(opts.profileId) : undefined;
   const rawTrigger = opts.trigger ?? opts.triggeredBy ?? "manual";
   const normalizedTrigger = rawTrigger === "scheduled" ? "schedule" : rawTrigger;
   const hasManualOffers =
@@ -469,6 +508,7 @@ export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
 
   const summary: RunSummary = {
     runId: run.id,
+    ...(override && { profileId: override.id, profileName: override.name }),
     runMode,
     isSimulated,
     total: targets.length,
@@ -558,7 +598,7 @@ export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
           manualSupplierQuotes: opts.manualSupplierQuotes,
           runMode,
           isSimulated,
-          profileIdOverride: opts.profileId,
+          profileIdOverride: override?.id,
           discoveryMode: opts.discoveryMode,
           forceDeepDiscovery: opts.forceDeepDiscovery,
         });
@@ -576,6 +616,7 @@ export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
         }
       } catch (e) {
         summary.failed++;
+        if (e instanceof ProfileNotFoundError) summary.errorCode = "PROFILE_NOT_FOUND";
         const errMsg = e instanceof Error ? e.message : String(e);
         if (!summary.lastError) summary.lastError = errMsg;
         await logActivity(
@@ -722,6 +763,14 @@ export async function runPricing(opts: RunOptions = {}): Promise<RunSummary> {
   return summary;
 }
 
+// Prior versions could leave an experimental ID on a product. Never use one for a campaign push.
+async function hasExperimentalPointer(p: Product) {
+  if (!p.lastDecisionId) return false;
+  const [experimental] = await db.select({ id: priceDecisions.id }).from(priceDecisions)
+    .where(and(eq(priceDecisions.id, p.lastDecisionId), not(operationalDecisionFilter))).limit(1);
+  return Boolean(experimental);
+}
+
 async function runExpiryGuard(
   targets: Product[],
   appliedProductIds: Set<number>,
@@ -737,6 +786,7 @@ async function runExpiryGuard(
     if (!isActiveCampaign || !endsAt) continue;
     const remainingMs = endsAt.getTime() - now;
     if (remainingMs <= 0 || remainingMs > horizonMs) continue;
+    if (await hasExperimentalPointer(p)) continue;
 
     const safePrice = p.currentFinalPrice || p.currentBasePrice || 0;
     const { effectiveCostPrice: realCost, hardFloorPrice: hardFloor } = await currentSupply(p);
@@ -827,7 +877,10 @@ async function priceOneProduct(
     );
   }
 
-  const { config, id: profileId, name: profileName } = await getProfileConfig(opts?.profileIdOverride ?? product.profileId);
+  // Re-read after acquiring the product lock. A deleted override must never select the default profile.
+  const { config, id: profileId, name: profileName } = await getProfileConfig(
+    opts?.profileIdOverride ?? product.profileId, { strict: opts?.profileIdOverride !== undefined },
+  );
   const supplierQuotes = manualSupplierQuotes ?? product.supplierQuotes ?? [];
   const supervisor = config.supervisor;
   const rejectBelowPct = supervisor.gates?.identity_match?.rejectBelowPct ?? supervisor.rejectBelowPct ?? 45;
@@ -941,9 +994,12 @@ async function priceOneProduct(
     discountContext,
   };
   const result = runPricingPipeline(source, pricingContext);
+  const operational = !isExperimentalDecision({ isSimulated, validationSource, source: source.source });
   if (source.torob && result.torobInquiry) {
     const trace = source.torob;
-    const diagnostics: TorobDiscoveryMetrics = {
+    const diagnostics = {
+      profileId,
+      profileName,
       discoveryPath: trace.discoveryPath,
       discoveryPathReason: trace.discoveryPathReason,
       marketCoverageStatus: trace.marketCoverageStatus,
@@ -966,7 +1022,7 @@ async function priceOneProduct(
       driftFallbackTriggered: trace.driftFallbackTriggered,
       driftedPrks: trace.driftedPrks,
       missingConfirmedPrks: trace.missingConfirmedPrks,
-    };
+    } satisfies TorobDiscoveryMetrics & { profileId: number; profileName: string };
     Object.assign(result.torobInquiry, diagnostics);
     for (const step of result.steps) {
       if (step.step === "torob_inquiry") step.data = { ...step.data, ...diagnostics };
@@ -1059,7 +1115,7 @@ async function priceOneProduct(
     hasFinalPrice: Boolean(result.finalPrice),
     torobStatus: result.torobInquiry?.status,
   });
-  if (status === "pending_review" && runMode === "live" && !isSimulated) {
+  if (status === "pending_review" && operational) {
     result.steps.push({
       step: "supervision_gate",
       title: "نظارت اجباری مدیر پیش از اعمال قیمت",
@@ -1082,6 +1138,8 @@ async function priceOneProduct(
       level: "info",
       data: {
         runMode: "shadow",
+        profileId,
+        profileName,
         validationSource: "shadow_torob",
         isSimulated: false,
         wouldAutoApply: false,
@@ -1226,7 +1284,7 @@ async function priceOneProduct(
     .where(eq(priceDecisions.id, decision.id));
 
   // حذف تکرار در صف بازبینی: تصمیم‌های pending_review قدیمی‌ترِ همین محصول جایگزین می‌شوند تا هر محصول فقط ۱ کارت فعال داشته باشد
-  if (status === "pending_review") {
+  if (status === "pending_review" && operational) {
     await db
       .update(priceDecisions)
       .set({
@@ -1235,6 +1293,7 @@ async function priceOneProduct(
       })
       .where(
         and(
+          operationalDecisionFilter,
           eq(priceDecisions.productId, product.id),
           eq(priceDecisions.status, "pending_review"),
           lt(priceDecisions.id, decision.id),
@@ -1280,6 +1339,21 @@ async function priceOneProduct(
       await db.insert(competitorOffers).values(offerValues);
     }
   }
+
+  const errorHint =
+    status === "rejected" || status === "failed"
+      ? !source.ok && source.error
+        ? source.error
+        : result.rejectedBySupervisor
+          ? formatSupervisorRejectMessage(result.supervisor)
+          : result.reviewReasons[0] ??
+            result.steps.find((s) => s.level === "error")?.message ??
+            "داده کافی برای محاسبه قیمت یافت نشد"
+      : null;
+  const outcome = { id: decision.id, productId: product.id, status, errorHint };
+  // Shadow discovery can learn through the shared Torob graph above. Its audit
+  // records must never replace operational product state or enter publication.
+  if (!operational) return outcome;
 
   // قفل کردن PRK در دیتابیس فقط زمانی که تصمیم اعمال شده یا گیت تطابق هویت بالای آستانه تایید خودکار (approve) باشد!
   // A cached primary PRK skips discovery on the next run and loses the secondary panels; self-only PRKs must not lock binding.
@@ -1365,18 +1439,7 @@ async function priceOneProduct(
         }
       : undefined;
 
-  const errorHint =
-    status === "rejected" || status === "failed"
-      ? !source.ok && source.error
-        ? source.error
-        : result.rejectedBySupervisor
-          ? formatSupervisorRejectMessage(result.supervisor)
-          : result.reviewReasons[0] ??
-            result.steps.find((s) => s.level === "error")?.message ??
-            "داده کافی برای محاسبه قیمت یافت نشد"
-      : null;
-
-  return { id: decision.id, productId: product.id, status, errorHint, deferred, featuredCandidate };
+  return { ...outcome, deferred, featuredCandidate };
 }
 
 /** آیا تصمیم توسط ناظر SystemOne رد شده؟ (وضعیت rejected یا لاگ supervisor با verdict=reject) */
@@ -1497,6 +1560,8 @@ export async function applyHumanOverrideToDecision(
 ): Promise<{ ok: boolean; finalPrice: number; message?: string }> {
   const [d] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId)).limit(1);
   if (!d) return { ok: false, finalPrice: 0, message: "تصمیم یافت نشد" };
+  const block = experimentalDecisionBlock(d);
+  if (block) return { ...block, finalPrice: 0 };
   const [p] = await db.select().from(products).where(eq(products.id, d.productId)).limit(1);
   if (!p) return { ok: false, finalPrice: 0, message: "محصول یافت نشد" };
   const torobBlock = torobDecisionBlockReason(d, p);
@@ -1621,6 +1686,8 @@ export async function applyDecision(
   if (!d) {
     return { ok: false, code: "INVALID_DECISION", message: "تصمیم نامعتبر" };
   }
+  const block = experimentalDecisionBlock(d);
+  if (block) return block;
   const earlyTorobBlock = torobDecisionBlockReason(d);
   if (earlyTorobBlock) return { ok: false, code: "TOROB_REVIEW_REQUIRED", message: earlyTorobBlock };
   if (!d.finalPrice || !d.basePrice) return { ok: false, code: "INVALID_DECISION", message: "تصمیم نامعتبر" };
@@ -1630,13 +1697,6 @@ export async function applyDecision(
   }
   const torobBlock = torobDecisionBlockReason(d, p);
   if (torobBlock) return { ok: false, code: "TOROB_REVIEW_REQUIRED", message: torobBlock };
-  if (d.isSimulated || d.validationSource === "simulated" || d.source === "simulate") {
-    return {
-      ok: false,
-      code: "SIMULATED_DECISION_BLOCKED",
-      message: "اعمال تصمیم شبیه‌سازی‌شده (simulated) روی فروشگاه واقعی ممنوع است",
-    };
-  }
   if (d.source !== "torob" && d.source !== "manual") {
     return {
       ok: false,
@@ -1820,40 +1880,11 @@ export async function retryDecisionSync(
   if (!d) {
     return { ok: false, code: "DECISION_NOT_FOUND", message: "تصمیم یافت نشد" };
   }
+  const block = experimentalDecisionBlock(d);
+  if (block) return block;
 
-  const [newerPushed] = await db
-    .select({ id: priceDecisions.id })
-    .from(priceDecisions)
-    .where(
-      and(
-        eq(priceDecisions.productId, d.productId),
-        eq(priceDecisions.status, "applied"),
-        eq(priceDecisions.pushStatus, "pushed"),
-        gt(priceDecisions.id, d.id),
-      ),
-    )
-    .limit(1);
-
-  if (newerPushed) {
-    const msg = `تصمیم جدیدتر #${newerPushed.id} قبلاً روی فروشگاه اعمال شده است (superseded)`;
-    await db
-      .update(priceDecisions)
-      .set({
-        status: "superseded",
-        pushStatus: "superseded",
-        pushError: msg,
-        lastPushAttemptAt: new Date(),
-      })
-      .where(eq(priceDecisions.id, d.id));
-    return {
-      ok: false,
-      code: "DECISION_SUPERSEDED",
-      status: "superseded",
-      pushStatus: "superseded",
-      message: msg,
-    };
-  }
-
+  const superseded = await supersedeOlderSync(d);
+  if (superseded) return superseded;
   return applyDecision(decisionId, opts);
 }
 
@@ -1874,6 +1905,7 @@ export async function reconcilePendingDecisions(opts?: {
   const maxAttempts = Math.max(1, opts?.maxAttempts ?? MAX_AUTO_SYNC_ATTEMPTS);
 
   const conds = [
+    operationalDecisionFilter,
     or(
       inArray(priceDecisions.status, ["pending_sync", "sync_failed"]),
       and(eq(priceDecisions.status, "applied"), ne(priceDecisions.pushStatus, "pushed")),
@@ -1892,13 +1924,6 @@ export async function reconcilePendingDecisions(opts?: {
     .orderBy(asc(priceDecisions.id))
     .limit(limit);
 
-  // برای هر محصول فقط آخرین تصمیم در انتظار همگام‌سازی باید اعمال شود و قدیمی‌ترها superseded می‌شوند
-  const latestPendingByProduct = new Map<number, number>();
-  for (const row of pendingRows) {
-    const prev = latestPendingByProduct.get(row.productId) ?? 0;
-    if (row.id > prev) latestPendingByProduct.set(row.productId, row.id);
-  }
-
   let synced = 0;
   let failed = 0;
   let skipped = 0;
@@ -1906,23 +1931,6 @@ export async function reconcilePendingDecisions(opts?: {
   const results: Array<{ decisionId: number; productId: number; ok: boolean; status: string; message: string }> = [];
 
   for (const row of pendingRows) {
-    const latestPendingId = latestPendingByProduct.get(row.productId) ?? row.id;
-    if (row.id < latestPendingId) {
-      const msg = `تصمیم جدیدتر #${latestPendingId} در صف همگام‌سازی همین محصول وجود دارد (superseded)`;
-      await db
-        .update(priceDecisions)
-        .set({
-          status: "superseded",
-          pushStatus: "superseded",
-          pushError: msg,
-          lastPushAttemptAt: new Date(),
-        })
-        .where(eq(priceDecisions.id, row.id));
-      superseded++;
-      results.push({ decisionId: row.id, productId: row.productId, ok: false, status: "superseded", message: msg });
-      continue;
-    }
-
     const res = await retryDecisionSync(row.id, { force: opts?.force });
     const status = res.status ?? (res.ok ? "applied" : "sync_failed");
     if (res.ok) synced++;
@@ -1951,7 +1959,7 @@ export async function reconcilePendingDecisions(opts?: {
 
 export async function rejectDecision(decisionId: number): Promise<void> {
   const [d] = await db.select().from(priceDecisions).where(eq(priceDecisions.id, decisionId)).limit(1);
-  if (!d) return;
+  if (!d || isExperimentalDecision(d)) return;
   await db
     .update(priceDecisions)
     .set({ status: "rejected", campaignType: "none", campaignName: null, showInFeatured: false })
@@ -2000,11 +2008,11 @@ export async function cleanupWrongTimedSaleCards(opts?: {
         showInFeatured: false,
         ...(p.costPrice <= 0 ? { status: "rejected" } : {}),
       })
-      .where(eq(priceDecisions.productId, p.id));
+      .where(and(operationalDecisionFilter, eq(priceDecisions.productId, p.id)));
 
     cleanedProducts.push(`${p.name} (${p.sku})`);
 
-    if (safePrice > 0) {
+    if (safePrice > 0 && !(await hasExperimentalPointer(p))) {
       const current = await currentSupply(p);
       const pushRes = await pushToStore({
         productId: p.id,
