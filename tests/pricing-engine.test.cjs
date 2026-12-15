@@ -1415,3 +1415,281 @@ test('۳۵. گیت حداقل حاشیه برای اعمال خودکار (۴.۱
   assert.equal(evaluateApproveMargin({ ...base, approveMarginPct: 5, autoApply: false }).needsReview, false)
   assert.equal(evaluateApproveMargin({ ...base, approveMarginPct: 5, rejectedBySupervisor: true }).needsReview, false)
 })
+
+function reportingFixture(scores = [4.9, 4.8, 4.7, 4.6, 4.1]) {
+  const productName = 'دستگاه کنترل دیجیتال'
+  const config = structuredClone(DEFAULT_PROFILE_CONFIG)
+  config.filters.ownShopIds = ['own']
+  const offers = scores.map((shopScore, i) => ({
+    shopName: 'shop-' + i, shopId: String(i + 1), shopScore, price: 2000100 + i * 27100,
+    sellerType: 'online', inStock: true, lastChangedAt: now,
+    torobIdentity: { prk: 'main', status: 'MATCH_CONFIRMED' },
+  }))
+  const torob = {
+    status: 'MATCH_CONFIRMED', identityStatus: 'MATCH_CONFIRMED', identityScore: 99,
+    reason: 'هویت تأیید شد', offerIdentityEvaluated: true, selectedPanelPrks: ['main'],
+    reviewPanelPrks: [], reportedSellers: offers.length, sellerRows: offers.length,
+    coverage: { status: 'complete_within_scope' },
+  }
+  return {
+    source: { source: 'torob', productTitle: productName, prk: 'main', offers, torob, totalSellerCount: offers.length, fetchedAt: now, ok: true },
+    ctx: { productId: 1, productName, costPrice: 0, supplierQuotes: [], config, now },
+  }
+}
+
+function panelFixture() {
+  const fixture = reportingFixture([4.9, 4.8, 4.2, 4.6, 4.7, 4.8, 4.8, 4.8])
+  const { offers, torob } = fixture.source
+  offers[1].torobIdentity.prk = offers[2].torobIdentity.prk = 'extra'
+  Object.assign(offers[3], { shopId: offers[0].shopId, shopName: offers[0].shopName, sellerType: 'in_person', shopCity: 'مشهد' })
+  offers[3].torobIdentity.prk = 'extra'
+  offers[4].shopId = 'own'
+  offers[5].isAd = true
+  offers[6].torobIdentity = { prk: 'review', status: 'REVIEW_REQUIRED' }
+  offers[7].torobIdentity = { prk: 'other', status: 'IDENTITY_MISMATCH' }
+  Object.assign(torob, {
+    reportedSellers: 3, sellerRows: 7, selectedPanelPrks: ['main', 'extra'], reviewPanelPrks: ['review'],
+    selfOnlyPanelPrks: ['self'], uniqueConfirmedExternalSellers: 3,
+    coverage: { status: 'partial', marketCoverageStatus: 'SPARSE' },
+    panelEvidence: [
+      { prk: 'main', groupRole: 'primary', reportedSellerCount: 3 },
+      { prk: 'extra', groupRole: 'compatible_secondary', reportedSellerCount: 4 },
+      { prk: 'self', groupRole: 'self_only', reportedSellerCount: 1 },
+      { prk: 'review', groupRole: 'review_required', reportedSellerCount: 132, offersTruncated: true },
+      { prk: 'other', groupRole: 'rejected', reportedSellerCount: 90 },
+    ],
+  })
+  return fixture
+}
+
+const step = (result, key) => result.steps.find(s => s.step === key)
+const runFixture = ({ source, ctx }) => runPricingPipeline(source, ctx)
+
+test('listing separates primary totals, raw rows, extracted shops, identity checks and final valid offers', () => {
+  const fixture = panelFixture()
+  const { torob } = fixture.source
+  const listing = step(runFixture(fixture), 'listing')
+  assert.deepEqual(listing.data, {
+    sellerCount: 3, ownOnly: false, extractedOffers: 8,
+    primaryReportedSellers: 3, selectedPanelCount: 2, reviewPanelCount: 1,
+    sellerRows: 7, extractedOfferRows: 8, uniqueExtractedSellers: 7,
+    uniqueConfirmedExternalSellers: 3, coverageStatus: 'partial', marketCoverageStatus: 'SPARSE',
+    isPartialOrTruncated: true, validOffers: 3, highScoringOffers: 2,
+  })
+  for (const phrase of ['۳ فروشنده در گزارش پنل اصلی', '۲ پنل رقابتی', '۱ پنل جداگانه', '۸ ردیف پیشنهاد',
+    '۳ رقیب مستقل تأییدشده', 'پوشش ناقص', '۳ پیشنهاد معتبر نهایی', '۲ پیشنهاد خوش‌امتیاز']) {
+    assert.ok(listing.message.includes(phrase), phrase)
+  }
+  assert.doesNotMatch(listing.message, /۱۳۲|132/)
+  torob.selectedPanelPrks.push('self', 'extra')
+  torob.reviewPanelPrks.push('review')
+  assert.deepEqual(step(runFixture(fixture), 'listing').data, listing.data)
+
+  // Legacy discovery without the product-level metric or PRK lists. One shop spans two panels and channels.
+  for (const key of ['selectedPanelPrks', 'reviewPanelPrks', 'selfOnlyPanelPrks', 'uniqueConfirmedExternalSellers']) delete torob[key]
+  assert.deepEqual(step(runFixture(fixture), 'listing').data, listing.data)
+  torob.reportedSellers = 1
+  const singlePrimary = step(runFixture(fixture), 'listing')
+  assert.equal(singlePrimary.data.uniqueConfirmedExternalSellers, 3)
+  assert.match(singlePrimary.message, /۱ فروشنده در گزارش پنل اصلی.*۲ پنل رقابتی/)
+  assert.doesNotMatch(singlePrimary.message, /تک‌فروشنده|به یک فروشگاه وابسته/)
+})
+
+test('listing preserves measured zero, prioritizes discovery metrics and keeps own-only panels out of the market count', () => {
+  const fixture = reportingFixture([4.8])
+  const { torob, offers } = fixture.source
+  torob.uniqueConfirmedExternalSellers = 4
+  assert.equal(step(runFixture(fixture), 'listing').data.uniqueConfirmedExternalSellers, 4)
+  delete torob.uniqueConfirmedExternalSellers
+  torob.coverage.uniqueConfirmedExternalSellers = 0
+  assert.equal(step(runFixture(fixture), 'listing').data.uniqueConfirmedExternalSellers, 0)
+  delete torob.coverage.uniqueConfirmedExternalSellers
+  offers[0].shopId = 'own'
+  torob.ownStoreOnlyOnPrimary = true
+  const own = step(runFixture(fixture), 'listing')
+  assert.equal(own.data.ownOnly, true)
+  assert.equal(own.data.uniqueConfirmedExternalSellers, 0)
+  assert.equal(own.data.selectedPanelCount, 0)
+  assert.equal(own.message, 'تنها فروشندهٔ مشاهده‌شده فروشگاه خودمان است')
+  torob.selfOnlyPanelPrks = ['main']
+  torob.panelEvidence = [{ prk: 'main', groupRole: 'self_only' }]
+  assert.deepEqual(step(runFixture(fixture), 'listing'), own)
+})
+
+test('listing detects each partial or truncated source independently and limits completion to the inquiry scope', () => {
+  for (const patch of [
+    { isTruncated: true }, { sourceStatus: 'truncated' }, { meta: { isTruncated: true } }, { meta: { offersTruncated: true } },
+    { torob: { panelEvidence: [{ prk: 'main', groupRole: 'primary', offersTruncated: true }] } },
+    { torob: { coverage: { sellerOffersTruncated: true } } }, { torob: { coverage: { searchResponseTruncated: true } } },
+    { torob: { coverage: { status: 'partial' } } },
+  ]) {
+    const { source, ctx } = reportingFixture()
+    if (patch.torob) Object.assign(source.torob, patch.torob)
+    else Object.assign(source, patch)
+    const listing = step(runPricingPipeline(source, ctx), 'listing')
+    assert.equal(listing.data.isPartialOrTruncated, true, JSON.stringify(patch))
+    assert.match(listing.message, /پوشش ناقص/)
+    assert.doesNotMatch(listing.message, /تکمیل شد/)
+  }
+  const fixture = reportingFixture([4.8])
+  fixture.source.torob.coverage.marketCoverageStatus = 'SPARSE'
+  const listing = step(runFixture(fixture), 'listing')
+  assert.equal(listing.data.isPartialOrTruncated, false)
+  assert.match(listing.message, /فقط در محدودهٔ استعلام.*شواهد بازار محدود/)
+})
+
+test('listing keeps legacy and unreadable counts unknown and distinguishes uncertain from unavailable coverage', () => {
+  const missingKey = reportingFixture([4.8])
+  Object.assign(missingKey.source.offers[0], { shopId: undefined, shopName: '' })
+  const anonymous = step(runFixture(missingKey), 'listing')
+  assert.equal(anonymous.data.uniqueExtractedSellers, null)
+  assert.equal(anonymous.data.uniqueConfirmedExternalSellers, null)
+  const { source, ctx } = reportingFixture([4.8])
+  delete source.torob
+  delete source.offers[0].torobIdentity
+  const legacy = step(runPricingPipeline(source, ctx), 'listing')
+  assert.equal(legacy.data.sellerCount, 1)
+  assert.equal(legacy.data.extractedOffers, 1)
+  assert.equal(legacy.data.ownOnly, false)
+  assert.equal(legacy.data.uniqueConfirmedExternalSellers, null)
+  for (const status of ['uncertain', 'unavailable']) {
+    source.ok = status === 'uncertain'
+    if (!source.ok) source.offers = []
+    source.torob = {
+      status: source.ok ? 'REVIEW_REQUIRED' : 'SOURCE_UNAVAILABLE', reason: 'نامشخص',
+      reportedSellers: null, sellerRows: null, panelEvidence: [],
+      coverage: { status, marketCoverageStatus: 'UNKNOWN', uniqueConfirmedExternalSellers: source.ok ? undefined : 0 },
+    }
+    const listing = step(runPricingPipeline(source, ctx), 'listing')
+    for (const key of ['primaryReportedSellers', 'selectedPanelCount', 'reviewPanelCount', 'sellerRows',
+      'uniqueConfirmedExternalSellers', 'validOffers', 'highScoringOffers']) assert.equal(listing.data[key], null, key)
+    assert.equal(listing.data.isPartialOrTruncated, false)
+    assert.equal(listing.data.coverageStatus, status)
+    assert.match(listing.message, source.ok ? /پوشش نامطمئن/ : /در دسترس نیست/)
+    assert.doesNotMatch(listing.message, /پوشش ناقص|تکمیل شد/)
+  }
+})
+
+function reportingCases() {
+  const standard = reportingFixture()
+  const fallback = reportingFixture([4.9, 4.1, 4.2, 4.3])
+  const custom = reportingFixture()
+  custom.ctx.config.costless.provisionalPercentile = 40
+  const safe = reportingFixture()
+  safe.ctx.config.sourcing.costlessSafePercentile = 45
+  safe.ctx.config.sourcing.costlessSafetyMarginPct = 2
+  const single = reportingFixture([4.1])
+  const stopped = reportingFixture([4.9, 4.1])
+  stopped.ctx.config.sourcing.allowMarketMakerWithoutCost = true
+  stopped.ctx.config.estimator.mode = 'legacy'
+  return { standard, fallback, custom, safe, single, stopped }
+}
+
+const crediblePool = 'فروشندگان خوش‌امتیاز تازه و معتبر'
+for (const [name, mode, percentileUsed, poolSize, poolLabel] of [
+  ['standard', 'credible_fresh_pool', 30, 4, crediblePool],
+  ['fallback', 'fallback_valid_pool', 35, 4, 'پیشنهادهای معتبر ترب'],
+  ['custom', 'credible_fresh_pool', 40, 4, crediblePool],
+  ['safe', 'credible_fresh_pool', 45, 4, crediblePool],
+  ['single', 'single_offer', null, 1, 'تنها پیشنهاد معتبر ترب'],
+]) {
+  test('provisional, strategy and decision share the actual price basis — ' + name, () => {
+    const result = runFixture(reportingCases()[name])
+    const basis = step(result, 'strategy').message
+    assert.ok(basis.includes(poolLabel))
+    if (percentileUsed == null) assert.match(basis, /استفادهٔ مستقیم/)
+    else assert.ok(basis.includes('صدک ' + percentileUsed) && basis.includes(poolSize + ' پیشنهاد'))
+    if (name === 'safe') assert.match(basis, /حاشیهٔ ایمنی 2٪/)
+    for (const key of ['provisional', 'strategy', 'decision']) {
+      const { message, data } = step(result, key)
+      assert.deepEqual([data.mode, data.percentileUsed, data.poolSize, data.poolLabel], [mode, percentileUsed, poolSize, poolLabel])
+      assert.ok(message.includes(basis), message)
+      assert.doesNotMatch(message, /صدهم/)
+      assert.deepEqual(message.match(/صدک \d+/g) ?? [], percentileUsed == null ? [] : ['صدک ' + percentileUsed])
+    }
+    assert.ok(result.reviewReasons.some(reason => reason.includes(basis)))
+  })
+}
+
+test('provisional respects a higher fallback percentile and a one-row credible subset', () => {
+  const high = reportingFixture([4.1, 4.2])
+  high.ctx.config.costless.provisionalPercentile = 40
+  assert.match(step(runFixture(high), 'strategy').message, /صدک 40 از پیشنهادهای معتبر ترب/)
+  const one = reportingFixture([4.8, 4.1])
+  one.ctx.config.costless.minCredibleFresh = 1
+  const result = runFixture(one)
+  assert.equal(result.offersUsed, 2)
+  assert.equal(step(result, 'provisional').data.poolSize, 1)
+  assert.equal(step(result, 'strategy').data.percentileUsed, null)
+  assert.doesNotMatch(step(result, 'decision').message, /صدک|تنها پیشنهاد معتبر ترب/)
+})
+
+test('Market-Maker without sufficient data reports no price or percentile, including when only the valid count falls short', () => {
+  const highMinimum = reportingFixture([4.9, 4.8, 4.7])
+  highMinimum.ctx.config.estimator.mode = 'legacy'
+  highMinimum.ctx.config.sourcing.allowMarketMakerWithoutCost = true
+  highMinimum.ctx.config.guards.minValidOffers = 4
+  for (const fixture of [reportingCases().stopped, highMinimum]) {
+    const result = runFixture(fixture)
+    for (const key of ['provisional', 'strategy', 'no_data']) {
+      const { data, message } = step(result, key)
+      assert.equal(data.mode, 'insufficient_data')
+      assert.equal(data.percentileUsed, null)
+      assert.equal(data.poolSize, null)
+      assert.match(message, /قیمت موقت محاسبه نشد/)
+      assert.doesNotMatch(message, /صدک|صدهم/)
+    }
+    assert.doesNotMatch(result.reviewReasons.join(' '), /صدک|3 < 3/)
+    if (fixture === highMinimum) assert.match(step(result, 'provisional').message, /3 پیشنهاد معتبر \(حداقل 4\)/)
+    assert.equal(step(result, 'strategy').data.target, null)
+    assert.equal(result.finalPrice, null)
+    assert.equal(result.needsReview, true)
+    assert.equal(result.isProvisional, undefined)
+    assert.equal(result.rejectedBySupervisor, true)
+  }
+})
+
+test('reporting preserves prices, selected offers, gates and decision eligibility recorded on 69f65b5b', () => {
+  const { evaluateDecisionFloorSafety } = loadTsModule('src/lib/pricing/approval.ts')
+  const { resolveInitialDecisionStatus } = loadTsModule('src/lib/services/runner.ts')
+  const fixtures = reportingCases()
+  for (const [name, price, confidence, score, selected] of [
+    ['standard', 2025000, 0.85, 80, ['1', '2', '3', '4', '5']],
+    ['fallback', 2029000, 0.82, 79, ['1', '2', '3', '4']],
+    ['custom', 2033000, 0.85, 80, ['1', '2', '3', '4', '5']],
+    ['safe', 2078000, 0.85, 80, ['1', '2', '3', '4', '5']],
+    ['single', 2001000, 0.51, 70, ['1']],
+  ]) {
+    const r = runFixture(fixtures[name])
+    assert.deepEqual([step(r, 'provisional').data.provisional, step(r, 'strategy').data.target,
+      r.finalPrice, r.basePrice, r.discountPct, r.confidence], [price, price, price, price, 0, confidence], name)
+    assert.deepEqual(r.offers.filter(o => o.included).map(o => o.shopId), selected, name)
+    assert.deepEqual([r.strategy, r.needsReview, r.isProvisional, r.rejectedBySupervisor, r.supervisor.verdict,
+      r.supervisor.overallScorePct, step(r, 'listing').data.ownOnly],
+      ['provisional_market_percentile', true, true, false, 'review', score, false], name)
+    assert.deepEqual(step(r, 'guards').data, { finalPrice: price, hardFloorPrice: 0, effectiveCostPrice: 0, floorEnforced: false })
+    const safety = evaluateDecisionFloorSafety({ finalPrice: r.finalPrice, finalStep: 1,
+      effectiveCostPrice: r.supply.effectiveCostPrice, hardFloorPrice: r.supply.hardFloorPrice })
+    assert.equal(safety.status, 'blocked_unknown_cost')
+    assert.equal(resolveInitialDecisionStatus({ hasFinalPrice: !!r.finalPrice, rejectedBySupervisor: r.rejectedBySupervisor,
+      torobStatus: r.torobInquiry.status }), 'pending_review')
+  }
+})
+
+test('ordinary cost and successful Market-Maker decisions retain their own strategy trace and guard results', () => {
+  for (const [marketMaker, strategy, target, finalPrice, score] of [
+    [false, 'national_rank1_undercut', 1998100, 1998000, 97],
+    [true, 'market_maker_consensus', 2079400, 2079000, 94],
+  ]) {
+    const fixture = reportingFixture()
+    if (marketMaker) fixture.ctx.config.sourcing.allowMarketMakerWithoutCost = true
+    else fixture.ctx.costPrice = 1700000
+    const r = runFixture(fixture)
+    assert.equal(step(r, 'provisional'), undefined)
+    for (const key of ['strategy', 'decision']) assert.equal('percentileUsed' in step(r, key).data, false)
+    assert.deepEqual([r.strategy, step(r, 'strategy').data.target, r.finalPrice, r.basePrice, r.discountPct, r.confidence],
+      [strategy, target, finalPrice, finalPrice, 0, 0.99])
+    assert.deepEqual([r.needsReview, r.isProvisional, r.supervisor.verdict, r.supervisor.overallScorePct,
+      step(r, 'guards').data.floorEnforced], [false, false, 'approve', score, false])
+  }
+})

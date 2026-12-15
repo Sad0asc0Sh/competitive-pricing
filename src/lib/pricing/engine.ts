@@ -23,13 +23,103 @@ import type {
   CompetitivePositionReport,
   DecisionStepLog,
   OfferEvaluation,
+  PanelGroupRole,
   PricingContext,
   PricingResult,
+  RawOffer,
   SourceResult,
   TorobInquiryReport,
 } from "./types";
 
 const fa = (n: number | null | undefined) => (n == null ? "-" : Math.round(n).toLocaleString("fa-IR"));
+
+// Report only what was observed. Panel totals overlap and self-only panels can be selected.
+function buildListingStep(source: SourceResult, sellerCount: number | null, ownOnly: boolean, external: RawOffer[]) {
+  const { torob, offers } = source;
+  const { panelEvidence, coverage } = torob ?? {};
+  const grouped = panelEvidence?.length && panelEvidence.every((p) => p.groupRole) ? panelEvidence : undefined;
+  const byRole = (...roles: PanelGroupRole[]) =>
+    grouped?.filter((p) => p.groupRole && roles.includes(p.groupRole)).map((p) => p.prk);
+  const selected = torob?.selectedPanelPrks ?? byRole("primary", "compatible_secondary");
+  const review = torob?.reviewPanelPrks ?? byRole("review_required");
+  const nonMarket = new Set([...(torob?.selfOnlyPanelPrks ?? []), ...(review ?? []), ...(torob?.rejectedPanelPrks ?? [])]);
+  for (const p of panelEvidence ?? []) {
+    if (p.groupRole === "self_only" || p.groupRole === "rejected" || p.groupRole === "review_required") nonMarket.add(p.prk);
+  }
+  const primary = source.prk ?? torob?.selected?.prk ?? selected?.[0];
+  if (torob?.ownStoreOnlyOnPrimary && primary) nonMarket.add(primary);
+  const marketPanels = selected ? new Set(selected.filter((prk) => !nonMarket.has(prk))) : null;
+  const selectedPanelCount = marketPanels?.size ?? null;
+  const reviewPanelCount = review ? new Set(review).size : null;
+  const coverageStatus = coverage?.status ?? (torob?.status === "SOURCE_UNAVAILABLE" ? "unavailable" : null);
+  const marketCoverageStatus = torob?.marketCoverageStatus ?? coverage?.marketCoverageStatus ?? null;
+  const truncated = Boolean(
+    source.isTruncated || source.sourceStatus === "truncated" || source.meta?.isTruncated || source.meta?.offersTruncated ||
+    coverage?.sellerOffersTruncated || coverage?.searchResponseTruncated || panelEvidence?.some((p) => p.offersTruncated),
+  );
+  const isPartialOrTruncated = coverageStatus === "partial" || truncated;
+
+  // A missing seller payload is different from a measured empty set. Legacy rows may lack identity checks.
+  const observed = offers.length > 0 || torob?.sellerRows === 0;
+  const countShops = (rows: RawOffer[]) => {
+    const keys = sellerIdentityKeys(rows);
+    return keys.includes(undefined) ? null : new Set(keys).size;
+  };
+  const uniqueExtractedSellers = observed ? countShops(offers) : null;
+  let uniqueConfirmedExternalSellers = torob?.uniqueConfirmedExternalSellers ?? coverage?.uniqueConfirmedExternalSellers ?? null;
+  if (!observed && uniqueConfirmedExternalSellers === 0) uniqueConfirmedExternalSellers = null;
+  const hasIdentity = offers.length ? offers.some((o) => o.torobIdentity?.status) : torob?.offerIdentityEvaluated;
+  if (observed && uniqueConfirmedExternalSellers == null && hasIdentity) {
+    const confirmed = external.filter((o) => o.torobIdentity?.status === "MATCH_CONFIRMED" &&
+      (marketPanels ? marketPanels.has(o.torobIdentity.prk) : !nonMarket.has(o.torobIdentity.prk)) &&
+      Number.isFinite(o.price) && o.price > 0 && o.inStock !== false && !o.isAd && !o.priceUnreliable);
+    uniqueConfirmedExternalSellers = countShops(confirmed);
+  }
+
+  const parts = [
+    sellerCount == null ? "تعداد فروشندگان پنل اصلی نامشخص است" : `${fa(sellerCount)} فروشنده در گزارش پنل اصلی`,
+    selectedPanelCount == null ? null : `${fa(selectedPanelCount)} پنل رقابتی منتخب`,
+    reviewPanelCount ? `${fa(reviewPanelCount)} پنل جداگانه در انتظار بازبینی` : null,
+    torob?.sellerRows == null ? null : `${fa(torob.sellerRows)} ردیف خام فروشنده پیش از ادغام`,
+    `${fa(offers.length)} ردیف پیشنهاد استخراج‌شده`,
+    uniqueExtractedSellers == null ? null : `${fa(uniqueExtractedSellers)} فروشندهٔ یکتا در ردیف‌ها`,
+    uniqueConfirmedExternalSellers == null ? "تعداد رقبای مستقل تأییدشده نامشخص است"
+      : `${fa(uniqueConfirmedExternalSellers)} رقیب مستقل تأییدشده پس از حذف تکرار`,
+    truncated ? "پوشش ناقص به دلیل برش داده‌ها" : coverageStatus === "partial" ? "پوشش ناقص" : null,
+    coverageStatus === "unavailable" ? "داده‌های منبع در دسترس نیست" : null,
+    coverageStatus === "uncertain" ? "وضعیت پوشش نامطمئن است" : null,
+    coverageStatus === "complete_within_scope" && !isPartialOrTruncated ? "بررسی فقط در محدودهٔ استعلام تکمیل شد" : null,
+    marketCoverageStatus === "SPARSE" ? "شواهد بازار محدود است" : null,
+    marketCoverageStatus === "UNKNOWN" ? "کفایت شواهد بازار نامشخص است" : null,
+  ];
+  return {
+    step: "listing",
+    title: "فروشندگان پنل ترب",
+    message: ownOnly ? "تنها فروشندهٔ مشاهده‌شده فروشگاه خودمان است" : parts.filter(Boolean).join(" · "),
+    data: {
+      sellerCount, ownOnly, extractedOffers: offers.length,
+      primaryReportedSellers: sellerCount ?? null, selectedPanelCount, reviewPanelCount,
+      sellerRows: torob?.sellerRows ?? null, extractedOfferRows: offers.length, uniqueExtractedSellers,
+      uniqueConfirmedExternalSellers, coverageStatus, marketCoverageStatus, isPartialOrTruncated,
+    },
+  };
+}
+
+type ProvisionalMeta = {
+  mode: "single_offer" | "fallback_valid_pool" | "credible_fresh_pool" | "insufficient_data";
+  percentileUsed: number | null;
+  poolSize: number | null;
+  poolLabel: string | null;
+  safetyMarginPct?: number;
+};
+
+function provisionalBasis(meta: ProvisionalMeta) {
+  if (meta.mode === "insufficient_data") return "دادهٔ کافی برای Market-Maker وجود ندارد و قیمت موقت محاسبه نشد";
+  const basis = meta.mode === "single_offer"
+    ? `استفادهٔ مستقیم از قیمت ${meta.poolLabel}`
+    : `صدک ${meta.percentileUsed} از ${meta.poolLabel} (${meta.poolSize} پیشنهاد)`;
+  return meta.safetyMarginPct ? `${basis} با حاشیهٔ ایمنی ${meta.safetyMarginPct}٪` : basis;
+}
 
 /** استراتژی‌هایی که قیمت را «زیر یک رقیب» می‌گذارند؛ گرد کردنشان همیشه به پایین است (هرگز بالای رقیب نشویم) */
 const UNDERCUT_ANCHOR_STRATEGIES = new Set([
@@ -62,6 +152,7 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
   let competitionTier: CompetitivePositionReport["competitionTier"] = "no_data";
   let target: number | null = null;
   let strategyExplanation = "";
+  let provisionalMeta: ProvisionalMeta | null = null;
 
   // ---------- 0) بررسی اولیه قیمت خرید و تامین از لیست همکاران
   let supply = resolveSupplyCost({
@@ -339,14 +430,8 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
     externalIdentityConfirmed.length === 0 &&
     identityConfirmed.some(o => o.price > 0 && o.inStock !== false && !o.isAd && !o.priceUnreliable) &&
     !source.isTruncated && !source.meta?.isTruncated && !source.meta?.offersTruncated;
-  log({
-    step: "listing",
-    title: "فروشندگان پنل ترب",
-    message: ownOnly ? "تنها فروشندهٔ مشاهده‌شده فروشگاه خودمان است"
-      : sellerCount === 1 ? "پنل تک‌فروشنده؛ قیمت بازار به یک فروشگاه وابسته است"
-      : sellerCount ? `در پنل‌های بررسی‌شده ${fa(sellerCount)} فروشنده گزارش شده است` : "تعداد فروشندگان مشخص نیست",
-    data: { sellerCount, ownOnly, extractedOffers: source.offers.length },
-  });
+  const listing = buildListingStep(source, sellerCount, ownOnly, externalIdentityConfirmed);
+  log(listing);
 
   // ---------- 2) فیلترهای اعتبار داده + تفکیک شهر پیش‌فرض (مشهد)
   const canValidateOffers = !source.torob || source.torob.status === "MATCH_CONFIRMED" || source.torob.status === "NO_VALID_OFFERS";
@@ -538,6 +623,13 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
     ceilingPercentile: cfg.discount.marketUpperPercentile,
   };
   let market = summarizeMarket(offers, cfg.aggregation, marketOpts);
+  // Fill the trace only after the final filters, outlier checks and shop deduplication.
+  const validOffers = canValidateOffers && (source.ok || offers.length > 0) ? market.count : null;
+  const highScoringOffers = validOffers == null ? null : offers.filter((o) => o.included && o.credible).length;
+  Object.assign(listing.data, { validOffers, highScoringOffers });
+  if (!ownOnly && validOffers != null) {
+    listing.message += ` · ${fa(validOffers)} پیشنهاد معتبر نهایی، شامل ${fa(highScoringOffers)} پیشنهاد خوش‌امتیاز`;
+  }
   let torobInquiry: TorobInquiryReport | undefined;
   if (source.torob) {
     const status = source.torob.status === "MATCH_CONFIRMED" && market.count === 0 ? "NO_VALID_OFFERS" : source.torob.status;
@@ -638,11 +730,12 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
     log({
       step: stopStrategy,
       title: identityUnconfirmed ? "قیمت‌گذاری در انتظار تأیید هویت" : "توقف قیمت‌گذاری",
-      message: torobInquiry?.reason ?? (!source.ok && source.error
-        ? `داده معتبر از منبع دریافت نشد (${source.error}) و قیمت خرید همکار هم صفر است`
-        : `از ${source.offers.length} پیشنهاد دریافتی، هیچ پیشنهاد معتبری باقی نماند و قیمت خرید همکار ثبت نشده است`),
+      message: provisionalMeta?.mode === "insufficient_data" ? provisionalBasis(provisionalMeta)
+        : torobInquiry?.reason ?? (!source.ok && source.error
+          ? `داده معتبر از منبع دریافت نشد (${source.error}) و قیمت خرید همکار هم صفر است`
+          : `از ${source.offers.length} پیشنهاد دریافتی، هیچ پیشنهاد معتبری باقی نماند و قیمت خرید همکار ثبت نشده است`),
       level: rejected ? "error" : "warn",
-      data: { rawOffers: source.offers.length, sourceOk: source.ok, rejectedBySupervisor: rejected, status: torobInquiry?.status },
+      data: { rawOffers: source.offers.length, sourceOk: source.ok, rejectedBySupervisor: rejected, status: torobInquiry?.status, ...provisionalMeta },
     });
     return {
       torobInquiry, offers, offersTotal: source.offers.length, offersUsed: market.count, lowestRaw,
@@ -686,22 +779,26 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
       const fallbackPct = Math.max(35, cfg.costless.provisionalPercentile ?? 30);
       const rawProv = poolPrices.length >= 2 ? percentile(poolPrices, fallbackPct) : poolPrices[0];
       const provisional = ceilToStep(rawProv, Math.max(1, cfg.rounding.finalStep));
+      const single = poolPrices.length === 1;
+      provisionalMeta = {
+        mode: single ? "single_offer" : "fallback_valid_pool",
+        percentileUsed: single ? null : fallbackPct,
+        poolSize: poolPrices.length,
+        poolLabel: single ? "تنها پیشنهاد معتبر ترب" : "پیشنهادهای معتبر ترب",
+      };
+      const basis = provisionalBasis(provisionalMeta);
       strategy = "provisional_market_percentile";
       competitionTier = "provisional_market_percentile";
       target = provisional;
       isProvisional = true;
-      reviewReasons.push(
-        poolPrices.length === 1
-          ? `بدون قیمت خرید و تک‌پیشنهادی در ترب — قیمت پیشنهادی موقت (${fa(provisional)}) بر اساس تنها پیشنهاد معتبر، نیازمند تأیید شما در پنل قیمت‌گذاری`
-          : `بدون قیمت خرید و کمبود فروشندگان خوش‌امتیاز تازه (${credibleFresh.length} < ${minCredibleNeeded}) — قیمت پیشنهادی موقت (${fa(provisional)} = صدک ${fallbackPct} از ${poolPrices.length} پیشنهاد معتبر ترب) نیازمند بازبینی دستی است`,
-      );
+      const message = `قیمت موقت ${fa(provisional)} تومان با ${basis} تعیین شد`;
+      reviewReasons.push(`بدون قیمت خرید — ${message} و نیازمند تأیید دستی است`);
       log({
         step: "provisional",
         title: "مسیر آماری بی‌هزینه Provisional (از پیشنهادهای معتبر ترب)",
-        message:
-          `فروشنده خوش‌امتیاز تازه کافی نبود (${credibleFresh.length} < ${minCredibleNeeded})؛ قیمت پیشنهادی موقت ${fa(provisional)} تومان از ${poolPrices.length} پیشنهاد معتبر ترب محاسبه شد`,
+        message: `${message} · ${credibleFresh.length} پیشنهاد تازه و خوش‌امتیاز (حداقل ${minCredibleNeeded})`,
         level: "warn",
-        data: { provisional, poolSize: poolPrices.length, credibleFreshCount: credibleFresh.length },
+        data: { provisional, ...provisionalMeta, credibleFreshCount: credibleFresh.length },
       });
       return true;
     };
@@ -728,14 +825,17 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
       } else if (!tryCostlessV2Fallback()) {
         target = null;
         isProvisional = true;
-        reviewReasons.push(
-          `تعداد فروشندگان به‌روز و معتبر (${credibleFresh.length} < ${minCredibleNeeded}) برای قیمت‌گذاری Market-Maker بدون قیمت خرید کافی نیست`,
-        );
+        provisionalMeta = { mode: "insufficient_data", percentileUsed: null, poolSize: null, poolLabel: null };
+        const message = `${provisionalBasis(provisionalMeta)} · ${credibleFresh.length} پیشنهاد تازه و خوش‌امتیاز (حداقل ${minCredibleNeeded})` +
+          ` · ${market.count} پیشنهاد معتبر (حداقل ${Math.max(2, cfg.guards.minValidOffers)})` +
+          (market.reference == null ? " · قیمت مرجع در دسترس نیست" : "");
+        reviewReasons.push(message);
         log({
           step: "provisional",
           title: "مسیر Market-Maker بدون قیمت خرید متوقف شد (کمبود داده معتبر)",
-          message: `فقط ${credibleFresh.length} فروشنده به‌روز و معتبر (حداقل لازم: ${minCredibleNeeded})`,
+          message,
           level: "warn",
+          data: { ...provisionalMeta, credibleFreshCount: credibleFresh.length, validOffers: market.count },
         });
       }
     } else if (credibleFresh.length >= minCredibleNeeded && market.reference != null) {
@@ -759,22 +859,27 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
         rawProv,
         Math.max(1, cfg.rounding.finalStep),
       );
+      const single = poolPrices.length === 1;
+      provisionalMeta = {
+        mode: single ? "single_offer" : "credible_fresh_pool",
+        percentileUsed: single ? null : effectiveProvisionalPct,
+        poolSize: poolPrices.length,
+        poolLabel: single ? "تنها پیشنهاد تازه و معتبر از فروشندهٔ خوش‌امتیاز" : "فروشندگان خوش‌امتیاز تازه و معتبر",
+        safetyMarginPct: customSafetyMarginPct,
+      };
+      const basis = provisionalBasis(provisionalMeta);
       strategy = "provisional_market_percentile";
       competitionTier = "provisional_market_percentile";
       target = provisional;
       isProvisional = true;
-      reviewReasons.push(
-        `بدون قیمت خرید و لیست همکار — قیمت Provisional (${fa(provisional)} = صدک ${effectiveProvisionalPct} از ${poolPrices.length} فروشنده به‌روز و معتبر)` +
-          " — نیازمند بازبینی و تایید دستی مدیر",
-      );
+      const message = `قیمت Provisional با ${basis} به ${fa(provisional)} تومان رسید`;
+      reviewReasons.push(`بدون قیمت خرید و لیست همکار — ${message} و نیازمند تأیید دستی مدیر است`);
       log({
         step: "provisional",
         title: "مسیر بی‌هزینه Provisional (بدون تحمیلی از اجماع ترب)",
-        message:
-          `قیمت Provisional = صدهم ${effectiveProvisionalPct} پول به‌روز و معتبر (${poolPrices.length} عضو): ${fa(provisional)} تومان؛` +
-          ` ارزان‌ترین ${fa(Math.min(...poolPrices))} و گران‌ترین ${fa(Math.max(...poolPrices))} — هیچ ادعای سود قطعی دارد نیست (review)`,
+        message: single ? message : `${message} · بازهٔ قیمت از ${fa(Math.min(...poolPrices))} تا ${fa(Math.max(...poolPrices))} تومان`,
         level: "warn",
-        data: { provisional, poolSize: poolPrices.length, desiredMinProfit: supply.hardFloorPrice },
+        data: { provisional, ...provisionalMeta, desiredMinProfit: supply.hardFloorPrice },
       });
     } else if (!tryCostlessV2Fallback()) {
       // داده کافی نیست → تصمیم واقعی تنها با استعلام مجدد/انبار ممکن است (no_data)
@@ -855,12 +960,12 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
   }
 
   if (isProvisional) {
-    strategyExplanation = `استراتژی Provisional (صدک ${cfg.costless.provisionalPercentile} از پول به‌روز و معتبر)`;
+    strategyExplanation = provisionalMeta ? provisionalBasis(provisionalMeta) : "قیمت موقت محاسبه نشد";
     log({
       step: "strategy",
       title: "استراتژی رقابتی و کشف کف هدف فروش",
       message: strategyExplanation,
-      data: { target, strategy, competitionTier },
+      data: { target, strategy, competitionTier, ...provisionalMeta },
     });
   }
 
@@ -1211,7 +1316,8 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
     step: "decision",
     title: "نتیجه نهایی",
     message: rejectedBySupervisor
-      ? `⛔ ${formatSupervisorRejectMessage(supervisor)}: داده یا قیمت شرایط ایمنی را ندارد و متوقف شد`
+      ? `⛔ ${formatSupervisorRejectMessage(supervisor)}: داده یا قیمت شرایط ایمنی را ندارد و متوقف شد` +
+        (provisionalMeta ? ` · ${provisionalBasis(provisionalMeta)}` : "")
       : needsReview
         ? `⏳ ارسال به بخش ریویو (بازبینی): ${reviewReasons.join("؛ ")} (پیشنهاد: سقف ${fa(basePrice)} با ${disc.discountPct}% تخفیف → کف ${fa(finalPrice)} تومان)`
         : `✅ تایید ناظر SystemOne (${supervisor.overallScorePct}% ≥ ${supervisor.approveAbovePct}%) ؛ آمادهٔ بازبینی مدیر: سقف معیار ${fa(basePrice)} با ${disc.discountPct}% تخفیف → کف قطعی ${fa(finalPrice)} تومان | ${
@@ -1228,6 +1334,7 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
       pNoneValid: scenarioAnalysis ? Math.round(scenarioAnalysis.pNoneValid * 1000) / 1000 : null,
       floorBound: guarded.floorEnforced,
       engineVersion: cfg.engine?.version ?? null,
+      ...provisionalMeta,
     },
   });
 
