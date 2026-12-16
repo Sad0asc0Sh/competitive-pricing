@@ -277,6 +277,14 @@ function shutterMotorType(word) {
     return SHUTTER_MOTOR_BY_WORD.get(word);
 }
 const CLASS_DEFS = [
+    // ── دزدگیر
+    { cls: "alarm", phrase: "پنل مرکزی دزدگیر" },
+    { cls: "alarm", phrase: "پنل دزدگیر" },
+    { cls: "alarm", phrase: "دزدگیر", broad: true },
+    { cls: "alarm", phrase: "alarm control panel" },
+    { cls: "alarm", phrase: "alarm panel" },
+    { cls: "alarm", phrase: "alarm system" },
+    { cls: "alarm", phrase: "alarm", broad: true },
     // ── دوربین
     { cls: "camera", phrase: "دوربین" },
     { cls: "camera", phrase: "camera" },
@@ -420,6 +428,7 @@ const CLASS_DEFS = [
     { cls: "relay", phrase: "رله کنترل بار" },
     { cls: "relay", phrase: "رله شیشه ای" },
     { cls: "relay", phrase: "رله" },
+    { cls: "relay", phrase: "relay module" },
     { cls: "relay", phrase: "relay" },
     { cls: "timer", phrase: "تایمر" },
     { cls: "timer", phrase: "timer" },
@@ -535,8 +544,8 @@ const CLASS_DEFS = [
     { cls: "acc:box", phrase: "تابلو برق خالی" },
 ];
 const CLASS_INDEX = new Map();
-for (const def of CLASS_DEFS) {
-    const tokens = (0, text_1.tokenize)((0, text_1.normalizeText)(def.phrase));
+for (const { phrase, ...def } of CLASS_DEFS) {
+    const tokens = (0, text_1.tokenize)((0, text_1.normalizeText)(phrase));
     if (!tokens.length)
         continue;
     const bucket = CLASS_INDEX.get(tokens[0]) ?? [];
@@ -544,16 +553,30 @@ for (const def of CLASS_DEFS) {
     bucket.sort((a, b) => b.tokens.length - a.tokens.length);
     CLASS_INDEX.set(tokens[0], bucket);
 }
+// «دو سیم» describes wiring, whereas «دو سیم افشان» counts actual wires.
+const WIRE_TYPES = new Set(["افشان", "مفتولی", "مخابراتی", "برق", "ارت", "مسی", "لاکی", "نسوز", "نمره"]);
+function isWireModifier(tokens, at) {
+    const prev = tokens[at - 1];
+    if (prev === "بی")
+        return true;
+    if (WIRE_TYPES.has(tokens[at + 1]))
+        return false;
+    if (prev === "با")
+        return !["همراه", "بهمراه", "سازگار"].includes(tokens[at - 2]);
+    return prev === "تک" || prev === "چند" || ((0, text_1.numberFromToken)(prev) != null && !exports.PACK_WORDS.has(tokens[at - 2]));
+}
 /** همهٔ برخوردهای رده در توکن‌ها (بلندترین عبارت اول، بدون هم‌پوشانی) */
 function scanClasses(tokens) {
     const hits = [];
     for (let i = 0; i < tokens.length; i++) {
+        if (tokens[i] === "سیم" && isWireModifier(tokens, i))
+            continue;
         const bucket = CLASS_INDEX.get(tokens[i]);
         if (!bucket)
             continue;
         for (const cand of bucket) {
             if (cand.tokens.every((t, k) => tokens[i + k] === t)) {
-                hits.push({ cls: cand.def.cls, sub: cand.def.sub, at: i, len: cand.tokens.length });
+                hits.push({ ...cand.def, at: i, len: cand.tokens.length });
                 i += cand.tokens.length - 1;
                 break;
             }
@@ -604,6 +627,9 @@ const FEATURE_DEFS = [
     { feature: "wireless", value: "yes", phrase: "wi-fi" },
     { feature: "wireless", value: "yes", phrase: "بیسیم" },
     { feature: "wireless", value: "yes", phrase: "بی سیم" },
+    { feature: "sim", value: "yes", phrase: "سیمکارتی" },
+    { feature: "sim", value: "yes", phrase: "سیمکارته" },
+    { feature: "sim", value: "yes", phrase: "سیمکارت" },
     // مدیریتی / غیرمدیریتی (سوییچ شبکه)
     { feature: "mgmt", value: "unmanaged", phrase: "غیر مدیریتی" },
     { feature: "mgmt", value: "unmanaged", phrase: "غیرمدیریتی" },
@@ -747,6 +773,7 @@ exports.STOPWORDS = new Set([
 exports.GENERIC_WORDS = new Set([
     "دوربین", "مداربسته", "دستگاه", "دیجیتال", "شبکه", "تحت", "امنیتی", "سیستم", "پکیج", "تصویر", "دید", "شب", "رنگی", "فلزی", "پلاستیکی",
     "بولت", "دام", "بزرگ", "کوچک", "نسل", "سنسور", "چشمی", "هوشمند", "بیسیم", "بی", "سیم", "وارم", "وارملایت", "warmlight", "ضد", "اب", "پشتیبانی", "قابلیت",
+    "باسیم", "سیمکارتی", "سیمکارته",
     "میکروفون", "میکروفن", "داخلی", "خارجی", "صدا", "ضبط", "ویدیو", "ویدئو", "کننده", "هارد", "دیسک", "اینترنال", "اکسترنال", "کارت", "حافظه",
     "سوییچ", "روتر", "کابل", "منبع", "تغذیه", "ip", "poe", "cctv", "camera", "dvr", "nvr", "xvr", "hdd", "switch", "router", "port", "gigabit",
     // معادل‌های انگلیسیِ توصیفی (عنوان انگلیسی ترب اغلب ترجمهٔ همان عنوان فارسی است و نشانهٔ «سری/نسخهٔ متفاوت» نیست)

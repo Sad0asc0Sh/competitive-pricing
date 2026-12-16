@@ -132,6 +132,8 @@ export function normalizeText(input: string | null | undefined): string {
   // واژه‌های ترکیبی/املاهای رایج را یکسان کن
   s = s
     .replace(/مدار\s+بسته/g, "مداربسته")
+    .replace(/(^|\s)سیم\s+(کارت(?:ی|ه|خور|دار)?)(?=\s|$)/g, "$1سیم$2")
+    .replace(/(^|\s)دزد\s+گیر(?=\s|$)/g, "$1دزدگیر")
     .replace(/سو[ئیی]*چ/g, "سوییچ")
     .replace(/هارد\s+دیسک/g, "هارددیسک")
     .replace(/\bhard\s+disk\b/g, "harddisk")

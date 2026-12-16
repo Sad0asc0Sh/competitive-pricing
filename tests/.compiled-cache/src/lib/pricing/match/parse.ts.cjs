@@ -531,8 +531,82 @@ function firstMarker(tokens, markers, from = 0) {
     }
     return -1;
 }
-const PART_COUNT_WORDS = new Set(["پورت", "انتن", "آنتن", "کانال", "ورودی", "خروجی", "فن", "اسلات", "تیغه", "پل", "کنتاکت", "هسته", "رشته", "زوج", "سیم"]);
-function detectPack(tokens) {
+const PART_COUNT_WORDS = new Set(["پورت", "انتن", "آنتن", "کانال", "ورودی", "خروجی", "فن", "اسلات", "تیغه", "پل", "کنتاکت", "هسته", "رشته", "زوج", "سیم", "رله", "relay"]);
+const FEATURE_MARKERS = new Set(["دارای", "بدون", "فاقد", "حاوی", "with", "without", "featuring"]);
+/** Step over a local count («چهار رله», «۴ عدد رله») without crossing a model or a clause. */
+function countStartBefore(tokens, at) {
+    let end = at;
+    if (["کانال", "کاناله", "کانالی", "ورودی", "خروجی"].includes(tokens[end - 1]))
+        end--;
+    if (["عدد", "تا"].includes(tokens[end - 1]))
+        end--;
+    if ((0, text_1.numberFromToken)(tokens[end - 1]) == null)
+        return at;
+    if (tokens[end - 2] === "و") {
+        for (const len of [5, 3])
+            if ((0, text_1.readWordNumber)(tokens, end - len)?.len === len)
+                return end - len;
+    }
+    return end - 1;
+}
+function isComponent(tokens, { at, len }) {
+    const start = countStartBefore(tokens, at);
+    const prev = tokens[start - 1];
+    if (FEATURE_MARKERS.has(prev) || (prev === "به" && tokens[start - 2] === "مجهز"))
+        return true;
+    if (prev === "با")
+        return !["همراه", "بهمراه", "سازگار"].includes(tokens[start - 2]);
+    // Only infer a part count for a bare component following a host. A leading quantity,
+    // a pack, or a specific noun phrase like «رله کنترل فاز» can denote the product itself.
+    const followsPart = prev === "و" && PART_COUNT_WORDS.has(tokens[start - 2]);
+    return start > 0 && start < at && len === 1 && PART_COUNT_WORDS.has(tokens[at]) &&
+        !lexicon_1.PACK_WORDS.has(prev) && (followsPart || !lexicon_1.STOPWORDS.has(prev));
+}
+function productClasses(tokens) {
+    const hits = [];
+    for (const hit of (0, lexicon_1.scanClasses)(tokens)) {
+        const prev = hits.at(-1);
+        // «ماژول [چهار] رله» names the product itself. A feature marker breaks this compound.
+        if (hit.cls === "relay" && prev?.cls === "acc:module" && countStartBefore(tokens, hit.at) === prev.at + prev.len) {
+            hits[hits.length - 1] = { ...hit, at: prev.at, len: hit.at + hit.len - prev.at };
+        }
+        else {
+            hits.push(hit);
+        }
+    }
+    // Keep secondary hits for search evidence («گیرنده سه رله»). Only eligible nouns can lead.
+    let headIdx = hits.findIndex((hit, i) => {
+        if (isComponent(tokens, hit))
+            return false;
+        // Earlier hits were all features. Keep an immediately coordinated list together.
+        const prev = hits[i - 1];
+        if (!prev)
+            return true;
+        const end = prev.at + prev.len;
+        return !["و", "and"].includes(tokens[end]) || countStartBefore(tokens, hit.at) !== end + 1;
+    });
+    // عنوان لاتین «سر-راست» است: در «Ceiling Mount Access Point» هستهٔ عبارت آخرین واژهٔ زنجیرهٔ چسبیده است (Access Point)
+    while (headIdx >= 0 &&
+        headIdx + 1 < hits.length &&
+        /^[a-z]/.test(tokens[hits[headIdx].at]) &&
+        /^[a-z]/.test(tokens[hits[headIdx + 1].at]) &&
+        hits[headIdx + 1].at === hits[headIdx].at + hits[headIdx].len) {
+        headIdx++;
+    }
+    return { hits, headIdx };
+}
+/** «with 4 relay outputs» and «equipped with …» describe features. A later bundle still counts. */
+function firstCompanion(tokens, from) {
+    let at = firstMarker(tokens, lexicon_1.COMPANION_MARKERS, from);
+    while (tokens[at] === "with") {
+        const countedIO = (0, text_1.numberFromToken)(tokens[at + 1]) != null && /^(?:inputs?|outputs?|ports?|channels?)$/.test(tokens[at + 3]);
+        if (tokens[at - 1] !== "equipped" && !countedIO)
+            break;
+        at = firstMarker(tokens, lexicon_1.COMPANION_MARKERS, at + 1);
+    }
+    return at;
+}
+function detectPack(tokens, head) {
     for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i];
         // «بسته بندی» (بسته‌بندی اصلی/شرکتی) پک چندعددی نیست
@@ -606,8 +680,8 @@ function detectPack(tokens) {
         if (num != null && num >= 2 && i + numLen < tokens.length && lexicon_1.QTY_UNIT_WORDS.has(tokens[i + numLen])) {
             const unitWord = tokens[i + numLen];
             const afterUnit = tokens[i + numLen + 1] ?? "";
-            // «2 عدد پورت / 2 عدد آنتن / 2 عدد تیغه» ویژگی داخلی دستگاه است نه پک چندعددی
-            if (unitWord === "عدد" && PART_COUNT_WORDS.has(afterUnit))
+            // «دارای ۴ عدد رله» counts a component. «۴ عدد رله شیشه ای» counts the product itself.
+            if (unitWord === "عدد" && PART_COUNT_WORDS.has(afterUnit) && head?.at !== i + numLen + 1)
                 continue;
             const finalQty = unitWord === "جفت" || unitWord === "جفتی" || unitWord === "pair" ? num * 2 : num;
             return { qty: finalQty, word: `${tokens.slice(i, i + numLen + 1).join(" ")}` };
@@ -765,23 +839,22 @@ function parseTitle(text, opts = {}) {
     const tokens = (0, text_1.tokenize)(norm);
     const consumed = new Set();
     // رده/head
-    const hits = (0, lexicon_1.scanClasses)(tokens);
-    // عنوان لاتین «سر-راست» است: در «Ceiling Mount Access Point» هستهٔ عبارت آخرین واژهٔ زنجیرهٔ چسبیده است (Access Point)
-    let headIdx = 0;
-    while (headIdx + 1 < hits.length &&
-        /^[a-z]/.test(tokens[hits[headIdx].at] ?? "") &&
-        /^[a-z]/.test(tokens[hits[headIdx + 1].at] ?? "") &&
-        hits[headIdx + 1].at === hits[headIdx].at + hits[headIdx].len) {
-        headIdx++;
-    }
-    const head = hits.length ? hits[headIdx] : null;
-    for (const h of hits)
+    const { hits, headIdx } = productClasses(tokens);
+    // A broad category implies a class without consuming a separate noun phrase.
+    // Keep its full span in hits and its word in descriptors, so callers don't
+    // inject the same qualifier again as a head in queries or seller titles.
+    const primary = hits[headIdx];
+    const head = primary?.broad ? { ...primary, len: 0 } : primary ?? null;
+    for (const h of hits) {
+        if (h.broad)
+            continue;
         for (let k = 0; k < h.len; k++)
             consumed.add(h.at + k);
+    }
     const accessoryHead = head ? (0, lexicon_1.isAccessoryClass)(head.cls) : false;
     const canHaveHostCompat = accessoryHead || !head || ["psu", "cable", "battery", "access_control"].includes(head.cls);
     const compatStart = canHaveHostCompat ? firstMarker(tokens, lexicon_1.COMPAT_MARKERS, head ? head.at + head.len : 0) : -1;
-    const companionStart = head ? firstMarker(tokens, lexicon_1.COMPANION_MARKERS, head.at + head.len) : -1;
+    const companionStart = head ? firstCompanion(tokens, head.at + head.len) : -1;
     // مشخصات: برای لوازم جانبی فقط قبل از بند سازگاری؛ برای کالای اصلی تا قبل از بند «همراه با»
     let attrEnd = tokens.length;
     if (compatStart >= 0)
@@ -966,7 +1039,7 @@ function parseTitle(text, opts = {}) {
         if (!c.inCompat && c.brandHint)
             impliedBrands.add(c.brandHint);
     // پک/استوک/کپی/معیوب (پک فقط پیش از بند «همراه با» معنا دارد: «به همراه ۲ عدد پایه» پک نیست)
-    const pack = detectPack(tokens.slice(0, companionStart >= 0 ? companionStart : tokens.length));
+    const pack = detectPack(tokens.slice(0, companionStart >= 0 ? companionStart : tokens.length), head);
     const singleUnit = findPhrase(body, SINGLE_UNIT_PHRASES);
     if (singleUnit) {
         const phrase = (0, text_1.tokenize)(singleUnit);
@@ -1128,7 +1201,7 @@ function parseMatchTargetTitle(text, opts) {
     const stated = opts.brand ? (0, lexicon_1.catalogBrandIds)(opts.brand) : statedCatalogBrand(title);
     if (stated.length)
         return { ...title, brands: [...new Set([...title.brands, ...stated])] };
-    if (!title.head || title.brands.length || title.impliedBrands.length)
+    if (!title.head || title.head.broad || title.brands.length || title.impliedBrands.length)
         return title;
     const codes = title.codes.filter((code) => !code.inCompat);
     if (codes.length !== 1 || codes[0].canon.length < 6)

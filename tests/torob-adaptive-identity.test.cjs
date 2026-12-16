@@ -5,7 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { loadTsModule: load } = require('./helpers/ts-loader.cjs')
 const { phoneticSkeleton } = load('src/lib/pricing/match/text.ts')
 const { parseTitle, parseIdentityTitle } = load('src/lib/pricing/match/parse.ts')
-const { evaluateTorobCandidate: evaluate } = load('src/lib/pricing/matcher.ts')
+const { evaluateTorobCandidate: evaluate, areCompatibleConfirmedIdentities, selectBestTorobSearchMatch } = load('src/lib/pricing/matcher.ts')
 const { assessDiscoveryEligibility, freshAliases, inspectSellerOffers } = load('src/lib/sources/torob-identity.ts')
 const { buildSearchQueryPlan, resolveTorobSource } = load('src/lib/sources/torob-discovery.ts')
 const { TorobDiscoveryCache } = load('src/lib/sources/torob-cache.ts')
@@ -93,6 +93,39 @@ const fixture = (cards, overrides = {}) => ({
   priceTrend: async () => null,
   ...overrides,
 })
+
+const alarmTitles = [
+  'دزدگیر سیمکارتی سایلکس مدل SG8-805Q',
+  'دزدگیر سیم کارتی سایلکس مدل SG8-805Q',
+  'دزدگیر سایلکس مدل SG8-805Q | دارای 4 رله',
+  'پنل دزدگیر سایلکس مدل SG8-805Q',
+  'پنل مرکزی سیم‌کارتی دزدگیر سایلکس مدل SG8-805Q',
+]
+
+test('same-model alarm titles stay compatible across all ten pairs and the ranked group', () => {
+  const target = { productName: alarmTitles[0] }
+  const cards = alarmTitles.map((title, i) => panel('alarm-' + i, title))
+  const results = cards.map((card) => evaluate(target, card))
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.status, 'MATCH_CONFIRMED', alarmTitles[i])
+    assert.equal(result.identityKey, 'code:SG8805Q')
+    assert.equal(result.parsed.head?.cls, 'alarm', alarmTitles[i])
+    for (const other of results.slice(i + 1)) assert.ok(areCompatibleConfirmedIdentities(result, other))
+  }
+  const group = selectBestTorobSearchMatch(target, cards)
+  assert.ok(group.confident)
+  assert.equal(group.allRanked.filter((r) => r.status === 'MATCH_CONFIRMED').length, 5)
+})
+
+test('Decision #537 title patterns keep all five panels and their sellers confirmed in local discovery', async () => {
+  const cards = alarmTitles.map((title, i) => panel('alarm-' + i, title))
+  const source = await resolveTorobSource(fixture(cards, { productName: alarmTitles[0], matchConfig: {} }))
+  assert.equal(source.torob.identityStatus, 'MATCH_CONFIRMED')
+  assert.deepEqual([...source.torob.selectedPanelPrks].sort(), cards.map((card) => card.prk))
+  assert.equal(source.torob.uniqueConfirmedExternalSellers, 5)
+  assert.equal(source.offers.filter((offer) => offer.torobIdentity.status === 'MATCH_CONFIRMED').length, 5)
+})
+
 function subqMock(t) {
   const batches = []
   t.mock.method(globalThis, 'fetch', async (url, init) => {

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 const { loadTsModule } = require('./helpers/ts-loader.cjs')
 
-const { evaluateTorobCandidate, selectBestTorobSearchMatch, resetMatcherFlags } = loadTsModule('src/lib/pricing/matcher.ts')
+const { evaluateTorobCandidate, selectBestTorobSearchMatch, areCompatibleConfirmedIdentities, resetMatcherFlags } = loadTsModule('src/lib/pricing/matcher.ts')
 
 resetMatcherFlags()
 
@@ -117,7 +117,7 @@ test('M10. v4.2.0+ (H06/H22): کالای عمومی بدون کد مدل و بد
 })
 
 // ── ۴.۲.۱: «نسل/شمارهٔ سری» در نام‌های بدون کد (eval/matching/realistic3.cjs، N12)
-const { parseTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
+const { parseTitle, parseMatchTargetTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
 
 test('M11. v4.2.1: نسل/شمارهٔ سری — Buds 4 ≠ Buds 3 و Band 8 ≠ Band 7 خودکار تایید نمی‌شوند', () => {
   const buds = { productName: 'هدفون بی سیم شیائومی مدل Redmi Buds 4 Lite', sku: null, anchorPriceToman: 1450000 }
@@ -166,4 +166,81 @@ test('M15. v4.2.1: gen یک‌طرفه وقتی طرف مقابل همان وا�
   const t = { productName: 'هدفون بی سیم سامسونگ مدل Galaxy Buds2 Pro', sku: null, anchorPriceToman: 7200000 }
   const r = evaluateTorobCandidate(t, card('g', 'هدفون بی سیم سامسونگ مدل Galaxy Buds Pro', 5200000))
   assert.notEqual(r.verdict, 'approve', `${r.verdict} ${r.score}`)
+})
+
+test('M16. SIM and wiring modifiers do not introduce a cable class, even before an unknown head', () => {
+  for (const modifier of [
+    'سیمکارتی', 'سیم کارتی', 'سیم‌کارتی', 'سيم كارتي', 'سیم کارت خور', 'دو سیم کارته',
+    'بی سیم', 'بی‌سیم', 'بیسیم', 'با سیم', 'باسیم', 'تک سیم', 'دو سیم', '۲ سیم',
+  ]) {
+    assert.equal(parseTitle('سنسور ' + modifier).head, null, modifier)
+    const camera = parseTitle(modifier + ' دوربین')
+    assert.equal(camera.head?.cls, 'camera', modifier)
+    assert.ok(!camera.hits.some((hit) => hit.cls === 'cable'), modifier)
+  }
+  assert.deepEqual(parseTitle('هدفون بی سیم').features.wireless, ['yes'])
+  const sim = parseMatchTargetTitle('پنل دزدگیر سیم کارتی مدل ZX-8129K', {})
+  assert.deepEqual(sim.features.sim, ['yes'])
+  assert.deepEqual(sim.brands, [])
+  assert.equal(sim.norm, parseTitle('پنل دزد‌گیر سیمکارتی مدل ZX-8129K').norm)
+  assert.equal(parseTitle('ریموت دزدگیر سیم‌کارتی').head.cls, 'acc:remote')
+  const generic = 'پنل دزدگیر سیم کارتی سایلکس'
+  assert.notEqual(evaluateTorobCandidate({ productName: generic }, card('generic', generic)).verdict, 'approve')
+})
+
+test('M17. Component clauses cannot supply a missing head or turn an internal count into a pack', () => {
+  for (const clause of [
+    'دارای 4 رله', 'با ۲ رله', 'مجهز به چهار رله', 'دارای ۴ عدد رله', 'بدون رله', 'سه رله',
+    'مجهز به ۴ خروجی رله', 'دارای ۲ عدد آنتن', 'مجهز به باتری', 'with 2 relay outputs',
+    'دارای رله و باتری', 'دارای ۴ کانال و ۲ رله', 'مجهز به بیست و چهار عدد رله',
+  ]) {
+    const parsed = parseTitle('کنترلر هوشمند | ' + clause)
+    assert.equal(parsed.head, null, clause)
+    assert.equal(parsed.pack, null, clause)
+  }
+  const receiver = parseTitle('گیرنده سه رله')
+  assert.equal(receiver.head.cls, 'acc:receiver')
+  assert.ok(receiver.hits.some((hit) => hit.cls === 'relay'))
+  const alarm = parseTitle('پنل مرکزی دزدگیر ۴ کاناله مجهز به ۴ عدد رله')
+  assert.equal(alarm.head.cls, 'alarm')
+  assert.deepEqual(alarm.attrs.ch, [4])
+  assert.equal(alarm.pack, null)
+  assert.equal(parseTitle('مجهز به ۴ رله پنل دزدگیر').head.cls, 'alarm')
+  assert.equal(parseTitle('Alarm control panel').head.cls, 'alarm')
+  assert.deepEqual(parseTitle('Alarm panel with 4 relay outputs').bundleWith, [])
+  assert.deepEqual(parseTitle('Alarm panel equipped with relay + cable').bundleWith, ['cable'])
+})
+
+test('M18. Standalone cables and relays conflict with an alarm even with identical model evidence', () => {
+  const modelOnly = { productName: 'ZX-8129K' }
+  const alarm = card('alarm', 'دزدگیر سیم کارتی مدل ZX-8129K')
+  const confirmed = evaluateTorobCandidate(modelOnly, alarm)
+  assert.equal(confirmed.status, 'MATCH_CONFIRMED')
+  for (const [cls, titles] of [
+    ['cable', ['کابل شبکه', 'سیم افشان', 'سیم مخابراتی', 'فروش دو سیم افشان', 'سیم دزدگیر']],
+    ['relay', ['رله شیشه ای', 'رله کنترل فاز', 'فروش ۴ رله کنترل فاز', 'رله ۴ کاناله', 'ماژول 4 رله', 'ماژول چهار رله', 'ماژول رله', 'relay module']],
+  ]) {
+    for (const title of titles) {
+      const item = card('part', title + ' مدل ZX-8129K')
+      const other = evaluateTorobCandidate(modelOnly, item)
+      assert.equal(other.parsed.head?.cls, cls, title)
+      assert.equal(other.status, 'MATCH_CONFIRMED', title)
+      assert.equal(other.identityKey, confirmed.identityKey)
+      assert.equal(areCompatibleConfirmedIdentities(confirmed, other), false, title)
+      assert.equal(evaluateTorobCandidate({ productName: alarm.titleFa }, item).status, 'IDENTITY_MISMATCH', title)
+      const mixed = selectBestTorobSearchMatch(modelOnly, [alarm, item])
+      assert.ok(mixed.allRanked.every((r) => r.status === 'REVIEW_REQUIRED'), title)
+    }
+  }
+})
+
+test('M19. Explicit relay packs, bundles and conflicting channel counts retain their safeguards', () => {
+  assert.equal(parseTitle('۴ عدد رله شیشه ای').pack.qty, 4)
+  assert.equal(parseTitle('پک ۴ عدد رله').pack.qty, 4)
+  assert.deepEqual(parseTitle('دزدگیر به همراه رله').bundleWith, ['relay'])
+  assert.deepEqual(parseTitle('دزدگیر + کابل شبکه').bundleWith, ['cable'])
+  assert.deepEqual(parseTitle('Alarm panel with relay module').bundleWith, ['relay'])
+  const productName = 'دزدگیر مدل ZX-8129K'
+  const result = selectBestTorobSearchMatch({ productName }, [4, 8].map((n) => card(String(n), productName + ' ' + n + ' کاناله')))
+  assert.ok(result.allRanked.every((r) => r.status === 'REVIEW_REQUIRED'))
 })

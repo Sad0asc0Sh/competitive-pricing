@@ -345,7 +345,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   }
 
   // ── ۲) رده/نوع کالا (head noun)
-  let classMatch: "match" | "conflict" | "unknown" = "unknown";
+  let classMatch: "match" | "broad" | "conflict" | "unknown" = "unknown";
   if (F.headClass) {
     const th = t.head;
     const ch = c.head;
@@ -354,8 +354,10 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     }
     if (th && ch) {
       if (th.cls === ch.cls) {
-        classMatch = "match";
-        logit += 1.0;
+        // A broad noun already contributes lexical evidence. It can rule out a
+        // different class, but cannot independently corroborate a match.
+        classMatch = th.broad || ch.broad ? "broad" : "match";
+        if (classMatch === "match") logit += 1.0;
       } else {
         classMatch = "conflict";
         if (isAccessoryClass(ch.cls) && !isAccessoryClass(th.cls)) {
@@ -376,7 +378,7 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     }
 
     // ویژگی‌های فرعی (بولت/دام ، IP/آنالوگ ، DVR/NVR ، اینترنال/اکسترنال ، مدیریتی/غیرمدیریتی)
-    if (classMatch === "match") {
+    if (classMatch === "match" || classMatch === "broad") {
       const featConflicts: string[] = [];
       for (const key of ["form", "tech", "hddkind", "mgmt"]) {
         const tv = t.features[key];

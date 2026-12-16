@@ -3,7 +3,7 @@
  * همهٔ عبارت‌ها هنگام بارگذاری با همان نرمال‌ساز متن عنوان‌ها یکسان‌سازی می‌شوند.
  * توسعه: برای افزودن برند/دستهٔ جدید فقط همین فایل را ویرایش کنید.
  */
-import { normalizeText, tokenize } from "./text";
+import { normalizeText, numberFromToken, tokenize } from "./text";
 
 // ───────────────────────────── برندها ─────────────────────────────
 
@@ -268,6 +268,8 @@ export function brandFromCodeShape(canonLower: string): string | undefined {
 export interface ClassDef {
   cls: string;
   sub?: string;
+  /** A broad category also used as a host qualifier (e.g. «ریموت دزدگیر»). */
+  broad?: boolean;
   phrase: string;
 }
 
@@ -295,6 +297,14 @@ export function shutterMotorType(word: string): string | undefined {
 }
 
 const CLASS_DEFS: ClassDef[] = [
+  // ── دزدگیر
+  { cls: "alarm", phrase: "پنل مرکزی دزدگیر" },
+  { cls: "alarm", phrase: "پنل دزدگیر" },
+  { cls: "alarm", phrase: "دزدگیر", broad: true },
+  { cls: "alarm", phrase: "alarm control panel" },
+  { cls: "alarm", phrase: "alarm panel" },
+  { cls: "alarm", phrase: "alarm system" },
+  { cls: "alarm", phrase: "alarm", broad: true },
   // ── دوربین
   { cls: "camera", phrase: "دوربین" },
   { cls: "camera", phrase: "camera" },
@@ -438,6 +448,7 @@ const CLASS_DEFS: ClassDef[] = [
   { cls: "relay", phrase: "رله کنترل بار" },
   { cls: "relay", phrase: "رله شیشه ای" },
   { cls: "relay", phrase: "رله" },
+  { cls: "relay", phrase: "relay module" },
   { cls: "relay", phrase: "relay" },
   { cls: "timer", phrase: "تایمر" },
   { cls: "timer", phrase: "timer" },
@@ -553,17 +564,16 @@ const CLASS_DEFS: ClassDef[] = [
   { cls: "acc:box", phrase: "تابلو برق خالی" },
 ];
 
-export interface ClassHit {
-  cls: string;
-  sub?: string;
+export interface ClassHit extends Omit<ClassDef, "phrase"> {
   /** شاخص توکن آغاز */
   at: number;
+  /** Tokens in the phrase. An inferred head consumes zero tokens, while its source hit retains the span. */
   len: number;
 }
 
-const CLASS_INDEX = new Map<string, Array<{ tokens: string[]; def: ClassDef }>>();
-for (const def of CLASS_DEFS) {
-  const tokens = tokenize(normalizeText(def.phrase));
+const CLASS_INDEX = new Map<string, Array<{ tokens: string[]; def: Omit<ClassDef, "phrase"> }>>();
+for (const { phrase, ...def } of CLASS_DEFS) {
+  const tokens = tokenize(normalizeText(phrase));
   if (!tokens.length) continue;
   const bucket = CLASS_INDEX.get(tokens[0]) ?? [];
   bucket.push({ tokens, def });
@@ -571,15 +581,27 @@ for (const def of CLASS_DEFS) {
   CLASS_INDEX.set(tokens[0], bucket);
 }
 
+// «دو سیم» describes wiring, whereas «دو سیم افشان» counts actual wires.
+const WIRE_TYPES = new Set(["افشان", "مفتولی", "مخابراتی", "برق", "ارت", "مسی", "لاکی", "نسوز", "نمره"]);
+
+function isWireModifier(tokens: string[], at: number): boolean {
+  const prev = tokens[at - 1];
+  if (prev === "بی") return true;
+  if (WIRE_TYPES.has(tokens[at + 1])) return false;
+  if (prev === "با") return !["همراه", "بهمراه", "سازگار"].includes(tokens[at - 2]);
+  return prev === "تک" || prev === "چند" || (numberFromToken(prev) != null && !PACK_WORDS.has(tokens[at - 2]));
+}
+
 /** همهٔ برخوردهای رده در توکن‌ها (بلندترین عبارت اول، بدون هم‌پوشانی) */
 export function scanClasses(tokens: string[]): ClassHit[] {
   const hits: ClassHit[] = [];
   for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === "سیم" && isWireModifier(tokens, i)) continue;
     const bucket = CLASS_INDEX.get(tokens[i]);
     if (!bucket) continue;
     for (const cand of bucket) {
       if (cand.tokens.every((t, k) => tokens[i + k] === t)) {
-        hits.push({ cls: cand.def.cls, sub: cand.def.sub, at: i, len: cand.tokens.length });
+        hits.push({ ...cand.def, at: i, len: cand.tokens.length });
         i += cand.tokens.length - 1;
         break;
       }
@@ -639,6 +661,9 @@ const FEATURE_DEFS: FeatureDef[] = [
   { feature: "wireless", value: "yes", phrase: "wi-fi" },
   { feature: "wireless", value: "yes", phrase: "بیسیم" },
   { feature: "wireless", value: "yes", phrase: "بی سیم" },
+  { feature: "sim", value: "yes", phrase: "سیمکارتی" },
+  { feature: "sim", value: "yes", phrase: "سیمکارته" },
+  { feature: "sim", value: "yes", phrase: "سیمکارت" },
   // مدیریتی / غیرمدیریتی (سوییچ شبکه)
   { feature: "mgmt", value: "unmanaged", phrase: "غیر مدیریتی" },
   { feature: "mgmt", value: "unmanaged", phrase: "غیرمدیریتی" },
@@ -793,6 +818,7 @@ export const GENERIC_WORDS = new Set(
   [
     "دوربین", "مداربسته", "دستگاه", "دیجیتال", "شبکه", "تحت", "امنیتی", "سیستم", "پکیج", "تصویر", "دید", "شب", "رنگی", "فلزی", "پلاستیکی",
     "بولت", "دام", "بزرگ", "کوچک", "نسل", "سنسور", "چشمی", "هوشمند", "بیسیم", "بی", "سیم", "وارم", "وارملایت", "warmlight", "ضد", "اب", "پشتیبانی", "قابلیت",
+    "باسیم", "سیمکارتی", "سیمکارته",
     "میکروفون", "میکروفن", "داخلی", "خارجی", "صدا", "ضبط", "ویدیو", "ویدئو", "کننده", "هارد", "دیسک", "اینترنال", "اکسترنال", "کارت", "حافظه",
     "سوییچ", "روتر", "کابل", "منبع", "تغذیه", "ip", "poe", "cctv", "camera", "dvr", "nvr", "xvr", "hdd", "switch", "router", "port", "gigabit",
     // معادل‌های انگلیسیِ توصیفی (عنوان انگلیسی ترب اغلب ترجمهٔ همان عنوان فارسی است و نشانهٔ «سری/نسخهٔ متفاوت» نیست)

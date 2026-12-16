@@ -303,8 +303,11 @@ function compareParsed(t, c, opt) {
         }
         if (th && ch) {
             if (th.cls === ch.cls) {
-                classMatch = "match";
-                logit += 1.0;
+                // A broad noun already contributes lexical evidence. It can rule out a
+                // different class, but cannot independently corroborate a match.
+                classMatch = th.broad || ch.broad ? "broad" : "match";
+                if (classMatch === "match")
+                    logit += 1.0;
             }
             else {
                 classMatch = "conflict";
@@ -329,7 +332,7 @@ function compareParsed(t, c, opt) {
             }
         }
         // ویژگی‌های فرعی (بولت/دام ، IP/آنالوگ ، DVR/NVR ، اینترنال/اکسترنال ، مدیریتی/غیرمدیریتی)
-        if (classMatch === "match") {
+        if (classMatch === "match" || classMatch === "broad") {
             const featConflicts = [];
             for (const key of ["form", "tech", "hddkind", "mgmt"]) {
                 const tv = t.features[key];
