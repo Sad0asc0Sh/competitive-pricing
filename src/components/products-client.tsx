@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useMemo, useState, useTransition } from "react";
 import {
   campaignColor,
   campaignLabel,
@@ -14,9 +15,9 @@ import {
   toman,
 } from "@/lib/format";
 import { CardRangeRunner, RunButton } from "./actions";
-import { IconGrid, IconPlus, IconSearch, IconTable } from "./icons";
+import { IconGrid, IconPlus, IconSearch, IconSpinner, IconTable } from "./icons";
 import { ProductForm } from "./product-form";
-import { EmptyState, ModalSheet } from "./ui";
+import { EmptyState, ModalSheet, useToast } from "./ui";
 
 export interface ProductListItem {
   id: number;
@@ -41,7 +42,30 @@ type StatusFilter = "all" | "active" | "paused" | "needs_review";
 type SortBy = "card" | "price_asc" | "price_desc" | "discount_desc" | "recent";
 
 export function ProductsClient({ products }: { products: ProductListItem[] }) {
+  const router = useRouter();
+  const toast = useToast();
+  const [syncPending, startSync] = useTransition();
   const [addOpen, setAddOpen] = useState(false);
+
+  const syncFromStore = () =>
+    startSync(async () => {
+      try {
+        const res = await fetch("/api/connectors/import-products", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const json = (await res.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
+        if (res.ok && json?.ok) {
+          toast.success(json.message || "محصولات از فروشگاه دریافت شدند");
+          router.refresh();
+        } else {
+          toast.error(json?.message || "خطا در همگام‌سازی با فروشگاه (تنظیمات اتصال را بررسی کنید)");
+        }
+      } catch {
+        toast.error("خطا در ارتباط با سرور هنگام همگام‌سازی محصولات");
+      }
+    });
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [campaignFilter, setCampaignFilter] = useState("all");
@@ -127,6 +151,10 @@ export function ProductsClient({ products }: { products: ProductListItem[] }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button type="button" onClick={syncFromStore} disabled={syncPending} className="btn-secondary flex-1 sm:flex-initial">
+            {syncPending && <IconSpinner className="h-4 w-4" />}
+            <span>{syncPending ? "در حال دریافت…" : "🔄 همگام‌سازی از فروشگاه"}</span>
+          </button>
           <button type="button" onClick={() => setAddOpen(true)} className="btn-primary flex-1 sm:flex-initial">
             <IconPlus className="h-4 w-4" />
             <span>افزودن محصول جدید</span>

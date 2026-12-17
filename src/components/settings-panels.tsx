@@ -1510,101 +1510,240 @@ export function ScheduleEditor({ items }: { items: Schedule[] }) {
 }
 
 /* ---------------- کانکتور فروشگاه ---------------- */
+const CONNECTOR_FIELD_LABELS: Record<string, string> = {
+  baseUrl: "آدرس سرور فروشگاه (مثال: http://localhost:5000 یا https://api.site.ir)",
+  apiKey: "کلید API فروشگاه (ekg_live_... از پنل ادمین یا SGEOOOLE_PRICING_SECRET)",
+  adminToken: "توکن ادمین (اختیاری)",
+  consumerKey: "Consumer Key",
+  consumerSecret: "Consumer Secret",
+  url: "آدرس وب‌هوک",
+  secret: "کلید امنیتی",
+};
+
 export function ConnectorEditor({ items }: { items: StoreConnector[] }) {
   const router = useRouter();
   const toast = useToast();
   const [pending, start] = useTransition();
   const [drafts, setDrafts] = useState(items.map((c) => ({ ...c })));
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
+  const [connectorFeedback, setConnectorFeedback] = useState<
+    Record<number, { ok: boolean; text: string }>
+  >({});
 
-  const save = (c: StoreConnector, active?: boolean) =>
+  const updateLocalRow = (updated: StoreConnector) => {
+    setDrafts((prev) =>
+      prev.map((x) => {
+        if (x.id === updated.id) return { ...updated };
+        if (updated.active) return { ...x, active: false };
+        return x;
+      }),
+    );
+  };
+
+  const save = (c: StoreConnector, active?: boolean, opts?: { testAfter?: boolean; importAfter?: boolean }) =>
     start(async () => {
+      const nextActive = opts?.importAfter ? true : (active ?? c.active);
       const res = await fetch("/api/connectors", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: c.id, config: c.config, active: active ?? c.active }),
+        body: JSON.stringify({ id: c.id, config: c.config, active: nextActive }),
       });
-      if (res.ok) {
-        toast.success(`تنظیمات «${c.name}» ذخیره شد`);
-      } else {
-        toast.error("خطا در ذخیره تنظیمات کانکتور");
+      const savedData = (await res.json().catch(() => null)) as StoreConnector | null;
+      if (!res.ok || !savedData) {
+        const msg = "خطا در ذخیره تنظیمات کانکتور";
+        setConnectorFeedback((f) => ({ ...f, [c.id]: { ok: false, text: msg } }));
+        toast.error(msg);
+        return;
       }
+
+      updateLocalRow(savedData);
+      toast.success(`تنظیمات «${c.name}» ذخیره شد`);
+
+      if (c.type === "sgeooole" && opts?.importAfter) {
+        const syncRes = await fetch("/api/connectors/import-products", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            connectorId: c.id,
+            baseUrl: c.config.baseUrl,
+            apiKey: c.config.apiKey,
+          }),
+        });
+        const syncJson = (await syncRes.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
+        const ok = Boolean(syncRes.ok && syncJson?.ok);
+        const text = syncJson?.message ?? (ok ? "محصولات با موفقیت فراخوانی شدند" : "خطا در فراخوانی محصولات");
+        setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+        if (ok) toast.success(text);
+        else toast.error(text);
+      } else if (c.type === "sgeooole" && (opts?.testAfter || String(c.config.apiKey || "").startsWith("ekg_live_"))) {
+        const testRes = await fetch("/api/connectors/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            connectorId: c.id,
+            baseUrl: c.config.baseUrl,
+            apiKey: c.config.apiKey,
+          }),
+        });
+        const testJson = (await testRes.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
+        const ok = Boolean(testRes.ok && testJson?.ok);
+        const text = testJson?.message ?? (ok ? "اتصال برقرار است" : "تست اتصال ناموفق بود");
+        setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+        if (ok) toast.info(text);
+        else toast.error(text);
+      }
+
       router.refresh();
+    });
+
+  const testOnly = (c: StoreConnector) =>
+    start(async () => {
+      const res = await fetch("/api/connectors/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          connectorId: c.id,
+          baseUrl: c.config.baseUrl,
+          apiKey: c.config.apiKey,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
+      const ok = Boolean(res.ok && json?.ok);
+      const text = json?.message ?? (ok ? "اتصال موفق" : "اتصال برقرار نشد");
+      setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+      if (ok) toast.success(text);
+      else toast.error(text);
     });
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-      {drafts.map((c, i) => (
-        <div key={c.id} className={`card flex flex-col justify-between gap-3 ${c.active ? "border-emerald-300" : ""}`}>
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="font-bold text-slate-900">{c.name}</h3>
-              {c.active ? (
-                <span className="badge bg-emerald-100 text-emerald-700">فعال</span>
-              ) : (
-                <span className="badge bg-slate-100 text-slate-600">غیرفعال</span>
+      {drafts.map((c, i) => {
+        const fb = connectorFeedback[c.id];
+        return (
+          <div key={c.id} className={`card flex flex-col justify-between gap-3 ${c.active ? "border-emerald-300" : ""}`}>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-slate-900">{c.name}</h3>
+                {c.active ? (
+                  <span className="badge bg-emerald-100 text-emerald-700">فعال</span>
+                ) : (
+                  <span className="badge bg-slate-100 text-slate-600">غیرفعال</span>
+                )}
+              </div>
+
+              <div className="space-y-2.5">
+                {Object.entries(c.config).map(([k, v]) => {
+                  const isSecret = /secret|key|token|pass/i.test(k);
+                  const fieldKey = `${c.id}-${k}`;
+                  const visible = Boolean(revealed[fieldKey]);
+                  return (
+                    <div key={k}>
+                      <label className="label">{CONNECTOR_FIELD_LABELS[k] ?? k}</label>
+                      <div className="relative">
+                        <input
+                          className={`input ${isSecret ? "pl-11" : ""}`}
+                          dir="ltr"
+                          type={isSecret && !visible ? "password" : "text"}
+                          value={v}
+                          onChange={(e) =>
+                            setDrafts((d) =>
+                              d.map((x, j) => (j === i ? { ...x, config: { ...x.config, [k]: e.target.value } } : x)),
+                            )
+                          }
+                        />
+                        {isSecret && (
+                          <button
+                            type="button"
+                            onClick={() => setRevealed((r) => ({ ...r, [fieldKey]: !r[fieldKey] }))}
+                            aria-label={visible ? "مخفی کردن مقدار" : "نمایش مقدار"}
+                            className="absolute top-1/2 left-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                          >
+                            {visible ? <IconEyeOff className="h-4 w-4" /> : <IconEye className="h-4 w-4" />}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {fb && (
+                <div
+                  className={`rounded-xl border px-3 py-2 text-xs leading-5 ${
+                    fb.ok
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-rose-200 bg-rose-50 text-rose-800"
+                  }`}
+                >
+                  {fb.ok ? "✅ " : "❌ "}
+                  {fb.text}
+                </div>
+              )}
+
+              {c.lastError && !fb && (
+                <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs break-all text-rose-700">
+                  آخرین خطا: {c.lastError}
+                </p>
               )}
             </div>
 
-            <div className="space-y-2.5">
-              {Object.entries(c.config).map(([k, v]) => {
-                const isSecret = /secret|key|token|pass/i.test(k);
-                const fieldKey = `${c.id}-${k}`;
-                const visible = Boolean(revealed[fieldKey]);
-                return (
-                  <div key={k}>
-                    <label className="label">{k}</label>
-                    <div className="relative">
-                      <input
-                        className={`input ${isSecret ? "pl-11" : ""}`}
-                        dir="ltr"
-                        type={isSecret && !visible ? "password" : "text"}
-                        value={v}
-                        onChange={(e) =>
-                          setDrafts((d) =>
-                            d.map((x, j) => (j === i ? { ...x, config: { ...x.config, [k]: e.target.value } } : x)),
-                          )
-                        }
-                      />
-                      {isSecret && (
-                        <button
-                          type="button"
-                          onClick={() => setRevealed((r) => ({ ...r, [fieldKey]: !r[fieldKey] }))}
-                          aria-label={visible ? "مخفی کردن مقدار" : "نمایش مقدار"}
-                          className="absolute top-1/2 left-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
-                        >
-                          {visible ? <IconEyeOff className="h-4 w-4" /> : <IconEye className="h-4 w-4" />}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+              {c.type === "sgeooole" ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-primary flex-1 sm:flex-initial"
+                    disabled={pending}
+                    onClick={() => save(c, true, { importAfter: true })}
+                  >
+                    {pending && <IconSpinner className="h-4 w-4" />}
+                    <span>ذخیره و فراخوانی محصولات</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary flex-1 sm:flex-initial"
+                    disabled={pending}
+                    onClick={() => testOnly(c)}
+                  >
+                    تست اتصال
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary flex-1 sm:flex-initial"
+                    disabled={pending}
+                    onClick={() => save(c)}
+                  >
+                    فقط ذخیره
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost flex-1 sm:flex-initial"
+                    disabled={pending}
+                    onClick={() => save(c, !c.active)}
+                  >
+                    {c.active ? "غیرفعال کردن" : "فعال کردن"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="btn-primary flex-1 sm:flex-initial" disabled={pending} onClick={() => save(c)}>
+                    {pending && <IconSpinner className="h-4 w-4" />}
+                    <span>ذخیره</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary flex-1 sm:flex-initial"
+                    disabled={pending}
+                    onClick={() => save(c, !c.active)}
+                  >
+                    {c.active ? "غیرفعال کردن" : "فعال کردن"}
+                  </button>
+                </>
+              )}
             </div>
-
-            {c.lastError && (
-              <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs break-all text-rose-700">
-                آخرین خطا: {c.lastError}
-              </p>
-            )}
           </div>
-
-          <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-3">
-            <button type="button" className="btn-primary flex-1 sm:flex-initial" disabled={pending} onClick={() => save(c)}>
-              {pending && <IconSpinner className="h-4 w-4" />}
-              <span>ذخیره</span>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary flex-1 sm:flex-initial"
-              disabled={pending}
-              onClick={() => save(c, !c.active)}
-            >
-              {c.active ? "غیرفعال کردن" : "فعال کردن"}
-            </button>
-          </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

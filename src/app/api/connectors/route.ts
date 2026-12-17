@@ -3,6 +3,7 @@ import { storeConnectors } from "@/db/schema";
 import { requireAdminAuth } from "@/lib/auth";
 import { parsePositiveInt } from "@/lib/format";
 import { ensureDefaults } from "@/lib/services/bootstrap";
+import { normalizeStoreBaseUrl } from "@/lib/store/sgeooole-sync";
 import { eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
 
 function maskConnectorConfig(config: Record<string, string> | null | undefined): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(config ?? {}).map(([k, v]) => [k, /secret|key/i.test(k) && v ? "••••••" : v]),
+    Object.entries(config ?? {}).map(([k, v]) => [k, /secret|key|token|pass/i.test(k) && v ? "••••••" : v]),
   );
 }
 
@@ -45,7 +46,9 @@ export async function POST(req: Request) {
   if (!existing) return NextResponse.json({ error: "یافت نشد" }, { status: 404 });
   const config = { ...(existing.config ?? {}) };
   for (const [k, v] of Object.entries(b?.config ?? {})) {
-    if (v !== "••••••" && v !== "••••••••") config[k] = v;
+    if (v !== "••••••" && v !== "••••••••") {
+      config[k] = existing.type === "sgeooole" && k === "baseUrl" ? normalizeStoreBaseUrl(v) : String(v).trim();
+    }
   }
   if (b?.active) await db.update(storeConnectors).set({ active: false });
   const [row] = await db

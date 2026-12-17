@@ -629,30 +629,115 @@ function ScheduleEditor({ items }) {
                             }) })] }) }), (0, jsx_runtime_1.jsxs)("div", { className: "rounded-xl border border-slate-200 bg-slate-50/70 p-3.5", children: [(0, jsx_runtime_1.jsx)("div", { className: "mb-2.5 text-xs font-bold text-slate-700", children: "\u0627\u0641\u0632\u0648\u062F\u0646 \u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC \u062C\u062F\u06CC\u062F" }), (0, jsx_runtime_1.jsxs)("div", { className: "grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5 lg:items-end", children: [(0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u0646\u0627\u0645" }), (0, jsx_runtime_1.jsx)("input", { className: "input", placeholder: "\u0645\u062B\u0644\u0627\u064B \u0627\u0633\u062A\u0639\u0644\u0627\u0645 \u06F3 \u0633\u0627\u0639\u062A\u0647", value: draft.name, onChange: (e) => setDraft({ ...draft, name: e.target.value }) })] }), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u0647\u0631 \u0686\u0646\u062F \u062F\u0642\u06CC\u0642\u0647" }), (0, jsx_runtime_1.jsx)("input", { className: "input num", type: "number", value: draft.intervalMinutes, onChange: (e) => setDraft({ ...draft, intervalMinutes: Number(e.target.value) }) })] }), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u0641\u0642\u0637 \u062F\u0633\u062A\u0647 (\u0627\u062E\u062A\u06CC\u0627\u0631\u06CC)" }), (0, jsx_runtime_1.jsx)("input", { className: "input", value: draft.category, onChange: (e) => setDraft({ ...draft, category: e.target.value }) })] }), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u0634\u0646\u0627\u0633\u0647 \u06A9\u0627\u0644\u0627\u0647\u0627 (\u0628\u0627 \u06A9\u0627\u0645\u0627)" }), (0, jsx_runtime_1.jsx)("input", { className: "input", dir: "ltr", placeholder: "1, 2, 5", value: draft.productIds, onChange: (e) => setDraft({ ...draft, productIds: e.target.value }) })] }), (0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary w-full", disabled: pending || !draft.name, onClick: () => call(draft, "POST", "زمان‌بندی جدید اضافه شد"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: "\u0627\u0641\u0632\u0648\u062F\u0646 \u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC" })] })] })] }), (0, jsx_runtime_1.jsx)(ui_1.ConfirmDialog, { open: Boolean(deleteTarget), title: "\u062D\u0630\u0641 \u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC", description: `آیا از حذف زمان‌بندی «${deleteTarget?.name ?? ""}» مطمئن هستید؟`, confirmLabel: "\u062D\u0630\u0641", tone: "danger", busy: pending, onConfirm: () => deleteTarget && call({ id: deleteTarget.id }, "DELETE", "زمان‌بندی حذف شد"), onCancel: () => setDeleteTarget(null) })] }));
 }
 /* ---------------- کانکتور فروشگاه ---------------- */
+const CONNECTOR_FIELD_LABELS = {
+    baseUrl: "آدرس سرور فروشگاه (مثال: http://localhost:5000 یا https://api.site.ir)",
+    apiKey: "کلید API فروشگاه (ekg_live_... از پنل ادمین یا SGEOOOLE_PRICING_SECRET)",
+    adminToken: "توکن ادمین (اختیاری)",
+    consumerKey: "Consumer Key",
+    consumerSecret: "Consumer Secret",
+    url: "آدرس وب‌هوک",
+    secret: "کلید امنیتی",
+};
 function ConnectorEditor({ items }) {
     const router = (0, navigation_1.useRouter)();
     const toast = (0, ui_1.useToast)();
     const [pending, start] = (0, react_1.useTransition)();
     const [drafts, setDrafts] = (0, react_1.useState)(items.map((c) => ({ ...c })));
     const [revealed, setRevealed] = (0, react_1.useState)({});
-    const save = (c, active) => start(async () => {
+    const [connectorFeedback, setConnectorFeedback] = (0, react_1.useState)({});
+    const updateLocalRow = (updated) => {
+        setDrafts((prev) => prev.map((x) => {
+            if (x.id === updated.id)
+                return { ...updated };
+            if (updated.active)
+                return { ...x, active: false };
+            return x;
+        }));
+    };
+    const save = (c, active, opts) => start(async () => {
+        const nextActive = opts?.importAfter ? true : (active ?? c.active);
         const res = await fetch("/api/connectors", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: c.id, config: c.config, active: active ?? c.active }),
+            body: JSON.stringify({ id: c.id, config: c.config, active: nextActive }),
         });
-        if (res.ok) {
-            toast.success(`تنظیمات «${c.name}» ذخیره شد`);
+        const savedData = (await res.json().catch(() => null));
+        if (!res.ok || !savedData) {
+            const msg = "خطا در ذخیره تنظیمات کانکتور";
+            setConnectorFeedback((f) => ({ ...f, [c.id]: { ok: false, text: msg } }));
+            toast.error(msg);
+            return;
         }
-        else {
-            toast.error("خطا در ذخیره تنظیمات کانکتور");
+        updateLocalRow(savedData);
+        toast.success(`تنظیمات «${c.name}» ذخیره شد`);
+        if (c.type === "sgeooole" && opts?.importAfter) {
+            const syncRes = await fetch("/api/connectors/import-products", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    connectorId: c.id,
+                    baseUrl: c.config.baseUrl,
+                    apiKey: c.config.apiKey,
+                }),
+            });
+            const syncJson = (await syncRes.json().catch(() => null));
+            const ok = Boolean(syncRes.ok && syncJson?.ok);
+            const text = syncJson?.message ?? (ok ? "محصولات با موفقیت فراخوانی شدند" : "خطا در فراخوانی محصولات");
+            setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+            if (ok)
+                toast.success(text);
+            else
+                toast.error(text);
+        }
+        else if (c.type === "sgeooole" && (opts?.testAfter || String(c.config.apiKey || "").startsWith("ekg_live_"))) {
+            const testRes = await fetch("/api/connectors/test", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    connectorId: c.id,
+                    baseUrl: c.config.baseUrl,
+                    apiKey: c.config.apiKey,
+                }),
+            });
+            const testJson = (await testRes.json().catch(() => null));
+            const ok = Boolean(testRes.ok && testJson?.ok);
+            const text = testJson?.message ?? (ok ? "اتصال برقرار است" : "تست اتصال ناموفق بود");
+            setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+            if (ok)
+                toast.info(text);
+            else
+                toast.error(text);
         }
         router.refresh();
     });
-    return ((0, jsx_runtime_1.jsx)("div", { className: "grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3", children: drafts.map((c, i) => ((0, jsx_runtime_1.jsxs)("div", { className: `card flex flex-col justify-between gap-3 ${c.active ? "border-emerald-300" : ""}`, children: [(0, jsx_runtime_1.jsxs)("div", { className: "space-y-3", children: [(0, jsx_runtime_1.jsxs)("div", { className: "flex items-center justify-between gap-2", children: [(0, jsx_runtime_1.jsx)("h3", { className: "font-bold text-slate-900", children: c.name }), c.active ? ((0, jsx_runtime_1.jsx)("span", { className: "badge bg-emerald-100 text-emerald-700", children: "\u0641\u0639\u0627\u0644" })) : ((0, jsx_runtime_1.jsx)("span", { className: "badge bg-slate-100 text-slate-600", children: "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644" }))] }), (0, jsx_runtime_1.jsx)("div", { className: "space-y-2.5", children: Object.entries(c.config).map(([k, v]) => {
-                                const isSecret = /secret|key|token|pass/i.test(k);
-                                const fieldKey = `${c.id}-${k}`;
-                                const visible = Boolean(revealed[fieldKey]);
-                                return ((0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: k }), (0, jsx_runtime_1.jsxs)("div", { className: "relative", children: [(0, jsx_runtime_1.jsx)("input", { className: `input ${isSecret ? "pl-11" : ""}`, dir: "ltr", type: isSecret && !visible ? "password" : "text", value: v, onChange: (e) => setDrafts((d) => d.map((x, j) => (j === i ? { ...x, config: { ...x.config, [k]: e.target.value } } : x))) }), isSecret && ((0, jsx_runtime_1.jsx)("button", { type: "button", onClick: () => setRevealed((r) => ({ ...r, [fieldKey]: !r[fieldKey] })), "aria-label": visible ? "مخفی کردن مقدار" : "نمایش مقدار", className: "absolute top-1/2 left-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700", children: visible ? (0, jsx_runtime_1.jsx)(icons_1.IconEyeOff, { className: "h-4 w-4" }) : (0, jsx_runtime_1.jsx)(icons_1.IconEye, { className: "h-4 w-4" }) }))] })] }, k));
-                            }) }), c.lastError && ((0, jsx_runtime_1.jsxs)("p", { className: "rounded-xl bg-rose-50 px-3 py-2 text-xs break-all text-rose-700", children: ["\u0622\u062E\u0631\u06CC\u0646 \u062E\u0637\u0627: ", c.lastError] }))] }), (0, jsx_runtime_1.jsxs)("div", { className: "flex flex-wrap gap-2 border-t border-slate-100 pt-3", children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: "\u0630\u062E\u06CC\u0631\u0647" })] }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c, !c.active), children: c.active ? "غیرفعال کردن" : "فعال کردن" })] })] }, c.id))) }));
+    const testOnly = (c) => start(async () => {
+        const res = await fetch("/api/connectors/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                connectorId: c.id,
+                baseUrl: c.config.baseUrl,
+                apiKey: c.config.apiKey,
+            }),
+        });
+        const json = (await res.json().catch(() => null));
+        const ok = Boolean(res.ok && json?.ok);
+        const text = json?.message ?? (ok ? "اتصال موفق" : "اتصال برقرار نشد");
+        setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+        if (ok)
+            toast.success(text);
+        else
+            toast.error(text);
+    });
+    return ((0, jsx_runtime_1.jsx)("div", { className: "grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3", children: drafts.map((c, i) => {
+            const fb = connectorFeedback[c.id];
+            return ((0, jsx_runtime_1.jsxs)("div", { className: `card flex flex-col justify-between gap-3 ${c.active ? "border-emerald-300" : ""}`, children: [(0, jsx_runtime_1.jsxs)("div", { className: "space-y-3", children: [(0, jsx_runtime_1.jsxs)("div", { className: "flex items-center justify-between gap-2", children: [(0, jsx_runtime_1.jsx)("h3", { className: "font-bold text-slate-900", children: c.name }), c.active ? ((0, jsx_runtime_1.jsx)("span", { className: "badge bg-emerald-100 text-emerald-700", children: "\u0641\u0639\u0627\u0644" })) : ((0, jsx_runtime_1.jsx)("span", { className: "badge bg-slate-100 text-slate-600", children: "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644" }))] }), (0, jsx_runtime_1.jsx)("div", { className: "space-y-2.5", children: Object.entries(c.config).map(([k, v]) => {
+                                    const isSecret = /secret|key|token|pass/i.test(k);
+                                    const fieldKey = `${c.id}-${k}`;
+                                    const visible = Boolean(revealed[fieldKey]);
+                                    return ((0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: CONNECTOR_FIELD_LABELS[k] ?? k }), (0, jsx_runtime_1.jsxs)("div", { className: "relative", children: [(0, jsx_runtime_1.jsx)("input", { className: `input ${isSecret ? "pl-11" : ""}`, dir: "ltr", type: isSecret && !visible ? "password" : "text", value: v, onChange: (e) => setDrafts((d) => d.map((x, j) => (j === i ? { ...x, config: { ...x.config, [k]: e.target.value } } : x))) }), isSecret && ((0, jsx_runtime_1.jsx)("button", { type: "button", onClick: () => setRevealed((r) => ({ ...r, [fieldKey]: !r[fieldKey] })), "aria-label": visible ? "مخفی کردن مقدار" : "نمایش مقدار", className: "absolute top-1/2 left-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700", children: visible ? (0, jsx_runtime_1.jsx)(icons_1.IconEyeOff, { className: "h-4 w-4" }) : (0, jsx_runtime_1.jsx)(icons_1.IconEye, { className: "h-4 w-4" }) }))] })] }, k));
+                                }) }), fb && ((0, jsx_runtime_1.jsxs)("div", { className: `rounded-xl border px-3 py-2 text-xs leading-5 ${fb.ok
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    : "border-rose-200 bg-rose-50 text-rose-800"}`, children: [fb.ok ? "✅ " : "❌ ", fb.text] })), c.lastError && !fb && ((0, jsx_runtime_1.jsxs)("p", { className: "rounded-xl bg-rose-50 px-3 py-2 text-xs break-all text-rose-700", children: ["\u0622\u062E\u0631\u06CC\u0646 \u062E\u0637\u0627: ", c.lastError] }))] }), (0, jsx_runtime_1.jsx)("div", { className: "flex flex-wrap gap-2 border-t border-slate-100 pt-3", children: c.type === "sgeooole" ? ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c, true, { importAfter: true }), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: "\u0630\u062E\u06CC\u0631\u0647 \u0648 \u0641\u0631\u0627\u062E\u0648\u0627\u0646\u06CC \u0645\u062D\u0635\u0648\u0644\u0627\u062A" })] }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 sm:flex-initial", disabled: pending, onClick: () => testOnly(c), children: "\u062A\u0633\u062A \u0627\u062A\u0635\u0627\u0644" }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c), children: "\u0641\u0642\u0637 \u0630\u062E\u06CC\u0631\u0647" }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-ghost flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c, !c.active), children: c.active ? "غیرفعال کردن" : "فعال کردن" })] })) : ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: "\u0630\u062E\u06CC\u0631\u0647" })] }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 sm:flex-initial", disabled: pending, onClick: () => save(c, !c.active), children: c.active ? "غیرفعال کردن" : "فعال کردن" })] })) })] }, c.id));
+        }) }));
 }

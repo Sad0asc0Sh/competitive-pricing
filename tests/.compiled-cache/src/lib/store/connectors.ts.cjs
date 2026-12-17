@@ -17,6 +17,7 @@ const node_crypto_1 = __importDefault(require("node:crypto"));
 const index_ts_1 = require("../../db/index.ts");
 const schema_1 = require("../../db/schema");
 const sgeooole_ack_1 = require("./sgeooole-ack");
+const sgeooole_sync_1 = require("./sgeooole-sync");
 const drizzle_orm_1 = require("drizzle-orm");
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -172,7 +173,7 @@ function buildSgeoooleRequestPayload(p) {
  * یا نبود تایید صریح (`ok === true && valid === true`) مانع ارسال قیمت زنده می‌شود.
  */
 async function verifyStoreDryRun(cfg, p, opts) {
-    const baseUrl = (cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "").replace(/\/$/, "");
+    const baseUrl = (0, sgeooole_sync_1.normalizeStoreBaseUrl)(cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "");
     const apiKey = (cfg.apiKey ?? process.env.SGEOOOLE_PRICING_SECRET ?? process.env.STORE_WEBHOOK_SECRET ?? "").trim();
     const bearerToken = (cfg.adminToken ?? process.env.SGEOOOLE_ADMIN_TOKEN ?? "").trim();
     const timeoutMs = Number(cfg.timeoutMs ?? opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -193,6 +194,7 @@ async function verifyStoreDryRun(cfg, p, opts) {
         "X-Pricing-Timestamp": timestamp,
         ...(apiKey
             ? {
+                "X-API-Key": apiKey,
                 "X-Pricing-Secret": apiKey,
                 "X-Pricing-Signature": `sha256=${computePricingSyncSignature(apiKey, timestamp, bodyPayload)}`,
             }
@@ -289,7 +291,7 @@ const sgeooole = {
         const blocked = validateCheckout(p);
         if (blocked)
             return blocked;
-        const baseUrl = (cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "").replace(/\/$/, "");
+        const baseUrl = (0, sgeooole_sync_1.normalizeStoreBaseUrl)(cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "");
         const apiKey = (cfg.apiKey ?? process.env.SGEOOOLE_PRICING_SECRET ?? process.env.STORE_WEBHOOK_SECRET ?? "").trim();
         const bearerToken = (cfg.adminToken ?? process.env.SGEOOOLE_ADMIN_TOKEN ?? "").trim();
         const timeoutMs = Number(cfg.timeoutMs ?? opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -328,6 +330,7 @@ const sgeooole = {
                 "X-Pricing-Timestamp": timestamp,
                 ...(apiKey
                     ? {
+                        "X-API-Key": apiKey,
                         "X-Pricing-Secret": apiKey,
                         "X-Pricing-Signature": `sha256=${computePricingSyncSignature(apiKey, timestamp, bodyPayload)}`,
                     }

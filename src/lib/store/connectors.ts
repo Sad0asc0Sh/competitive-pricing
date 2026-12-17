@@ -9,6 +9,7 @@ import {
   type SgeoooleDryRunResponse,
   type SgeoooleSyncAck,
 } from "@/lib/store/sgeooole-ack";
+import { normalizeStoreBaseUrl } from "@/lib/store/sgeooole-sync";
 import { eq } from "drizzle-orm";
 
 /** payload استاندارد که به فروشگاه ارسال می‌شود */
@@ -235,7 +236,7 @@ export async function verifyStoreDryRun(
   p: PricePushPayload,
   opts?: PushOptions,
 ): Promise<PushResult> {
-  const baseUrl = (cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "").replace(/\/$/, "");
+  const baseUrl = normalizeStoreBaseUrl(cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "");
   const apiKey = (cfg.apiKey ?? process.env.SGEOOOLE_PRICING_SECRET ?? process.env.STORE_WEBHOOK_SECRET ?? "").trim();
   const bearerToken = (cfg.adminToken ?? process.env.SGEOOOLE_ADMIN_TOKEN ?? "").trim();
   const timeoutMs = Number(cfg.timeoutMs ?? opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -258,6 +259,7 @@ export async function verifyStoreDryRun(
     "X-Pricing-Timestamp": timestamp,
     ...(apiKey
       ? {
+          "X-API-Key": apiKey,
           "X-Pricing-Secret": apiKey,
           "X-Pricing-Signature": `sha256=${computePricingSyncSignature(apiKey, timestamp, bodyPayload)}`,
         }
@@ -364,7 +366,7 @@ const sgeooole: StoreConnectorAdapter = {
     const blocked = validateCheckout(p);
     if (blocked) return blocked;
 
-    const baseUrl = (cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "").replace(/\/$/, "");
+    const baseUrl = normalizeStoreBaseUrl(cfg.baseUrl ?? process.env.SGEOOOLE_API_URL ?? "");
     const apiKey = (cfg.apiKey ?? process.env.SGEOOOLE_PRICING_SECRET ?? process.env.STORE_WEBHOOK_SECRET ?? "").trim();
     const bearerToken = (cfg.adminToken ?? process.env.SGEOOOLE_ADMIN_TOKEN ?? "").trim();
     const timeoutMs = Number(cfg.timeoutMs ?? opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -408,6 +410,7 @@ const sgeooole: StoreConnectorAdapter = {
         "X-Pricing-Timestamp": timestamp,
         ...(apiKey
           ? {
+              "X-API-Key": apiKey,
               "X-Pricing-Secret": apiKey,
               "X-Pricing-Signature": `sha256=${computePricingSyncSignature(apiKey, timestamp, bodyPayload)}`,
             }
