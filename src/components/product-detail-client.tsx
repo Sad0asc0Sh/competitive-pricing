@@ -1,11 +1,12 @@
 "use client";
 
 import { ListingLinks } from "./listing-links";
+import { isExcludedStatus, OfferRadarBadge, radarLabels } from "./offer-radar-badge";
 import { decisionPanels } from "@/lib/pricing/listing";
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import type { DecisionStep } from "@/db/schema";
-import type { SupplierQuote, TorobInquiryAudit, TorobLinkConfirmation, TorobOfferEvidence } from "@/lib/pricing/types";
+import type { OfferRadarStatus, SupplierQuote, TorobInquiryAudit, TorobLinkConfirmation, TorobOfferEvidence } from "@/lib/pricing/types";
 import { TorobOfferDetails, TorobPanelComparison, TorobSearchDetails } from "./torob-evidence";
 import {
   badgeThemeLabel,
@@ -94,11 +95,12 @@ export interface SerializedOffer {
   lastChangedDaysAgo: number | null;
   weight: number;
   included: boolean;
+  radarStatus: OfferRadarStatus;
   excludeReason: string | null;
 }
 
 type DetailTab = "overview" | "offers" | "history" | "edit";
-type OfferFilter = "all" | "included" | "excluded" | "local";
+type OfferFilter = "all" | "local" | OfferRadarStatus;
 
 function inquiryFor(decision?: SerializedDecision) {
   return decision?.steps.find((step) => step.step === "torob_inquiry")?.data as
@@ -146,23 +148,23 @@ export function ProductDetailClient({
   const filteredOffers = useMemo(() => {
     const q = offerQuery.trim().toLowerCase();
     return offers.filter((o) => {
-      if (offerFilter === "included" && !o.included) return false;
-      if (offerFilter === "excluded" && o.included) return false;
+      if (offerFilter !== "all" && offerFilter !== "local" && o.radarStatus !== offerFilter) return false;
       if (offerFilter === "local" && !o.isLocalCity) return false;
       if (q && !o.shopName.toLowerCase().includes(q) && !(o.shopCity ?? "").toLowerCase().includes(q)) return false;
       return true;
     });
   }, [offers, offerFilter, offerQuery]);
 
-  const offerCounts = useMemo(
-    () => ({
-      all: offers.length,
-      included: offers.filter((o) => o.included).length,
-      excluded: offers.filter((o) => !o.included).length,
-      local: offers.filter((o) => o.isLocalCity).length,
-    }),
-    [offers],
-  );
+  const offerCounts = useMemo(() => {
+    const counts: Record<OfferFilter, number> = {
+      all: offers.length, local: 0, included: 0, own_shop: 0, identity_review: 0, market_excluded: 0, identity_mismatch: 0,
+    };
+    for (const offer of offers) {
+      counts[offer.radarStatus]++;
+      if (offer.isLocalCity) counts.local++;
+    }
+    return counts;
+  }, [offers]);
 
   const stepsToShow = latest ? (showAllSteps ? latest.steps : latest.steps.slice(0, 6)) : [];
 
@@ -417,7 +419,10 @@ export function ProductDetailClient({
               [
                 { key: "all", label: "همه", count: offerCounts.all },
                 { key: "included", label: "معتبر", count: offerCounts.included },
-                { key: "excluded", label: "حذف‌شده", count: offerCounts.excluded },
+                { key: "own_shop", label: radarLabels.own_shop, count: offerCounts.own_shop },
+                { key: "identity_review", label: "در انتظار تأیید", count: offerCounts.identity_review },
+                { key: "market_excluded", label: radarLabels.market_excluded, count: offerCounts.market_excluded },
+                { key: "identity_mismatch", label: radarLabels.identity_mismatch, count: offerCounts.identity_mismatch },
                 { key: "local", label: "فروشندگان مشهد", count: offerCounts.local },
               ] as const
             ).map((c) => (
@@ -443,7 +448,7 @@ export function ProductDetailClient({
               {/* موبایل */}
               <div className="space-y-3 lg:hidden">
                 {filteredOffers.map((o, i) => (
-                  <div key={o.id} className={`m-row space-y-2 ${o.included ? "" : "opacity-75"}`}>
+                  <div key={o.id} className={`m-row space-y-2 ${!isExcludedStatus(o.radarStatus) ? "" : "opacity-75"}`}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <div className="font-bold text-slate-900 break-words">
@@ -466,7 +471,7 @@ export function ProductDetailClient({
                           )}
                         </div>
                       </div>
-                      <div className={`num shrink-0 text-sm font-extrabold ${o.included ? "text-slate-900" : "line-through text-slate-400"}`}>
+                      <div className={`num shrink-0 text-sm font-extrabold ${!isExcludedStatus(o.radarStatus) ? "text-slate-900" : "line-through text-slate-400"}`}>
                         {toman(o.price)}
                       </div>
                     </div>
@@ -481,11 +486,7 @@ export function ProductDetailClient({
                       </span>
                     </div>
                     <div className="pt-1">
-                      {o.included ? (
-                        <span className="badge bg-emerald-100 text-emerald-700">بازار معتبر تحت رصد</span>
-                      ) : (
-                        <span className="badge bg-rose-100 text-rose-700">حذف‌شده ({o.excludeReason})</span>
-                      )}
+                      <OfferRadarBadge status={o.radarStatus} reason={o.excludeReason} />
                     </div>
                   </div>
                 ))}
@@ -508,7 +509,7 @@ export function ProductDetailClient({
                   </thead>
                   <tbody>
                     {filteredOffers.map((o, i) => (
-                      <tr key={o.id} className={o.included ? "" : "text-slate-400"}>
+                      <tr key={o.id} className={!isExcludedStatus(o.radarStatus) ? "" : "text-slate-400"}>
                         <td className="num">{faNum(i + 1)}</td>
                         <td>
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -531,18 +532,14 @@ export function ProductDetailClient({
                           )}
                         </td>
                         <td className="num text-xs">{o.shopScore ? faNum(o.shopScore, 1) : "—"}</td>
-                        <td className={`num ${o.included ? "font-medium" : "line-through"}`}>{toman(o.price)}</td>
+                        <td className={`num ${!isExcludedStatus(o.radarStatus) ? "font-medium" : "line-through"}`}>{toman(o.price)}</td>
                         <td className="text-xs">
                           {o.lastChangedDaysAgo != null ? `${faNum(o.lastChangedDaysAgo)} روز پیش` : "—"}
                           {o.torobEvidence && <div className="text-slate-500">مشاهده‌شده در {faDate(o.torobEvidence.observedAt)}</div>}
                         </td>
                         <td className="num text-xs">{o.included ? faNum(o.weight, 2) : "—"}</td>
                         <td>
-                          {o.included ? (
-                            <span className="badge bg-emerald-100 text-emerald-700">بازار معتبر تحت رصد</span>
-                          ) : (
-                            <span className="badge bg-rose-100 text-rose-700">حذف‌شده ({o.excludeReason})</span>
-                          )}
+                          <OfferRadarBadge status={o.radarStatus} reason={o.excludeReason} />
                         </td>
                       </tr>
                     ))}

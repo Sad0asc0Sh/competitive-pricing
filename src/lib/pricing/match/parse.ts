@@ -142,6 +142,20 @@ function looksLikeCode(tok: string): boolean {
   return true;
 }
 
+/** Preserve the series boundary when a one-letter model suffix is spaced out. */
+function spacedModelEnding(tokens: string[], i: number, consumed: Set<number>) {
+  const base = tokens[i];
+  const next = tokens[i + 1];
+  if (!next || consumed.has(i) || consumed.has(i + 1) || !/^[a-z]+\d+(?:-\d+)?$/.test(base)) return;
+  if (next === "x" && /^\d/.test(tokens[i + 2] ?? "")) return;
+  if (/^[a-z]$/.test(next)) return { code: base + (base.includes("-") ? "" : "-") + next, length: 1 };
+  if (base.includes("-")) return;
+  // Leave quantities, measurements and independently named models to their own parsers.
+  const split = /^\d{2,}$/.test(next) && !consumed.has(i + 2) && /^[a-z]$/.test(tokens[i + 2] ?? "");
+  const ending = split ? next + tokens[i + 2] : next;
+  if (/^\d{2,}[a-z]$/.test(ending) && !isSpecToken(ending)) return { code: base + "-" + ending, length: split ? 2 : 1 };
+}
+
 function makeCode(raw: string, inCompat: boolean): ParsedCode {
   const canon = raw.replace(/[^a-z0-9]/g, "").toUpperCase();
   const segs = raw
@@ -677,6 +691,10 @@ function detectPack(tokens: string[], head: ClassHit | null): PackInfo | null {
     if (tok === "بسته" && tokens[i + 1] === "بندی") continue;
 
     // 4pcs ، 2pack ، x4
+    if (tok === "x" && i > 0 && i + 2 === tokens.length && /[a-z]/.test(tokens[i - 1]) &&
+        /^\d+$/.test(tokens[i + 1]) && Number(tokens[i + 1]) >= 2) {
+      return { qty: Number(tokens[i + 1]), word: "x " + tokens[i + 1] };
+    }
     const mAttached = /^(?:(\d+)(?:pcs|pc|pack)|x(\d+))$/.exec(tok);
     if (mAttached) {
       const q = Number(mAttached[1] ?? mAttached[2]);
@@ -1071,7 +1089,13 @@ export function parseTitle(text: string | null | undefined, opts: ParseOptions =
     if (looksLikeCode(tok)) {
       let combined = tok;
       const startIdx = i;
+      const suffix = spacedModelEnding(tokens, i, consumed);
       consumed.add(i);
+      if (suffix) {
+        combined = suffix.code;
+        for (let n = 1; n <= suffix.length; n++) consumed.add(i + n);
+        i += suffix.length;
+      }
       if (alnumCount(combined) >= 6) {
         while (i + 1 < tokens.length && MODEL_SUFFIX_TOKENS.has(tokens[i + 1])) {
           combined = `${combined}-${tokens[i + 1]}`;
@@ -1128,11 +1152,17 @@ export function parseTitle(text: string | null | undefined, opts: ParseOptions =
   const withAccessories: string[] = [];
   let trailingAccessory: string | null = null;
   if (head && !accessoryHead) {
+    // A sensor can describe an integrated feature. Count it as an extra only in an explicit bundle.
+    if (companionStart >= 0 && tokens.slice(companionStart + 1).some((t) => ["چشمی", "سنسور", "sensor"].includes(t))) {
+      withAccessories.push("acc:sensor");
+    }
     for (const h of hits.slice(headIdx + 1)) {
       const prev = tokens[h.at - 1] ?? "";
       const afterCompanion = companionStart >= 0 && h.at > companionStart;
       const conj = prev === "و" || prev === "plus" || prev === "+";
-      if (afterCompanion || conj) {
+      const start = countStartBefore(tokens, h.at);
+      const countedExtra = isAccessoryClass(h.cls) && start < h.at && tokens[start - 1] === "با" && tokens[start - 2] !== "سازگار";
+      if (afterCompanion || conj || countedExtra) {
         if (h.cls === head.cls) continue;
         if (PRIMARY_NON_ACCESSORY(h.cls)) bundleWith.push(h.cls);
         else withAccessories.push(h.cls);

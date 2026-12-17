@@ -5,6 +5,7 @@ import { buildDiscount } from "./discount";
 import { applyRecencyWeights, applyValidityFilters } from "./filters";
 import { applyGuards } from "./guards";
 import { evaluateTorobCandidate } from "./matcher";
+import { offerRadarStatus } from "./offer-radar";
 import { detectOwnPriceEcho, makeOwnShopMatcher } from "./own-shop";
 import { detectIsolatedLiquidationOffers } from "./liquidation";
 import { removeOutliers } from "./outliers";
@@ -442,9 +443,11 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
     cfg.rank1,
     softStaleness ? { softStaleness: true, hardMaxAgeDays: est.hardMaxOfferAgeDays } : undefined,
   ) : source.offers.map((offer) => ({ ...offer, included: false, weight: 0, excludeReason: source.torob?.reason })))
-    .map((offer, index) => confirmedSet.has(source.offers[index]) ? offer : {
-      ...offer, included: false, weight: 0,
-      excludeReason: offer.torobIdentity?.reason ?? "هویت مستقل پیشنهاد فروشنده احراز نشده است",
+    .map((offer, index) => {
+      if (ownShopMatcher(offer)) return { ...offer, included: false, weight: 0, excludeReason: "فروشگاه خودمان" };
+      if (confirmedSet.has(source.offers[index])) return offer;
+      return { ...offer, included: false, weight: 0,
+        excludeReason: offer.torobIdentity?.reason ?? "هویت مستقل پیشنهاد فروشنده احراز نشده است" };
     });
   const marketOffers = identityAssessed ? offers.filter((_, index) => confirmedSet.has(source.offers[index])) : offers;
   const excludedByFilter = offers.filter((o) => !o.included);
@@ -600,6 +603,21 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
     }
   }
 
+  // Project only after duplicate, outlier and liquidation filters have finalized inclusion.
+  const panelStatus = new Map(source.torob?.torobEvidence?.map((panel) => [panel.prk, panel.status]));
+  const unresolvedPanel = canValidateOffers ? undefined :
+    source.torob?.status === "IDENTITY_MISMATCH" ? "rejected" : "ambiguous";
+  const radarOffers = (): PricingResult["offers"] => offers.map((offer) => {
+    const identity = offer.torobIdentity;
+    const radarStatus = offerRadarStatus({
+      own: ownShopMatcher(offer),
+      included: offer.included,
+      panel: (identity && panelStatus.get(identity.prk)) ?? unresolvedPanel,
+      identity: identity?.status ?? (identityAssessed ? "REVIEW_REQUIRED" : undefined),
+    });
+    return { ...offer, radarStatus };
+  });
+
   // ---------- 4) وزن‌دهی و تجمیع (نسخه ۴.۱: suspectLows + ceiling مستقیماً وارد بازار می‌شوند)
   const weighOffers = (arr: OfferEvaluation[]) => {
     applyRecencyWeights(arr, cfg.aggregation.recencyHalfLifeDays, now);
@@ -738,7 +756,7 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
       data: { rawOffers: source.offers.length, sourceOk: source.ok, rejectedBySupervisor: rejected, status: torobInquiry?.status, ...provisionalMeta },
     });
     return {
-      torobInquiry, offers, offersTotal: source.offers.length, offersUsed: market.count, lowestRaw,
+      torobInquiry, offers: radarOffers(), offersTotal: source.offers.length, offersUsed: market.count, lowestRaw,
       lowestValid: market.lowest, marketMedian: market.median, marketMean: market.mean,
       modalConsensusPrice: market.modalConsensus, referencePrice: market.reference,
       supply, position: emptyPosition, floorCeiling: emptyFloorCeiling, supervisor,
@@ -1340,7 +1358,7 @@ export function runPricingPipeline(source: SourceResult, ctx: PricingContext): P
 
   return {
     torobInquiry,
-    offers,
+    offers: radarOffers(),
     offersTotal: source.offers.length,
     offersUsed: market.count,
     lowestRaw,

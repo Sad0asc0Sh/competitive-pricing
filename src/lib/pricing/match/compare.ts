@@ -183,10 +183,12 @@ function segPrefix(shorter: string[], longer: string[]): boolean {
 const STEM_RATIO = 0.8;
 
 function contractedCode(short: ParsedCode, long: ParsedCode): boolean {
-  if (short.segs.length !== 1 || long.segs.length < 2) return false;
+  if (long.segs.length < 2) return false;
   const first = long.segs[0];
   if (first.length < 3 || !/[A-Z]/.test(first) || !/\d/.test(first) || !short.canon.startsWith(first)) return false;
   const suffix = short.canon.slice(first.length);
+  // The short form may separate the suffix, but must retain the entire series.
+  if (short.segs.length !== 1 && short.raw.toUpperCase() !== `${first}-${suffix}`) return false;
   return /^[A-Z]{1,3}$/.test(suffix) && long.segs.at(-1)!.endsWith(suffix) &&
     /^\d{2,}$/.test(long.canon.slice(first.length, -suffix.length));
 }
@@ -337,7 +339,9 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
     } else if (t.bundleWith.length && !c.bundleWith.length) {
       block("محصول سایت مجموعهٔ ترکیبی است ولی کارت ترب تکی است");
     }
-    if (c.withAccessories.length > t.withAccessories.length) notes.push("کارت ترب لوازم همراه ذکر کرده است");
+    if (targetCoded && c.withAccessories.some((item) => !t.withAccessories.includes(item))) {
+      veto(10, "اقلام همراه کارت ترب با محصول سایت متفاوت است");
+    } else if (c.withAccessories.length > t.withAccessories.length) notes.push("کارت ترب لوازم همراه ذکر کرده است");
     if (familyMatch && [...new Set(c.withAccessories)].sort().join("|") !== [...new Set(t.withAccessories)].sort().join("|")) {
       familyContentConflict = true;
       block("اقلام همراه خانوادهٔ ریموتگ در عنوان‌های دو کالا یکسان نیست");
@@ -439,6 +443,11 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
           const rel = knownExpansion ? "alias" : rawRelation;
           if (!best || REL_RANK[rel] > REL_RANK[best.rel]) best = { rel, cc };
         }
+        // A short code repeated in the other language cannot verify the expanded model on the same panel.
+        if (best?.rel === "equal" && tCodes.length === 1 && cCodes.length > 1) {
+          const expansion = cCodes.find((cc) => contractedCode(tc, cc));
+          if (expansion) best = { rel: "tail", cc: expansion };
+        }
         return { tc, best: best as { rel: CodeRel; cc: ParsedCode } };
       });
       per.sort((x, y) => REL_RANK[y.best.rel] - REL_RANK[x.best.rel]);
@@ -536,21 +545,8 @@ export function compareParsed(t: ParsedTitle, c: ParsedTitle, opt: CompareOption
   const cTiers = c.features.tier ?? [];
   if (tTiers.length > 0 || cTiers.length > 0) {
     const sameTiers = tTiers.length === cTiers.length && tTiers.every((x) => cTiers.includes(x));
-    if (!sameTiers) {
-      const hasDistinctiveExactSku =
-        positiveId &&
-        relBest === "equal" &&
-        tcBest != null &&
-        tcBest.canon.length >= 7 &&
-        !/^(?:NOTE|REDMI|POCO|GALAXY|IPHONE|IPAD|BUDS|MI)\d/i.test(tcBest.canon);
-      if (tTiers.length > 0 && cTiers.length > 0) {
-        veto(16, `نسخه/واریانت متفاوت است (سایت «${tTiers.join("/")}» ≠ ترب «${cTiers.join("/")}»)`);
-      } else if (!hasDistinctiveExactSku) {
-        veto(16, `نسخه/واریانت متفاوت است (سایت «${tTiers.join("/") || "معمولی"}» ≠ ترب «${cTiers.join("/") || "معمولی"}»)`);
-      } else {
-        notes.push(`تفاوت ذکر پسوند تبلیغاتی (${tTiers.join("/") || cTiers.join("/")}) با وجود SKU دقیق یکسان`);
-      }
-    }
+    // Apply the same variant veto to seller titles as to discovery cards, even for a long exact code.
+    if (!sameTiers) veto(16, `نسخه/واریانت متفاوت است (سایت «${tTiers.join("/") || "معمولی"}» ≠ ترب «${cTiers.join("/") || "معمولی"}»)`);
   }
 
   // ── ۶) مشخصات تایپ‌شده

@@ -94,6 +94,75 @@ const fixture = (cards, overrides = {}) => ({
   ...overrides,
 })
 
+test('spaced single-letter suffixes preserve the complete code, including a numeric middle segment', () => {
+  for (const [canonical, forms] of [
+    ['AB12C', ['AB12 C', 'AB12-C', 'ab۱۲‌c']],
+    ['AB12805C', ['AB12 805 C', 'AB12 805C', 'AB12-805 C', 'AB12-805C']],
+    ['XX8805Q', ['XX8 805 Q', 'XX8-805Q']],
+  ]) {
+    for (const form of forms) {
+      assert.deepEqual(parseTitle(form).codes.map((c) => c.canon), [canonical], form)
+      const result = match('دزدگیر سایلکس مدل ' + canonical, 'دزدگیر سایلکس مدل ' + form)
+      assert.equal(result.codeRelation, 'equal', form)
+      assert.equal(result.status, 'MATCH_CONFIRMED', form)
+    }
+  }
+  const specs = parseTitle('AB12 12 V 25 W 32 GB')
+  assert.deepEqual(specs.codes.map((c) => c.canon), ['AB12'])
+  assert.deepEqual(specs.attrs, { volt: [12], watt: [25], cap: [32] })
+  assert.deepEqual(parseTitle('AB12 C DE34 S').codes.map((c) => c.canon), ['AB12C', 'DE34S'])
+})
+
+test('a compatible short seller title retains its independent score while the expanded panel stays on review', async () => {
+  const card = panel('expanded-review', expanded.replace('SG8-805Q', 'SG8 805 Q'), 3)
+  const forms = ['SG8Q', 'SG8-Q', 'SG8 Q']
+  card.offers.forEach((o, i) => { o.listingTitle = productName.replace('SG8Q', forms[i]) })
+  for (const form of forms) {
+    const name = productName.replace('SG8Q', form)
+    const result = match(name, card.titleFa)
+    assert.equal(result.codeRelation, 'tail')
+    assert.equal(result.status, 'REVIEW_REQUIRED')
+    const inspection = inspectSellerOffers({ productName: name }, parseTitle(name), result, card.offers,
+      { complete: true, truncated: false, cardSource: 'product_details' })
+    assert.equal(inspection.result.status, 'REVIEW_REQUIRED')
+    assert.equal(inspection.sellerCorroborated, false)
+    for (const seller of inspection.sellerAssessments) {
+      assert.equal(seller.status, 'MATCH_CONFIRMED')
+      assert.equal(seller.identityScore, match(name, seller.sellerListingTitle).score)
+      assert.ok(seller.identityScore > 65)
+      assert.deepEqual(seller.conflictingAttributes, [])
+    }
+  }
+  for (const titleEn of [null, 'SG8-Q']) {
+    const source = await resolveTorobSource(fixture([{ ...card, titleEn }], { matchConfig: {} }))
+    assert.equal(source.torob.identityStatus, 'REVIEW_REQUIRED')
+    assert.equal(source.offers.length, 3)
+    assert.ok(source.offers.every((o) => o.torobIdentity.status === 'REVIEW_REQUIRED' &&
+      o.torobIdentity.assessment.status === 'MATCH_CONFIRMED' && o.torobIdentity.identityScore > 65))
+  }
+})
+
+test('spacing never overrides a different series, suffix, edition, pack, accessory or conflicting expansion', () => {
+  for (const [name, bad] of [
+    [productName, 'SG8 S'], [productName, 'SG9 805 Q'], [productName, 'SG8 805 S'],
+    [productName, 'SG8 Q Lite'], [productName, 'SG8 Q بسته ۲ عددی'], [productName, 'SG8 Q به همراه باتری'],
+    [productName, 'SG8 Q × ۲'], [productName.replace('SG8Q', 'SG8X'), 'SG8 × ۲'],
+    [expanded, 'SG8 806 Q'], [expanded, 'SG8 805 Q Lite'], [expanded, 'SG8 805 Q به همراه ریموت'],
+    [expanded, 'SG8 805 Q با دو ریموت'], [expanded, 'SG8 805 Q به همراه چشمی'],
+  ]) {
+    const listingTitle = 'دزدگیر سایلکس مدل ' + bad
+    assert.equal(match(name, listingTitle).status, 'IDENTITY_MISMATCH', bad)
+    const inspection = inspectSellerOffers({ productName: name }, parseTitle(name), match(name, name),
+      [{ shopName: 'other', listingTitle, price: 500000 }], { complete: true, truncated: false })
+    assert.equal(inspection.sellerAssessments[0].status, 'IDENTITY_MISMATCH', bad)
+  }
+  const conflict = inspectSellerOffers({ productName }, parseTitle(productName), match(productName, expanded),
+    [{ shopName: 'other', listingTitle: expanded.replace('805', '806'), price: 500000 }], { complete: true, truncated: false })
+  assert.equal(conflict.sellerAssessments[0].status, 'REVIEW_REQUIRED')
+  assert.match(conflict.sellerAssessments[0].confidenceReason, /کد مدل.*متناقض/)
+  assert.ok(conflict.sellerAssessments[0].identityScore <= 65)
+})
+
 const alarmTitles = [
   'دزدگیر سیمکارتی سایلکس مدل SG8-805Q',
   'دزدگیر سیم کارتی سایلکس مدل SG8-805Q',
@@ -214,6 +283,103 @@ test('review hints get no priority bonus or preferred slot for a rejected card',
   assert.equal(priority('old'), priority('ordinary'))
   assert.ok(priority('strong') > priority('old'))
   assert.deepEqual(details, ['strong'])
+})
+
+test('one detail slot goes to the supported multi-seller panel regardless of input order, without approving it', async () => {
+  const main = panel('large', expanded.replace('SG8-805Q', 'SG8 805 Q'), 18)
+  const single = panel('exact', productName)
+  const wrong = panel('different', sibling, 50)
+  const weak = panel('weak', unbranded, 45)
+  for (const cards of [[single, wrong, weak, main], [main, weak, wrong, single]]) {
+    const calls = []
+    const source = await resolveTorobSource(fixture(cards, {
+      matchConfig: {}, budgets: { maxDetails: 1 }, knownPrkHints: [reviewHint(single)],
+      details: async ({ prk }) => { calls.push(prk); return { data: cards.find((c) => c.prk === prk) } },
+    }))
+    assert.deepEqual(calls, [main.prk])
+    assert.equal(source.torob.coverage.budgetExhaustedReason, 'details_requests')
+    assert.equal(source.torob.identityStatus, 'REVIEW_REQUIRED')
+    assert.ok(source.offers.every(o => o.torobIdentity.status !== 'MATCH_CONFIRMED'))
+  }
+})
+
+test('own-store hints and search shop names break evidence ties, without bypassing the identity veto', async () => {
+  const ordinary = panel('a', productName)
+  const own = panel('z', productName)
+  const wrong = panel('wrong', sibling, 40)
+  const cards = [ordinary, wrong, own]
+  for (const fromMemory of [true, false]) {
+    const calls = []
+    const source = await resolveTorobSource(fixture(cards, {
+      matchConfig: { ownShopNames: ['فروشگاه نمونه'] }, budgets: { maxDetails: 1 },
+      knownPrkHints: fromMemory ? cards.map(c => ({ ...reviewHint(c), ownStorePresent: c !== ordinary })) : [],
+      search: async () => ({ data: { results: cards.map(c => ({
+        ...row(c), shop_name: !fromMemory && c !== ordinary ? 'فروشگاه‌نمونه' : undefined,
+      })) } }),
+      details: async ({ prk }) => { calls.push(prk); return { data: cards.find(c => c.prk === prk) } },
+    }))
+    assert.deepEqual(calls, [own.prk])
+    assert.ok(!source.torob.selectedPanelPrks.includes(wrong.prk))
+  }
+})
+
+test('a full queue of previously confirmed singletons leaves a slot for a consolidated market', async () => {
+  const cards = [panel('primary', productName), panel('edge', productName), panel('market', expanded, 15)]
+  const knownPrkHints = cards.slice(0, 2).map(({ prk }, i) => ({
+    ...confirmed(prk), isPrimary: i === 0, externalCompetitorCount: 1,
+  }))
+  const calls = []
+  const source = await resolveTorobSource(fixture(cards, {
+    matchConfig: {}, knownPrkHints, budgets: { maxDetails: 2 },
+    details: async ({ prk }) => { calls.push(prk); return { data: cards.find(c => c.prk === prk) } },
+  }))
+  assert.deepEqual(calls, ['primary', 'market'])
+  assert.deepEqual(source.torob.missingConfirmedPrks, ['edge'])
+  assert.equal(source.torob.budgetExhaustedReason, 'details_requests')
+  assert.deepEqual(source.torob.selectedPanelPrks, ['primary'])
+  assert.ok(source.torob.reviewPanelPrks.includes('market'))
+})
+
+test('55 offers across panels keep the high-scoring own row visible without pricing any unverified seller', async () => {
+  const main = panel('large', expanded.replace('SG8-805Q', 'SG8 805 Q'), 53)
+  const titles = ['SG8 Q', 'SG8-Q', 'SG8 805 Q', 'SG8 S', 'SG8 Q Lite', 'SG8 Q بسته ۲ عددی', 'SG8 Q به همراه ریموت']
+  main.offers.forEach((o, i) => { o.listingTitle = productName.replace('SG8Q', titles[i % titles.length]) })
+  const single = panel('single', productName)
+  const ad = panel('advertised', productName)
+  ad.offers[0].isAd = true
+  const config = structuredClone(load('src/lib/pricing/types.ts').DEFAULT_PROFILE_CONFIG)
+  config.filters.ownShopIds = [main.offers[0].shopId]
+  const source = await resolveTorobSource(fixture([single, ad, main], {
+    matchConfig: { ownShopIds: config.filters.ownShopIds },
+  }))
+  const { runPricingPipeline } = load('src/lib/pricing/engine.ts')
+  const result = runPricingPipeline(source, { productId: 1, productName, now, costPrice: 350000, config, supplierQuotes: [] })
+  const own = result.offers.find(o => o.shopId === main.offers[0].shopId)
+  assert.equal(result.offers.length, 55)
+  assert.equal(own.radarStatus, 'own_shop')
+  assert.ok(own.torobIdentity.identityScore > 65)
+  assert.equal(own.torobIdentity.status, 'REVIEW_REQUIRED')
+  assert.equal(result.steps.find(s => s.step === 'listing').data.ownOnly, false)
+  assert.deepEqual(result.offers.filter(o => o.included).map(o => o.shopId), [single.offers[0].shopId])
+  assert.deepEqual([...new Set(result.offers.map(o => o.radarStatus))].sort(),
+    ['identity_mismatch', 'identity_review', 'included', 'market_excluded', 'own_shop'])
+})
+
+test('a small detail budget keeps room for a strong new similar panel and backfills an empty probe', async () => {
+  const singles = [panel('first', productName), panel('second', productName), panel('third', productName)]
+  const main = panel('new', expanded, 16)
+  for (const hits of [[panel('similar-single', productName), main], []]) {
+    const calls = []
+    const cards = [...singles, ...hits]
+    await resolveTorobSource(fixture(singles, {
+      matchConfig: {}, budgets: { maxDetails: 2 },
+      details: async ({ prk }) => { calls.push(prk); return { data: cards.find(c => c.prk === prk) } },
+      similar: async () => ({ data: { results: hits.map(row) } }),
+    }))
+    assert.equal(calls.length, 2)
+    assert.equal(new Set(calls).size, 2)
+    assert.equal(calls.includes(main.prk), hits.length > 0)
+  }
 })
 
 test('deep and fast discovery spend limited similar-product slots on brand-supported model evidence first', async () => {

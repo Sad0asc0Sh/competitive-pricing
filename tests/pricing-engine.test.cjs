@@ -1465,6 +1465,62 @@ function panelFixture() {
 const step = (result, key) => result.steps.find(s => s.step === key)
 const runFixture = ({ source, ctx }) => runPricingPipeline(source, ctx)
 
+test('radar separates inclusion, own shop, review, market exclusions and actual identity mismatches', () => {
+  const fixture = panelFixture()
+  const result = runFixture(fixture)
+  assert.deepEqual(result.offers.map(o => o.radarStatus), [
+    'included', 'included', 'included', 'market_excluded', 'own_shop', 'market_excluded', 'identity_review', 'identity_mismatch',
+  ])
+  assert.match(result.offers[3].excludeReason, /تکراری/)
+  assert.match(result.offers[5].excludeReason, /آگهی/)
+  const { offers } = fixture.source
+  const baseline = [result.offersUsed, result.finalPrice, result.strategy, step(result, 'listing').data.ownOnly]
+  offers[4].torobIdentity = {
+    prk: 'review', status: 'REVIEW_REQUIRED', identityScore: 99, reason: 'کد مدل محصول سایت ناقص است',
+    assessment: { status: 'MATCH_CONFIRMED' },
+  }
+  const reviewed = runFixture(fixture)
+  assert.deepEqual([reviewed.offersUsed, reviewed.finalPrice, reviewed.strategy, step(reviewed, 'listing').data.ownOnly], baseline)
+  const own = reviewed.offers[4]
+  assert.equal(own.radarStatus, 'own_shop')
+  assert.equal(own.excludeReason, 'فروشگاه خودمان')
+  assert.deepEqual(own.torobIdentity, offers[4].torobIdentity)
+  assert.equal(own.included, false)
+  assert.equal(own.weight, 0)
+})
+
+test('own shop remains visible on an unresolved panel without activating ownOnly or pricing', () => {
+  const { source, ctx } = reportingFixture([4.8])
+  ctx.config.filters.ownShopNames = ['فروشگاه نمونه']
+  source.offers[0].shopName = 'فروشگاه‌نمونه'
+  Object.assign(source.torob, { status: 'REVIEW_REQUIRED', identityStatus: 'REVIEW_REQUIRED', ownStoreOnlyOnPrimary: true })
+  for (const status of ['REVIEW_REQUIRED', 'IDENTITY_MISMATCH', undefined]) {
+    source.offers[0].torobIdentity = status && { prk: 'main', status, reason: 'مدل' }
+    const result = runPricingPipeline(source, ctx)
+    assert.equal(result.offers[0].radarStatus, 'own_shop')
+    assert.equal(result.offers[0].excludeReason, 'فروشگاه خودمان')
+    assert.equal(result.offersUsed, 0)
+    assert.equal(result.finalPrice, null)
+    assert.equal(step(result, 'listing').data.ownOnly, false)
+  }
+})
+
+test('radar uses final outliers, market filters and per-panel evidence for rows with incomplete identity', () => {
+  const fixture = reportingFixture(Array(11).fill(4.8))
+  const { offers, torob } = fixture.source
+  offers[5].price = 200000000
+  offers[6].lastChangedAt = new Date(now.getTime() - 365 * 86400000)
+  offers[7].priceUnreliable = true
+  offers[8].inStock = false
+  delete offers[9].torobIdentity
+  offers[10].torobIdentity = { prk: 'wrong', status: 'REVIEW_REQUIRED' }
+  torob.torobEvidence = [{ prk: 'wrong', status: 'rejected' }]
+  const result = runFixture(fixture)
+  assert.deepEqual(result.offers.slice(5).map(o => o.radarStatus),
+    ['market_excluded', 'market_excluded', 'market_excluded', 'market_excluded', 'identity_review', 'identity_mismatch'])
+  assert.ok(result.offers.slice(5).every(o => !o.included && o.weight === 0))
+})
+
 test('listing separates primary totals, raw rows, extracted shops, identity checks and final valid offers', () => {
   const fixture = panelFixture()
   const { torob } = fixture.source

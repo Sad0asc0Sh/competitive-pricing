@@ -506,7 +506,10 @@ export interface TorobLinkConfirmation {
   decisionId: number;
 }
 
+export type OfferRadarStatus = "included" | "own_shop" | "identity_review" | "market_excluded" | "identity_mismatch";
+
 export interface TorobOfferEvidence {
+  radarStatus?: OfferRadarStatus;
   listingTitle: string | null;
   currency: "toman";
   observedAt: string;
@@ -1277,7 +1280,7 @@ export interface CompetitivePositionReport {
 
 export interface PricingResult {
   torobInquiry?: TorobInquiryReport;
-  offers: OfferEvaluation[];
+  offers: (OfferEvaluation & { radarStatus: OfferRadarStatus })[];
   offersTotal: number;
   offersUsed: number;
   lowestRaw: number | null;

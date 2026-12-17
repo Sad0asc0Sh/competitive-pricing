@@ -512,7 +512,14 @@ function isHighAlignmentReviewCandidate(target, result, elig, meta) {
     return (plausiblePrice || meta?.retrievalOrigin === "similar_products") &&
         (elig.sharedDescriptors.length > 0 || (elig.matchedTechnicalAttrs.length > 0 && elig.sharedBrand) || elig.matchedTechnicalAttrs.length >= 2);
 }
-function scoreInspectionPriority(target, targetTitle, result, meta, codeless, known, hint, confirmedHint) {
+function inspectionMarketSignals(card, hint, isOwn) {
+    const own = Boolean(hint?.ownStorePresent || (card?.shopName && isOwn(card)));
+    const sellers = card?.sellerCount ?? hint?.reportedSellerCount ?? ((hint?.externalCompetitorCount ?? 0) + Number(own));
+    // Diminishing returns: a consolidated panel can outrank an exact singleton, but size alone cannot bypass identity.
+    const bonus = Math.min(66, 22 * Math.log2(Math.max(1, sellers))) + (own ? 16 : 0);
+    return { sellers, bonus };
+}
+function scoreInspectionPriority(target, targetTitle, result, meta, codeless, known, hint, confirmedHint, isOwn) {
     const fromSimilarOrKnown = known ||
         meta?.retrievalOrigin === "similar_products" ||
         meta?.retrievalOrigin === "known_prk" ||
@@ -526,7 +533,7 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         ? { ...assessed, eligible: false, probe: false, hardContradictions: [veto], reason: veto }
         : assessed;
     if (!eligibility.eligible) {
-        return { priority: -100, probe: false, highAlignment: false, eligibility, preferKnown: false };
+        return { priority: -100, probe: false, highAlignment: false, eligibility, preferKnown: false, marketPriority: false };
     }
     const preferKnown = known && (confirmedHint || (!resultForEligibility.rejected &&
         (resultForEligibility.score >= 40 || resultForEligibility.supportsSubqApproval === true)));
@@ -595,8 +602,12 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
     }
     const distinctQueries = meta?.observations.length ?? 0;
     score += Math.min(9, distinctQueries * 3);
-    score += Math.min(6, Math.log2((result.candidate.sellerCount ?? 1) + 1) * 2);
-    return { priority: score, probe, highAlignment, eligibility, preferKnown };
+    const { sellers, bonus } = inspectionMarketSignals(result.candidate, hint, isOwn);
+    const supported = !result.rejected && !result.hasConflict && result.titleState === "present" &&
+        (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval || (highAlignment && eligibility.sharedBrand));
+    const marketPriority = Boolean(supported && bonus > 0);
+    score += supported ? bonus : Math.min(6, Math.log2(Math.max(1, sellers)) * 2);
+    return { priority: score, probe, highAlignment, eligibility, preferKnown, marketPriority };
 }
 function titleBucketKey(card) {
     const title = (0, text_1.normalizeText)(`${card.titleFa ?? ""} ${card.titleEn ?? ""}`);
@@ -641,11 +652,14 @@ async function resolveTorobSource(options) {
     };
     const mode = options.mode ?? options.matchConfig?.discoveryMode ?? "interactive";
     const budgets = resolveDiscoveryBudgets(mode, codeless, options.budgets);
+    const ownShopMatcher = (0, own_shop_1.makeOwnShopMatcher)(options.matchConfig?.ownShopNames, options.matchConfig?.ownShopIds);
     const confirmed = [...knownPrkHints.values()].filter(isConfirmedHint);
     const fresh = (hint) => hint.identityStatus === "MATCH_CONFIRMED" &&
         (0, torob_identity_1.withinDays)(hint.lastVerifiedAt, options.now, 14) && Boolean((0, text_1.normalizeText)(hint.title) || (0, text_1.normalizeText)(hint.titleEn));
     const priority = (hint) => Number(fresh(hint)) * 4 + Number(hint.prk === options.prk) * 2 + Number(hint.isPrimary === true);
-    confirmed.sort((a, b) => priority(b) - priority(a) || (b.externalCompetitorCount ?? 0) - (a.externalCompetitorCount ?? 0));
+    const rememberedMarket = (hint) => inspectionMarketSignals(undefined, hint, ownShopMatcher).bonus;
+    confirmed.sort((a, b) => priority(b) - priority(a) || rememberedMarket(b) - rememberedMarket(a) ||
+        (b.externalCompetitorCount ?? 0) - (a.externalCompetitorCount ?? 0));
     const confirmedPrks = new Set(confirmed.map((h) => h.prk));
     const preCoverage = identityChanged ? "UNKNOWN" : estimateCoverage(confirmed, memory, fresh);
     const invalidated = memory?.lastCoverageStatus === "SUFFICIENT" && preCoverage !== "SUFFICIENT";
@@ -674,7 +688,6 @@ async function resolveTorobSource(options) {
         ...(options.knownPrks ?? []),
         ...(options.knownPrkHints ?? []).map((h) => h.prk),
     ]);
-    const ownShopMatcher = (0, own_shop_1.makeOwnShopMatcher)(options.matchConfig?.ownShopNames, options.matchConfig?.ownShopIds);
     const singleFlightEnabled = options.matchConfig?.singleFlightEnabled !== false;
     const localInFlight = new Map();
     const singleFlight = (kind, key, fn) => {
@@ -835,7 +848,7 @@ async function resolveTorobSource(options) {
         knownPrkHints.get(prk)?.adminConfirmed === true;
     const rankForInspection = (result) => {
         const { prk } = result.candidate;
-        return scoreInspectionPriority(target, targetTitle, result, candidates.get(prk), codeless, knownPrkSet.has(prk), knownPrkHints.get(prk), confirmedPrks.has(prk) || isAdminConfirmed(prk));
+        return scoreInspectionPriority(target, targetTitle, result, candidates.get(prk), codeless, knownPrkSet.has(prk), knownPrkHints.get(prk), confirmedPrks.has(prk) || isAdminConfirmed(prk), ownShopMatcher);
     };
     const canInspect = (card) => {
         const known = inspectionRanks.get(card.prk);
@@ -1658,8 +1671,8 @@ async function resolveTorobSource(options) {
         return true;
     };
     const canReserve = Boolean(options.similar && budgets.maxSearchRequests > 0 && budgets.searchConcurrency > 0 &&
-        budgets.maxDetails >= 6);
-    const fullConfirmedSet = canReserve && confirmed.length >= budgets.maxDetails;
+        budgets.maxDetails >= 2);
+    const fullConfirmedSet = canReserve && budgets.maxDetails >= 6 && confirmed.length >= budgets.maxDetails;
     const strongSimilar = (result) => newSimilarPrks.has(result.candidate.prk) &&
         inspectionRanks.get(result.candidate.prk)?.eligibility.eligible && !result.rejected &&
         (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval);
@@ -1711,18 +1724,27 @@ async function resolveTorobSource(options) {
             }
             return true;
         };
-        // Verified links precede speculative hints and are exempt from title-bucket and fairness caps.
-        for (const { prk } of confirmed) {
-            if (!inspectedPrks.has(prk))
-                addCard({ prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null }, false);
+        // Keep verified links ahead of speculative hints. Use today's market size when it is available.
+        const pending = confirmed.filter(({ prk }) => !inspectedPrks.has(prk))
+            .map((hint) => ({ hint, ...inspectionMarketSignals(candidates.get(hint.prk)?.card, hint, ownShopMatcher) }))
+            .sort((a, b) => priority(b.hint) - priority(a.hint) || b.bonus - a.bonus || b.sellers - a.sellers);
+        const remaining = detailCap - inspected.length;
+        const consolidated = scored.find(({ marketPriority, result: { candidate } }) => marketPriority && !confirmedPrks.has(candidate.prk) && (candidate.sellerCount ?? 0) >= 4);
+        for (const { hint, sellers } of pending) {
+            const { prk } = hint;
+            // When verified singletons fill the entire queue, allow one well-supported consolidated panel.
+            if (consolidated && shortlist.length === remaining - 1 && sellers === 1 && !hint.isPrimary && !isDirectOrAdminConfirmed(prk)) {
+                addCard(consolidated.result.candidate, true);
+            }
+            addCard({ prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null }, false);
         }
         // انصاف بازرسی: بلوک‌های «شناخته‌شده» و «تأییدشده» در کل اجرا (نه فقط این shortlist) حداکثر نصف
         // سهمیهٔ جزئیات را می‌گیرند تا کارت‌های تازهٔ کشف‌شده (تک‌فروشنده/عنوان متفاوت) گرسنه نشوند.
         const preferenceSlotCap = Math.max(1, Math.ceil(detailCap / 2));
         const knownAlreadyInspected = [...inspectedPrks].filter((prk) => knownPrkSet.has(prk)).length;
         const confirmedAlreadyInspected = inspected.filter((i) => i.result.status === "MATCH_CONFIRMED").length;
-        // 1. Give credible hints bounded preference, but account for stale rejections even once the quota fills.
-        let knownAdded = 0;
+        // Rank credible hints alongside fresh cards, including hints absent from today's search.
+        const preferred = new Map();
         for (const prk of knownPrkSet) {
             if (similarOnly && !candidates.get(prk)?.similarSeedPrk)
                 continue;
@@ -1740,17 +1762,25 @@ async function resolveTorobSource(options) {
                 continue;
             }
             skippedRejectedPrks.delete(prk);
-            if (knownAlreadyInspected + knownAdded < preferenceSlotCap && inspectionRanks.get(prk)?.preferKnown &&
-                addCard(known, false))
-                knownAdded++;
+            if (inspectionRanks.get(prk)?.preferKnown)
+                preferred.set(prk, known);
         }
-        // 2. Top MATCH_CONFIRMED candidates (never starved, but sharing the quota fairly).
-        let confirmedAdded = 0;
         for (const item of scored) {
-            if (confirmedAlreadyInspected + confirmedAdded >= preferenceSlotCap)
-                break;
-            if (item.result.status === "MATCH_CONFIRMED" && addCard(item.result.candidate, false))
-                confirmedAdded++;
+            if (item.result.status === "MATCH_CONFIRMED" || item.marketPriority) {
+                preferred.set(item.result.candidate.prk, item.result.candidate);
+            }
+        }
+        // Separate quotas keep known links and exact singletons from consuming each other's slots.
+        let knownSlots = preferenceSlotCap - knownAlreadyInspected;
+        let freshSlots = preferenceSlotCap - confirmedAlreadyInspected;
+        const rankedPreferred = [...preferred.values()].sort((a, b) => inspectionRanks.get(b.prk).priority - inspectionRanks.get(a.prk).priority);
+        for (const card of rankedPreferred) {
+            if (knownPrkSet.has(card.prk)) {
+                if (knownSlots > 0 && addCard(card, false))
+                    knownSlots--;
+            }
+            else if (freshSlots > 0 && addCard(card, false))
+                freshSlots--;
         }
         // 3. Reserve up to 2 probe slots for high-relevance quantity-label / seller-evidence probes.
         let probeCount = 0;
@@ -1783,7 +1813,7 @@ async function resolveTorobSource(options) {
         // 6. Overflow pass only if space remains after diverse pass.
         for (const item of scored)
             addCard(item.result.candidate, false);
-        const highPriorityPrks = new Set(scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || s.preferKnown)
+        const highPriorityPrks = new Set(scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || s.preferKnown || s.marketPriority)
             .map((s) => s.result.candidate.prk));
         return {
             cards: shortlist.slice(0, Math.max(0, detailCap - inspected.length)),

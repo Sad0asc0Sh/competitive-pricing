@@ -223,16 +223,20 @@ function ImageLinks({ urls }: { urls?: string[] }) {
 export function TorobOfferDetails({ evidence }: { evidence: TorobOfferEvidence }) {
   const identity = evidence.identity;
   if (!identity) return null;
-  const color = identity.status === "MATCH_CONFIRMED" ? "bg-emerald-50 text-emerald-800" :
-    identity.status === "REVIEW_REQUIRED" ? "bg-amber-50 text-amber-900" : "bg-rose-50 text-rose-800";
+  const sellerStatus = identity.assessment?.status ?? identity.status;
+  const color = sellerStatus === "MATCH_CONFIRMED" ? "bg-emerald-50 text-emerald-800" :
+    sellerStatus === "REVIEW_REQUIRED" ? "bg-amber-50 text-amber-900" : "bg-rose-50 text-rose-800";
+  const panel = evidence.panelIdentity;
   return (
     <details className="mt-1 max-w-lg text-xs whitespace-normal text-slate-700">
       <summary className="cursor-pointer">
-        <span className={`badge ${color}`}>{torobStatusLabel[identity.status]}</span>
+        <span className={`badge ${color}`}>فروشنده · {torobStatusLabel[sellerStatus]}</span>
         {identity.identityScore != null && <span className="mr-1.5 text-[11px] text-slate-500 num">({faNum(Math.round(identity.identityScore))}٪)</span>}
+        {panel && <span className="mr-1.5">پنل · {panel.status === "confirmed" ? "تأیید شده" : panel.status === "rejected" ? "رد شده" : "در انتظار تأیید"}</span>}
       </summary>
       <div className="mt-2 space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2 leading-5">
-        <p>{identity.reason}</p>
+        <p>{identity.assessment?.confidenceReason ?? identity.reason}</p>
+        {panel && <p>پنل · {panel.reason}</p>}
         <div className="flex flex-wrap gap-x-2">
           <a className="text-indigo-700 underline" href={`https://torob.com/p/${encodeURIComponent(identity.prk)}/`} target="_blank" rel="noreferrer">کارت ترب</a>
           {identity.origin && <span>{transportLabels[identity.origin]}</span>}

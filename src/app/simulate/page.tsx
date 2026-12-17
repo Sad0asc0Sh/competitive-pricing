@@ -1,6 +1,7 @@
 "use client";
 
 import { IconSpinner } from "@/components/icons";
+import { isExcludedStatus, OfferRadarBadge } from "@/components/offer-radar-badge";
 import { CollapsibleSection, SegmentedTabs, Switch, useToast } from "@/components/ui";
 import { badgeThemeLabel, campaignLabel, faNum, strategyLabel } from "@/lib/format";
 import type { CeilingDiscoveryMode, PricingResult, SgeoooleBadgeTheme, SgeoooleCampaignType } from "@/lib/pricing/types";
@@ -910,7 +911,7 @@ export default function SimulatePage() {
                 {[...res.offers]
                   .sort((a, b) => a.price - b.price)
                   .map((o, i) => (
-                    <div key={i} className={`m-row space-y-1.5 ${o.included ? "" : "opacity-75"}`}>
+                    <div key={i} className={`m-row space-y-1.5 ${!isExcludedStatus(o.radarStatus) ? "" : "opacity-75"}`}>
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="font-bold text-slate-900">{o.shopName}</div>
@@ -920,16 +921,12 @@ export default function SimulatePage() {
                             <span>· امتیاز {o.shopScore ?? "—"}</span>
                           </div>
                         </div>
-                        <div className={`num font-bold ${o.included ? "text-slate-900" : "line-through text-slate-400"}`}>
+                        <div className={`num font-bold ${!isExcludedStatus(o.radarStatus) ? "text-slate-900" : "line-through text-slate-400"}`}>
                           {t(o.price)}
                         </div>
                       </div>
                       <div>
-                        {o.included ? (
-                          <span className="badge bg-emerald-100 text-emerald-800">بازار معتبر تحت رصد</span>
-                        ) : (
-                          <span className="badge bg-rose-100 text-rose-700">حذف‌شده ({o.excludeReason})</span>
-                        )}
+                        <OfferRadarBadge status={o.radarStatus} reason={o.excludeReason} />
                       </div>
                     </div>
                   ))}
@@ -943,14 +940,14 @@ export default function SimulatePage() {
                       <th>شهر</th>
                       <th>قیمت</th>
                       <th>امتیاز</th>
-                      <th>وضعیت در رادار کف و سقف</th>
+                      <th>وضعیت در رادار بازار</th>
                     </tr>
                   </thead>
                   <tbody>
                     {[...res.offers]
                       .sort((a, b) => a.price - b.price)
                       .map((o, i) => (
-                        <tr key={i} className={o.included ? "" : "text-slate-400"}>
+                        <tr key={i} className={!isExcludedStatus(o.radarStatus) ? "" : "text-slate-400"}>
                           <td>
                             {o.shopName}
                             {o.sellerType === "in_person" && (
@@ -962,14 +959,10 @@ export default function SimulatePage() {
                               {o.shopCity ?? "—"}
                             </span>
                           </td>
-                          <td className={`num ${o.included ? "font-medium" : "line-through"}`}>{t(o.price)}</td>
+                          <td className={`num ${!isExcludedStatus(o.radarStatus) ? "font-medium" : "line-through"}`}>{t(o.price)}</td>
                           <td className="num text-xs">{o.shopScore ?? "—"}</td>
                           <td className="text-xs">
-                            {o.included ? (
-                              <span className="badge bg-emerald-100 text-emerald-800">بازار معتبر تحت رصد</span>
-                            ) : (
-                              <span className="badge bg-rose-100 text-rose-700">حذف‌شده ({o.excludeReason})</span>
-                            )}
+                            <OfferRadarBadge status={o.radarStatus} reason={o.excludeReason} />
                           </td>
                         </tr>
                       ))}

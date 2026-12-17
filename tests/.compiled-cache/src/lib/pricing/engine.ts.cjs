@@ -8,6 +8,7 @@ const discount_1 = require("./discount");
 const filters_1 = require("./filters");
 const guards_1 = require("./guards");
 const matcher_1 = require("./matcher");
+const offer_radar_1 = require("./offer-radar");
 const own_shop_1 = require("./own-shop");
 const liquidation_1 = require("./liquidation");
 const outliers_1 = require("./outliers");
@@ -374,9 +375,13 @@ function runPricingPipeline(source, ctx) {
     // ---------- 2) فیلترهای اعتبار داده + تفکیک شهر پیش‌فرض (مشهد)
     const canValidateOffers = !source.torob || source.torob.status === "MATCH_CONFIRMED" || source.torob.status === "NO_VALID_OFFERS";
     const offers = (canValidateOffers ? (0, filters_1.applyValidityFilters)(source.offers, cfg.filters, now, cfg.rank1, softStaleness ? { softStaleness: true, hardMaxAgeDays: est.hardMaxOfferAgeDays } : undefined) : source.offers.map((offer) => ({ ...offer, included: false, weight: 0, excludeReason: source.torob?.reason })))
-        .map((offer, index) => confirmedSet.has(source.offers[index]) ? offer : {
-        ...offer, included: false, weight: 0,
-        excludeReason: offer.torobIdentity?.reason ?? "هویت مستقل پیشنهاد فروشنده احراز نشده است",
+        .map((offer, index) => {
+        if (ownShopMatcher(offer))
+            return { ...offer, included: false, weight: 0, excludeReason: "فروشگاه خودمان" };
+        if (confirmedSet.has(source.offers[index]))
+            return offer;
+        return { ...offer, included: false, weight: 0,
+            excludeReason: offer.torobIdentity?.reason ?? "هویت مستقل پیشنهاد فروشنده احراز نشده است" };
     });
     const marketOffers = identityAssessed ? offers.filter((_, index) => confirmedSet.has(source.offers[index])) : offers;
     const excludedByFilter = offers.filter((o) => !o.included);
@@ -526,6 +531,20 @@ function runPricingPipeline(source, ctx) {
             });
         }
     }
+    // Project only after duplicate, outlier and liquidation filters have finalized inclusion.
+    const panelStatus = new Map(source.torob?.torobEvidence?.map((panel) => [panel.prk, panel.status]));
+    const unresolvedPanel = canValidateOffers ? undefined :
+        source.torob?.status === "IDENTITY_MISMATCH" ? "rejected" : "ambiguous";
+    const radarOffers = () => offers.map((offer) => {
+        const identity = offer.torobIdentity;
+        const radarStatus = (0, offer_radar_1.offerRadarStatus)({
+            own: ownShopMatcher(offer),
+            included: offer.included,
+            panel: (identity && panelStatus.get(identity.prk)) ?? unresolvedPanel,
+            identity: identity?.status ?? (identityAssessed ? "REVIEW_REQUIRED" : undefined),
+        });
+        return { ...offer, radarStatus };
+    });
     // ---------- 4) وزن‌دهی و تجمیع (نسخه ۴.۱: suspectLows + ceiling مستقیماً وارد بازار می‌شوند)
     const weighOffers = (arr) => {
         (0, filters_1.applyRecencyWeights)(arr, cfg.aggregation.recencyHalfLifeDays, now);
@@ -666,7 +685,7 @@ function runPricingPipeline(source, ctx) {
             data: { rawOffers: source.offers.length, sourceOk: source.ok, rejectedBySupervisor: rejected, status: torobInquiry?.status, ...provisionalMeta },
         });
         return {
-            torobInquiry, offers, offersTotal: source.offers.length, offersUsed: market.count, lowestRaw,
+            torobInquiry, offers: radarOffers(), offersTotal: source.offers.length, offersUsed: market.count, lowestRaw,
             lowestValid: market.lowest, marketMedian: market.median, marketMean: market.mean,
             modalConsensusPrice: market.modalConsensus, referencePrice: market.reference,
             supply, position: emptyPosition, floorCeiling: emptyFloorCeiling, supervisor,
@@ -1186,7 +1205,7 @@ function runPricingPipeline(source, ctx) {
     });
     return {
         torobInquiry,
-        offers,
+        offers: radarOffers(),
         offersTotal: source.offers.length,
         offersUsed: market.count,
         lowestRaw,

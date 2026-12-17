@@ -62,6 +62,7 @@ test('PostgreSQL runner and authenticated review persist extracted offers and sc
     assert.ok(storedOffers.every((offer) => !offer.included && offer.torobEvidence.currency === 'toman'))
     assert.equal(storedOffers[0].torobEvidence.listingTitle, offers[0].product_title)
     assert.equal(storedOffers[0].torobEvidence.identity.status, 'REVIEW_REQUIRED')
+    assert.equal(storedOffers[0].torobEvidence.radarStatus, 'identity_review')
     assert.equal(storedOffers[0].torobEvidence.identity.prk, fixture.prk)
 
     const url = `http://localhost/api/decisions/${decisionId}`

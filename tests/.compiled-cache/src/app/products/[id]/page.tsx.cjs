@@ -7,6 +7,8 @@ const index_ts_1 = require("../../../db/index.ts");
 const schema_1 = require("../../../db/schema");
 const product_detail_client_1 = require("@/components/product-detail-client");
 const format_1 = require("../../../lib/format");
+const own_shop_1 = require("../../../lib/pricing/own-shop");
+const offer_radar_1 = require("../../../lib/pricing/offer-radar");
 const runner_1 = require("../../../lib/services/runner");
 const drizzle_orm_1 = require("drizzle-orm");
 const navigation_1 = require("next/navigation");
@@ -90,6 +92,13 @@ async function ProductDetailPage({ params }) {
         pushStatus: d.pushStatus,
         pushError: d.pushError,
     }));
+    // Only older snapshots need the product's current shop aliases to recover masked own rows.
+    const [legacyProfile] = offers.some((o) => !o.included && !o.torobEvidence?.radarStatus)
+        ? await index_ts_1.db.select({ config: schema_1.pricingProfiles.config }).from(schema_1.pricingProfiles)
+            .where(p.profileId ? (0, drizzle_orm_1.eq)(schema_1.pricingProfiles.id, p.profileId) : (0, drizzle_orm_1.eq)(schema_1.pricingProfiles.isDefault, true)).limit(1)
+        : [];
+    const filters = legacyProfile?.config.filters;
+    const isOwn = (0, own_shop_1.makeOwnShopMatcher)(filters?.ownShopNames, filters?.ownShopIds);
     const serializedOffers = offers.map((o) => ({
         id: o.id,
         shopName: o.shopName,
@@ -106,6 +115,12 @@ async function ProductDetailPage({ params }) {
         lastChangedDaysAgo: o.lastChangedAt ? daysAgo(o.lastChangedAt) : null,
         weight: o.weight,
         included: o.included,
+        radarStatus: o.torobEvidence?.radarStatus ?? (0, offer_radar_1.offerRadarStatus)({
+            own: !o.included && (o.excludeReason === "فروشگاه خودمان" || isOwn(o)),
+            included: o.included,
+            identity: o.torobEvidence?.identity?.status,
+            panel: o.torobEvidence?.panelIdentity?.status,
+        }),
         excludeReason: o.excludeReason,
     }));
     return (0, jsx_runtime_1.jsx)(product_detail_client_1.ProductDetailClient, { product: serializedProduct, decisions: serializedDecisions, offers: serializedOffers });
