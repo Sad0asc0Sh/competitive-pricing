@@ -1,4 +1,5 @@
 import type { TorobCandidateCard } from "@/lib/pricing/matcher";
+import { normalizeText } from "@/lib/pricing/match/text";
 import type { MarketPriceTrend } from "@/lib/pricing/types";
 import type { TorobDetailsData, TorobSearchRequest } from "./torob-payload";
 import type { TorobRead } from "./torob-discovery";
@@ -38,7 +39,7 @@ export function isNativeFetchActive(): boolean {
 
 export function searchCacheKey(req: TorobSearchRequest): string {
   return [
-    req.query.trim().toLowerCase(),
+    normalizeText(req.query),
     req.page ?? 1,
     req.sort ?? "popularity",
     req.category ?? "",

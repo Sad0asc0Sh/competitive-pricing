@@ -583,6 +583,10 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         score -= Math.min(18, extraPrimarySpecs * 7);
         const targetBrands = [...targetTitle.brands, ...targetTitle.impliedBrands];
         const candBrands = [...parsed.brands, ...parsed.impliedBrands];
+        // For unbranded codeless targets, prefer unbranded peers ahead of cards carrying a distinct brand.
+        if (codeless && !targetBrands.length && candBrands.length && !result.rejected && result.titleState === "present" && !confirmedHint) {
+            score -= 24;
+        }
         // پاداش تکمیل عنوان ناقص: اشتراک رده و مشخصات فنی بدون تعارض ساختاری
         if (!result.hasConflict && (desc.matched > 0 || matchedSpecs > 0) &&
             ((targetBrands.length > 0 && !candBrands.length) ||
@@ -632,6 +636,7 @@ async function resolveTorobSource(options) {
     const targetTitle = (0, parse_1.parseMatchTargetTitle)(target.productName, { sku: target.sku });
     const profile = (0, torob_query_1.decomposeTargetProduct)(options.productName, options.sku);
     const codeless = profile.isCodeless;
+    const unbrandedCodelessTarget = codeless && targetTitle.brands.length === 0 && targetTitle.impliedBrands.length === 0;
     const legacyAI = (0, config_1.legacyTorobAIEnabled)();
     const subqIdentityConfig = options.matchConfig?.subqIdentityConfig;
     const subqApiEnabled = subqIdentityConfig?.enabled !== false && subqIdentityConfig?.mode !== "local_instant_only";
@@ -1267,6 +1272,10 @@ async function resolveTorobSource(options) {
         return { newPrks, newPromising };
     };
     const executeSearchAction = async (action, deadline) => {
+        const req = { sort: "popularity", page: 1, ...action.req };
+        const key = (0, torob_cache_1.searchCacheKey)(req);
+        if (executedKeys.has(key))
+            return { newPromising: 0, newPrks: 0 };
         if (searchRequestsUsed >= budgets.maxSearchRequests + searchSoftAllowance) {
             budgetExhaustedReason = "search_requests";
             stoppingReason = "request_budget";
@@ -1288,10 +1297,6 @@ async function resolveTorobSource(options) {
             });
             return { abortedBudget: true, newPromising: 0, newPrks: 0 };
         }
-        const req = { sort: "popularity", page: 1, ...action.req };
-        const key = (0, torob_cache_1.searchCacheKey)(req);
-        if (executedKeys.has(key))
-            return { newPromising: 0, newPrks: 0 };
         executedKeys.add(key);
         executedNormalizedQueries.add((0, text_1.normalizeText)(req.query));
         sortModesUsed.add(req.sort ?? "popularity");
@@ -1433,7 +1438,10 @@ async function resolveTorobSource(options) {
         // extractVocabularyExpansions خودش با executedNormalizedQueries تکرار را حذف می‌کند.
         const vocabExpansions = (0, torob_query_1.extractVocabularyExpansions)(profile, highAlignTitles, [...observedSuggestedQueries], executedNormalizedQueries, 3, options.matchConfig?.descriptorPolicy);
         for (const planned of vocabExpansions) {
-            actions.push(toAction(planned));
+            const action = toAction(planned);
+            if (!executedKeys.has((0, torob_cache_1.searchCacheKey)({ page: 1, sort: "popularity", ...action.req }))) {
+                actions.push(action);
+            }
         }
         // 3. Selective page-2/3 retrieval balanced against query & sort diversity.
         const paginatable = [...streamLastPage.entries()]
@@ -1940,7 +1948,7 @@ async function resolveTorobSource(options) {
     const similarBudgetRoom = () => budgets.maxSearchRequests > 0
         ? Math.max(0, budgets.maxSearchRequests - searchRequestsUsed) + continuationLeft() : 0;
     const probeSimilar = async (seed) => {
-        if (!options.similar || accessRestricted || similarBudgetRoom() <= 0 || searchTimeLeft <= 0 || budgets.searchConcurrency <= 0)
+        if (!options.similar || accessRestricted || similarBudgetRoom() <= 0 || searchTimeLeft <= 0 || budgets.searchConcurrency <= 0 || probedSeedPrks.has(seed.prk))
             return;
         const start = Date.now();
         probedSeedPrks.add(seed.prk);
@@ -2123,9 +2131,9 @@ async function resolveTorobSource(options) {
             ...inspected.flatMap((i) => i.offers.map((o) => o.listingTitle).filter((t) => Boolean(t))),
             ...inspected.map((i) => i.result.candidate.titleFa).filter((t) => Boolean(t)),
         ];
-        return (0, torob_query_1.extractVocabularyExpansions)(profile, observedTitles, [...observedSuggestedQueries], executedNormalizedQueries, 1, options.matchConfig?.descriptorPolicy).length > 0;
+        return (0, torob_query_1.extractVocabularyExpansions)(profile, observedTitles, [...observedSuggestedQueries], new Set(executedNormalizedQueries), 1, options.matchConfig?.descriptorPolicy).length > 0;
     };
-    const codedConfirmedVocabMarket = !codeless && !noExternalOffersYet && hasUnseenSellerVocabulary();
+    const codedConfirmedVocabMarket = !codeless && !noExternalOffersYet && inspected.length < budgets.maxDetails && hasUnseenSellerVocabulary();
     const canSpendContinuation = budgetExhaustedReason === "none" || (budgetExhaustedReason === "search_requests" && continuationLeft() > 0);
     if (!fast && !directLookup && !accessRestricted && fastIdx < fastQueries.length && searchTimeLeft > 0 && inspected.length < budgets.maxDetails && noExternalOffersYet) {
         const resumedFailure = await runSearchPhase(false);
@@ -2263,11 +2271,18 @@ async function resolveTorobSource(options) {
             return 3;
         return 2;
     };
+    const isDistinctBrandOnUnbranded = (item) => unbrandedCodelessTarget &&
+        resolveIdentity(item) === "REVIEW_REQUIRED" &&
+        Boolean(item.result.parsed && (item.result.parsed.brands.length > 0 || item.result.parsed.impliedBrands.length > 0));
     const rankInspectedPanels = () => [...inspected].sort((a, b) => {
         const ra = rankPanelEntry(a);
         const rb = rankPanelEntry(b);
         if (rb.tier !== ra.tier)
             return rb.tier - ra.tier;
+        const ba = Number(isDistinctBrandOnUnbranded(a));
+        const bb = Number(isDistinctBrandOnUnbranded(b));
+        if (ba !== bb)
+            return ba - bb;
         const sa = parentSubclass(a);
         const sb = parentSubclass(b);
         if (sb !== sa)
@@ -2516,9 +2531,11 @@ async function resolveTorobSource(options) {
         else {
             groupRole = "review_required";
             if (item === primary) {
-                selectionReason = baseEv.uniqueExternalSellerCount > 0
-                    ? `نامزد اولویت‌دار بازبینی با ${baseEv.uniqueExternalSellerCount} فروشندهٔ مستقل؛ نیازمند تأیید هویت`
-                    : reason;
+                selectionReason = isDistinctBrandOnUnbranded(item)
+                    ? "کارت دارای برند متمایز برای کالای بی‌برند است؛ به‌عنوان نامزد اولویت‌دار بازبینی پیشنهاد نمی‌شود"
+                    : baseEv.uniqueExternalSellerCount > 0
+                        ? `نامزد اولویت‌دار بازبینی با ${baseEv.uniqueExternalSellerCount} فروشندهٔ مستقل؛ نیازمند تأیید هویت`
+                        : reason;
             }
             else {
                 exclusionReason = item.identityEvidence.reason;

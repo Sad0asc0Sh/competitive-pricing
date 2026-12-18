@@ -244,3 +244,63 @@ test('M19. Explicit relay packs, bundles and conflicting channel counts retain t
   const result = selectBestTorobSearchMatch({ productName }, [4, 8].map((n) => card(String(n), productName + ' ' + n + ' کاناله')))
   assert.ok(result.allRanked.every((r) => r.status === 'REVIEW_REQUIRED'))
 })
+
+test('M20. Unbranded codeless targets rank unbranded peers ahead of distinct-brand review candidates without auto-confirming', () => {
+  const unbrandedCases = [
+    {
+      target: { productName: 'آداپتور 12 ولت 2 آمپر' },
+      branded: card('branded', 'آداپتور 12 ولت 2 آمپر دلتا', null, { sellerCount: 14 }),
+      peer: card('peer', 'آداپتور 12 ولت 2 آمپر', null, { sellerCount: 1 }),
+    },
+    {
+      target: { productName: 'ریموت ساده وارداتی 433 مگاهرتز 4 دکمه' },
+      branded: card('branded', 'ریموت ساده وارداتی 433 مگاهرتز 4 دکمه بتا', null, { sellerCount: 15 }),
+      peer: card('peer', 'ریموت ساده وارداتی 433 مگاهرتز 4 دکمه', null, { sellerCount: 1 }),
+    },
+    {
+      target: { productName: 'آداپتور 12 ولت 2 آمپر' },
+      branded: card('spec-branded', 'آداپتور 12 ولت 2 آمپر', null, { sellerCount: 10, specs: [{ key: 'برند', value: 'متمایزتست' }] }),
+      peer: card('peer', 'آداپتور 12 ولت 2 آمپر', null, { sellerCount: 1 }),
+    },
+  ]
+  for (const { target: unbrTarget, branded, peer } of unbrandedCases) {
+    const out = selectBestTorobSearchMatch(unbrTarget, [branded, peer])
+    assert.equal(out.best.candidate.prk, peer.prk, unbrTarget.productName)
+    assert.equal(out.allRanked[0].candidate.prk, peer.prk)
+    assert.equal(out.allRanked[1].candidate.prk, branded.prk)
+    assert.ok(out.allRanked.every((r) => r.status === 'REVIEW_REQUIRED' && r.verdict === 'review'))
+  }
+
+  // Negative/fail-closed: when only branded cards exist, stay REVIEW_REQUIRED and warn it is not a priority review candidate.
+  const onlyBranded = selectBestTorobSearchMatch(
+    { productName: 'آداپتور 12 ولت 2 آمپر' },
+    [card('only-branded', 'آداپتور 12 ولت 2 آمپر دلتا', null, { sellerCount: 12 })],
+  )
+  assert.equal(onlyBranded.verdict, 'review')
+  assert.equal(onlyBranded.best.status, 'REVIEW_REQUIRED')
+  assert.match(onlyBranded.explanation, /برند متمایز.*نامزد اولویت‌دار بازبینی/)
+
+  // Negative/fail-closed: when the target itself carries a brand, matching brand still ranks above unbranded.
+  const brandedTarget = { productName: 'آداپتور 12 ولت 2 آمپر دلتا' }
+  const sameBrand = card('same-brand', 'آداپتور 12 ولت 2 آمپر دلتا', null, { sellerCount: 1 })
+  const noBrand = card('no-brand', 'آداپتور 12 ولت 2 آمپر', null, { sellerCount: 12 })
+  assert.equal(selectBestTorobSearchMatch(brandedTarget, [noBrand, sameBrand]).best.candidate.prk, sameBrand.prk)
+})
+
+test('M21. Persian SIM modifiers and counted relay attributes preserve alarm heads while rejecting standalone cables and relays', () => {
+  const { parseTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
+  for (const title of [
+    'دزدگیر سیم کارتی مدل AB7Q دارای ۴ رله',
+    'پنل مرکزی دزدگیر اماکن سیم کارتی مدل AB7-805Q دارای 4 عدد رله',
+    'دزدگیر دو سیم کارته مجهز به چهار رله',
+    'دزدگیر سیم کارت خور با 4 خروجی رله',
+  ]) {
+    assert.equal(parseTitle(title).head?.cls, 'alarm', title)
+  }
+  assert.equal(parseTitle('دو سیم افشان 1.5').head?.cls, 'cable')
+  assert.equal(parseTitle('کابل شبکه کت 6').head?.cls, 'cable')
+  assert.equal(parseTitle('رله کنترل فاز 220 ولت').head?.cls, 'relay')
+  assert.equal(parseTitle('ماژول 4 رله 12 ولت').head?.cls, 'relay')
+  assert.equal(evaluateTorobCandidate({ productName: 'دزدگیر سیم کارتی مدل AB7Q دارای ۴ رله' }, card('cable', 'کابل شبکه مدل AB7Q')).status, 'IDENTITY_MISMATCH')
+  assert.equal(evaluateTorobCandidate({ productName: 'دزدگیر سیم کارتی مدل AB7Q دارای ۴ رله' }, card('relay', 'رله شیشه ای مدل AB7Q')).status, 'IDENTITY_MISMATCH')
+})

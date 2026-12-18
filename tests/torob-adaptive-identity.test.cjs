@@ -1565,3 +1565,136 @@ test('PostgreSQL round trip retains catalog evidence and identity across simulat
   assert.deepEqual((await getMemory()).verifiedAliases, [])
   assert.equal((await loadProductDiscoveryHints(opts)).knownPrkHints.find((h) => h.prk === alias.prk).identityStatus, 'CONFIRMED_INCOMPATIBLE')
 })
+
+test('synthetic spaced and contracted codes avoid false 65% conflicts while rejecting mismatched suffixes, series and packs', () => {
+  const { relateCodes } = load('src/lib/pricing/match/compare.ts')
+  const { conflictingEvidence } = load('src/lib/sources/torob-identity.ts')
+  const targetShort = 'پنل دزدگیر برند آزمایش مدل AB7Q'
+  const expandedForms = ['AB7-805Q', 'AB7 805 Q', 'AB7-805 Q', 'AB7 805Q', 'AB7-805-Q']
+  const shortForms = ['AB7Q', 'AB7-Q', 'AB7 Q']
+
+  for (const exp of expandedForms) {
+    const expCode = parseTitle('پنل دزدگیر برند آزمایش مدل ' + exp).codes[0]
+    for (const sh of shortForms) {
+      const shCode = parseTitle('پنل دزدگیر برند آزمایش مدل ' + sh).codes[0]
+      assert.equal(relateCodes(expCode, shCode), 'tail', `${exp} vs ${sh}`)
+      assert.equal(conflictingEvidence(
+        parseTitle('پنل دزدگیر برند آزمایش مدل ' + exp),
+        parseTitle('پنل دزدگیر برند آزمایش مدل ' + sh),
+      ), undefined, `${exp} vs ${sh}`)
+
+      const card = { prk: 'exp-card', titleFa: 'پنل دزدگیر برند آزمایش مدل ' + exp, specs: [{ key: 'مدل', value: exp }] }
+      const cardResult = evaluate({ productName: targetShort }, card)
+      const insp = inspectSellerOffers(
+        { productName: targetShort },
+        parseTitle(targetShort),
+        cardResult,
+        [{ shopName: 'فروشنده نمونه', price: 1000000, listingTitle: 'پنل دزدگیر برند آزمایش مدل ' + sh, inStock: true }],
+        { complete: true, truncated: false, cardSource: 'product_details' },
+      )
+      const a = insp.sellerAssessments[0]
+      assert.equal(insp.result.status, 'REVIEW_REQUIRED', `panel stays REVIEW_REQUIRED for ${exp} / ${sh}`)
+      assert.ok(a.identityScore > 65, `expected >65 for ${exp} / ${sh}, got ${a.identityScore}`)
+      assert.deepEqual(a.conflictingAttributes, [], `${exp} / ${sh}`)
+    }
+  }
+
+  // Negative/fail-closed cases: different suffix, tier, series, or multipack must stay rejected / conflicting.
+  const cardBase = { prk: 'exp-card', titleFa: 'پنل دزدگیر برند آزمایش مدل AB7-805Q' }
+  const cardBaseResult = evaluate({ productName: targetShort }, cardBase)
+  for (const [badSeller, expectedStatus] of [
+    ['پنل دزدگیر برند آزمایش مدل AB7 S', 'IDENTITY_MISMATCH'],
+    ['پنل دزدگیر برند آزمایش مدل AB7-805S', 'IDENTITY_MISMATCH'],
+    ['پنل دزدگیر برند آزمایش مدل AB7Q Lite', 'IDENTITY_MISMATCH'],
+    ['پنل دزدگیر برند آزمایش مدل AB7Q بسته 2 عددی', 'IDENTITY_MISMATCH'],
+  ]) {
+    const insp = inspectSellerOffers(
+      { productName: targetShort },
+      parseTitle(targetShort),
+      cardBaseResult,
+      [{ shopName: 'فروشنده متضاد', price: 1000000, listingTitle: badSeller, inStock: true }],
+      { complete: true, truncated: false, cardSource: 'product_details' },
+    )
+    assert.equal(insp.sellerAssessments[0].status, expectedStatus, badSeller)
+  }
+  const wrongSeries = inspectSellerOffers(
+    { productName: targetShort },
+    parseTitle(targetShort),
+    cardBaseResult,
+    [{ shopName: 'فروشنده سری دیگر', price: 1000000, listingTitle: 'پنل دزدگیر برند آزمایش مدل AB7-900Q', inStock: true }],
+    { complete: true, truncated: false, cardSource: 'product_details' },
+  )
+  assert.notEqual(wrongSeries.sellerAssessments[0].status, 'MATCH_CONFIRMED')
+  assert.ok(wrongSeries.sellerAssessments[0].conflictingAttributes.length > 0)
+})
+
+test('discovery prioritizes unbranded peers over distinct-brand cards for unbranded codeless targets and avoids priority label on branded fallback', async () => {
+  const targetName = 'آداپتور 12 ولت 2 آمپر'
+  const branded = panel('branded', 'آداپتور 12 ولت 2 آمپر دلتا', 12, 300000)
+  const peer = panel('peer', 'آداپتور 12 ولت 2 آمپر', 1, 300000)
+
+  const calledBoth = []
+  const both = await resolveTorobSource(fixture([branded, peer], {
+    productName: targetName,
+    matchConfig: {},
+    budgets: { maxDetails: 2, maxSearchRequests: 4, searchContinuationRequests: 0 },
+    details: async ({ prk }) => { calledBoth.push(prk); return { data: prk === branded.prk ? branded : peer } },
+  }))
+  assert.equal(calledBoth[0], peer.prk, 'unbranded peer must be inspected before distinct-brand card')
+  assert.equal(both.prk, peer.prk, 'unbranded peer must be primary review candidate')
+  assert.equal(both.torob.identityStatus, 'REVIEW_REQUIRED')
+  assert.ok(both.torob.panelEvidence.every((p) => p.identityStatus === 'REVIEW_REQUIRED'))
+
+  const tightCalls = []
+  await resolveTorobSource(fixture([branded, peer], {
+    productName: targetName,
+    matchConfig: {},
+    budgets: { maxDetails: 1, maxSearchRequests: 4, searchContinuationRequests: 0 },
+    details: async ({ prk }) => { tightCalls.push(prk); return { data: prk === branded.prk ? branded : peer } },
+  }))
+  assert.deepEqual(tightCalls, [peer.prk])
+
+  // If only a branded card exists, keep fail-closed REVIEW_REQUIRED and do not recommend it as a priority review candidate.
+  const onlyBranded = await resolveTorobSource(fixture([branded], {
+    productName: targetName,
+    matchConfig: {},
+    budgets: { maxDetails: 2, maxSearchRequests: 4, searchContinuationRequests: 0 },
+  }))
+  assert.equal(onlyBranded.torob.identityStatus, 'REVIEW_REQUIRED')
+  assert.match(onlyBranded.torob.panelEvidence[0].selectionReason, /برند متمایز.*نامزد اولویت‌دار بازبینی/)
+})
+
+test('searchCacheKey normalizes Persian/Arabic/ZWNJ/digit variants and discovery avoids duplicate search and similar probes', async () => {
+  const { searchCacheKey } = load('src/lib/sources/torob-cache.ts')
+  const k1 = searchCacheKey({ query: 'دزدگیر سیم‌کارتی ۴ رله', limit: 30, page: 1, sort: 'popularity' })
+  const k2 = searchCacheKey({ query: 'دزدگير  سيم کارتی 4 رله', limit: 30, page: 1, sort: 'popularity' })
+  assert.equal(k1, k2)
+
+  // Normalized query reuse hits cache instead of repeating network calls.
+  const cache = new TorobDiscoveryCache()
+  cache.setSearch(k1, { data: { results: [row(panel('p-norm', productName, 2))] }, origin: 'torob_api' }, false, now.getTime())
+  const cached = cache.getSearch(k2, now.getTime() + 1000)
+  assert.ok(cached, 'normalized variant must hit the same search cache entry')
+
+  // Guarded details-exhausted coded product skips extra vocabulary expansion searches.
+  const seed = panel('seed-full', productName, 3, 600000)
+  seed.offers.forEach((o, idx) => { o.listingTitle = `${productName} وایرلس ویژه ${idx}` })
+  const seenQueries = []
+  const similarPrks = []
+  const res = await resolveTorobSource(fixture([seed], {
+    matchConfig: {},
+    budgets: { maxDetails: 1, maxSearchRequests: 3, searchContinuationRequests: 4 },
+    search: async (req) => {
+      seenQueries.push(req.query)
+      return { data: { results: [row(seed)] } }
+    },
+    similar: async (card) => {
+      similarPrks.push(card.prk)
+      return { data: { results: [] } }
+    },
+    details: async () => ({ data: seed }),
+  }))
+  assert.equal(new Set(similarPrks).size, similarPrks.length, 'same seed PRK must never be probed twice')
+  assert.equal(res.torob.coverage.candidatePrksInspected, 1)
+  assert.ok(seenQueries.every((q) => !q.includes('وایرلس')), 'must not spend continuation searches on vocab once maxDetails is exhausted')
+})

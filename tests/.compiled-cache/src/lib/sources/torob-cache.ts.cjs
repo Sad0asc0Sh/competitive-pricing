@@ -5,6 +5,7 @@ exports.isNativeFetchActive = isNativeFetchActive;
 exports.searchCacheKey = searchCacheKey;
 exports.detailsCacheKey = detailsCacheKey;
 exports.clearTorobDiscoveryCache = clearTorobDiscoveryCache;
+const text_1 = require("../pricing/match/text");
 const DEFAULT_CACHE_CONFIG = {
     searchTtlMs: 10 * 60_000,
     negativeSearchTtlMs: 2 * 60_000,
@@ -21,7 +22,7 @@ function isNativeFetchActive() {
 }
 function searchCacheKey(req) {
     return [
-        req.query.trim().toLowerCase(),
+        (0, text_1.normalizeText)(req.query),
         req.page ?? 1,
         req.sort ?? "popularity",
         req.category ?? "",

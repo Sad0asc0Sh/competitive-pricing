@@ -155,6 +155,12 @@ function evaluateTorobCandidate(target, candidate, _minSellerCount = 1) {
     };
 }
 const VERDICT_RANK = { approve: 2, review: 1, reject: 0 };
+function hasAnyBrand(parsed) {
+    return Boolean(parsed && (parsed.brands.length > 0 || parsed.impliedBrands.length > 0));
+}
+function isUnbrandedCodeless(parsed) {
+    return Boolean(parsed && !hasAnyBrand(parsed) && !parsed.codes.some((code) => !code.inCompat));
+}
 function areCompatibleConfirmedIdentities(a, b) {
     if (a.status !== "MATCH_CONFIRMED" || b.status !== "MATCH_CONFIRMED" || a.hasConflict || b.hasConflict ||
         !a.parsed || !b.parsed)
@@ -204,6 +210,7 @@ function selectBestTorobSearchMatch(target, candidates, minSellerCount = 1) {
     const rejectBelowPct = target.rejectBelowPct ?? 45;
     const approveAbovePct = target.approveAbovePct ?? 80;
     const reviewCap = Math.min(approveAbovePct - 1, Math.max(rejectBelowPct + 5, approveAbovePct - 6));
+    const unbrandedCodelessTarget = isUnbrandedCodeless((0, parse_1.parseMatchTargetTitle)(target.productName, { sku: target.sku, brand: target.brand }));
     let evaluated = candidates.map((c) => evaluateTorobCandidate(target, c, minSellerCount));
     // قاعدهٔ ابهام بین‌کارتی: اگر دو کارت با «هویت متفاوت» یا مشخصات اصلی متضاد هر دو تایید خودکار شدند، هیچ‌کدام خودکار نیست
     const approved = evaluated.filter((x) => x.verdict === "approve");
@@ -230,6 +237,16 @@ function selectBestTorobSearchMatch(target, candidates, minSellerCount = 1) {
         if (a.titleState !== b.titleState && (a.titleState === "present" || b.titleState === "present")) {
             return a.titleState === "present" ? -1 : 1;
         }
+        if (unbrandedCodelessTarget &&
+            a.verdict === "review" &&
+            b.verdict === "review" &&
+            a.titleState === "present" &&
+            b.titleState === "present") {
+            const ba = hasAnyBrand(a.parsed);
+            const bb = hasAnyBrand(b.parsed);
+            if (ba !== bb)
+                return ba ? 1 : -1;
+        }
         if (b.score !== a.score)
             return b.score - a.score;
         // مارکر نامفهومِ خانواده فقط در تساوی score و پیش از tie-break فروشنده‌شمار اثر دارد:
@@ -250,6 +267,12 @@ function selectBestTorobSearchMatch(target, candidates, minSellerCount = 1) {
         const sameId = allRanked.filter((x) => !x.rejected && x.identityKey === head.identityKey && x.verdict === head.verdict);
         if (sameId.length > 1) {
             sameId.sort((a, b) => {
+                if (unbrandedCodelessTarget && head.verdict === "review" && a.titleState === "present" && b.titleState === "present") {
+                    const ba = hasAnyBrand(a.parsed);
+                    const bb = hasAnyBrand(b.parsed);
+                    if (ba !== bb)
+                        return ba ? 1 : -1;
+                }
                 const av = Number(b.candidate.available !== false) - Number(a.candidate.available !== false);
                 if (av)
                     return av;
@@ -280,6 +303,7 @@ function selectBestTorobSearchMatch(target, candidates, minSellerCount = 1) {
         };
     }
     const best = nonRejected[0];
+    const brandedOnUnbranded = best.verdict === "review" && unbrandedCodelessTarget && hasAnyBrand(best.parsed);
     return {
         best,
         allRanked,
@@ -287,6 +311,8 @@ function selectBestTorobSearchMatch(target, candidates, minSellerCount = 1) {
         verdict: best.verdict,
         explanation: best.verdict === "approve"
             ? `تایید خودکار ورودی (${best.score}% ≥ ${approveAbovePct}% · noul=${best.noul.toFixed(2)}): کارت «${best.candidate.titleFa}» انتخاب شد و ${candidates.length - nonRejected.length} نتیجه نامرتبط رد گردید`
-            : `ورود مشروط به بخش ریویو (${best.score}% در بازه ${rejectBelowPct}%..${approveAbovePct}% · noul=${best.noul.toFixed(2)}): کارت «${best.candidate.titleFa}» انتخاب شد ولی نیازمند تایید بازبینی است${best.blockers?.length ? ` — ${best.blockers[0]}` : ""}`,
+            : brandedOnUnbranded
+                ? `ورود مشروط به بخش ریویو (${best.score}% در بازه ${rejectBelowPct}%..${approveAbovePct}% · noul=${best.noul.toFixed(2)}): کارت «${best.candidate.titleFa}» دارای برند متمایز برای کالای بی‌برند است و به‌عنوان نامزد اولویت‌دار بازبینی پیشنهاد نمی‌شود`
+                : `ورود مشروط به بخش ریویو (${best.score}% در بازه ${rejectBelowPct}%..${approveAbovePct}% · noul=${best.noul.toFixed(2)}): کارت «${best.candidate.titleFa}» انتخاب شد ولی نیازمند تایید بازبینی است${best.blockers?.length ? ` — ${best.blockers[0]}` : ""}`,
     };
 }

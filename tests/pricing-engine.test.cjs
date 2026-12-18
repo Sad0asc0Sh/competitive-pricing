@@ -1749,3 +1749,95 @@ test('ordinary cost and successful Market-Maker decisions retain their own strat
       step(r, 'guards').data.floorEnforced], [false, false, 'approve', score, false])
   }
 })
+
+test('stopped decisions (identity_unconfirmed and no_data) and own-only holds return null ranks instead of fake #1 while priced competitive runs keep exact ranks', () => {
+  const mkCfg = () => {
+    const cfg = structuredClone(DEFAULT_PROFILE_CONFIG)
+    cfg.filters.ownShopIds = ['own-1']
+    return cfg
+  }
+  const ownOffer = {
+    shopName: 'فروشگاه خودمان', shopId: 'own-1', price: 1200000, inStock: true, lastChangedAt: now,
+    torobIdentity: { prk: 'p-review', status: 'REVIEW_REQUIRED', identityScore: 99, reason: 'در انتظار تأیید پنل', sources: ['product_details'] },
+  }
+  const reviewPeer = {
+    shopName: 'رقیب در انتظار', shopId: 'r-1', price: 1180000, inStock: true, lastChangedAt: now,
+    torobIdentity: { prk: 'p-review', status: 'REVIEW_REQUIRED', identityScore: 74, reason: 'در انتظار تأیید هویت', sources: ['product_details'] },
+  }
+  const mismatchOffer = {
+    shopName: 'رقیب نامنطبق', shopId: 'r-2', price: 900000, inStock: true, lastChangedAt: now,
+    torobIdentity: { prk: 'p-review', status: 'IDENTITY_MISMATCH', identityScore: 20, reason: 'مدل متفاوت', sources: ['product_details'] },
+  }
+  const unconfirmed = runPricingPipeline({
+    source: 'torob',
+    prk: 'p-review',
+    offers: [ownOffer, reviewPeer, mismatchOffer],
+    totalSellerCount: 3,
+    fetchedAt: now,
+    ok: true,
+    torob: {
+      status: 'REVIEW_REQUIRED',
+      identityStatus: 'REVIEW_REQUIRED',
+      reason: 'هویت پنل تأیید نشد',
+      sellerRows: 3,
+      reportedSellers: 3,
+      offerIdentityEvaluated: true,
+      torobEvidence: [{ prk: 'p-review', status: 'ambiguous', noul: null, reason: 'نیاز به بازبینی', local: { score: 74, matchedModels: [], matchedSpecs: [], blockers: [] } }],
+    },
+  }, { productId: 1, productName: 'دزدگیر مدل AB7Q', costPrice: 900000, supplierQuotes: [], config: mkCfg(), now })
+
+  assert.equal(unconfirmed.strategy, 'identity_unconfirmed')
+  assert.equal(unconfirmed.finalPrice, null)
+  assert.equal(unconfirmed.position.projectedLocalRank, null)
+  assert.equal(unconfirmed.position.projectedNationalRank, null)
+  assert.equal(unconfirmed.offers.find((o) => o.shopId === 'own-1').radarStatus, 'own_shop')
+  assert.equal(unconfirmed.offers.find((o) => o.shopId === 'own-1').torobIdentity.identityScore, 99)
+  assert.equal(unconfirmed.offers.find((o) => o.shopId === 'r-1').radarStatus, 'identity_review')
+  assert.equal(unconfirmed.offers.find((o) => o.shopId === 'r-2').radarStatus, 'identity_mismatch')
+
+  const noData = runPricingPipeline({
+    source: 'torob',
+    offers: [],
+    totalSellerCount: 0,
+    fetchedAt: now,
+    ok: false,
+  }, { productId: 2, productName: 'کالای بدون داده', costPrice: 0, supplierQuotes: [], config: mkCfg(), now })
+  assert.equal(noData.strategy, 'no_data')
+  assert.equal(noData.finalPrice, null)
+  assert.equal(noData.position.projectedLocalRank, null)
+  assert.equal(noData.position.projectedNationalRank, null)
+
+  const ownOnly = runPricingPipeline({
+    source: 'torob',
+    prk: 'p-own',
+    productTitle: 'دوربین داهوا DH-IPC-HFW1230S-S5',
+    offers: [{ shopName: 'فروشگاه خودمان', shopId: 'own-1', price: 1500000, inStock: true, lastChangedAt: now }],
+    totalSellerCount: 1,
+    fetchedAt: now,
+    ok: true,
+  }, { productId: 3, productName: 'دوربین داهوا DH-IPC-HFW1230S-S5', costPrice: 1200000, currentFinalPrice: 1500000, supplierQuotes: [], config: mkCfg(), now })
+  assert.equal(ownOnly.strategy, 'hold_own_price')
+  assert.equal(ownOnly.position.projectedLocalRank, null)
+  assert.equal(ownOnly.position.projectedNationalRank, null)
+
+  // Positive control: a confirmed market with valid competitors still computes exact ranks (and separates included + market_excluded + own_shop).
+  const priced = runPricingPipeline({
+    source: 'torob',
+    prk: 'p-ok',
+    productTitle: 'دوربین داهوا DH-IPC-HFW1230S-S5',
+    offers: [
+      { shopName: 'فروشگاه خودمان', shopId: 'own-1', price: 1450000, inStock: true, lastChangedAt: now },
+      { shopName: 'رقیب مشهد', shopId: 'm-1', shopCity: 'مشهد', price: 1500000, inStock: true, lastChangedAt: now },
+      { shopName: 'رقیب تهران', shopId: 't-1', shopCity: 'تهران', price: 1510000, inStock: true, lastChangedAt: now },
+      { shopName: 'رقیب آگهی', shopId: 'ad-1', shopCity: 'تهران', price: 1400000, isAd: true, inStock: true, lastChangedAt: now },
+    ],
+    totalSellerCount: 4,
+    fetchedAt: now,
+    ok: true,
+  }, { productId: 4, productName: 'دوربین داهوا DH-IPC-HFW1230S-S5', costPrice: 1200000, supplierQuotes: [], config: mkCfg(), now })
+  assert.equal(priced.position.projectedLocalRank, 1)
+  assert.equal(priced.position.projectedNationalRank, 1)
+  assert.equal(priced.offers.find((o) => o.shopId === 'own-1').radarStatus, 'own_shop')
+  assert.equal(priced.offers.find((o) => o.shopId === 'm-1').radarStatus, 'included')
+  assert.equal(priced.offers.find((o) => o.shopId === 'ad-1').radarStatus, 'market_excluded')
+})

@@ -495,8 +495,13 @@ export function evaluateCompetitivePosition(
   const cheaperNationalCount = validNational.filter((o) => o.price < finalPrice).length;
   const cheaperLocalCount = validLocal.filter((o) => o.price < finalPrice).length;
 
-  const projectedNationalRank = validNational.length > 0 ? cheaperNationalCount + 1 : 1;
-  const projectedLocalRank = validLocal.length > 0 ? cheaperLocalCount + 1 : 1;
+  const hasRankBasis =
+    Number.isFinite(finalPrice) &&
+    finalPrice > 0 &&
+    competitionTier !== "identity_unconfirmed" &&
+    !(competitionTier === "no_data" && validNational.length === 0);
+  const projectedNationalRank = !hasRankBasis ? null : validNational.length > 0 ? cheaperNationalCount + 1 : 1;
+  const projectedLocalRank = !hasRankBasis ? null : validLocal.length > 0 ? cheaperLocalCount + 1 : 1;
 
   // رتبه‌ی شفاف با احتساب فروشنده‌های مشکوک/کهنه‌ای که از بازار قابل‌اتکا حذف شده‌اند.
   // رتبه‌ی رسمی (projectedNationalRank) فقط قابل‌اتکاها را می‌شمارد؛ این عدد کنارش گزارش می‌شود
