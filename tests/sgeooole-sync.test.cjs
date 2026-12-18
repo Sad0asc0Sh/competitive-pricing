@@ -131,3 +131,93 @@ test('S-SYNC 4: sgeooole connector push sends both X-API-Key and X-Pricing-Secre
     global.fetch = origFetch
   }
 })
+
+test('S-SYNC 5: matchExistingSyncTarget and bindMatchedSyncTarget prevent duplicate-SKU overwrites', () => {
+  const rowA = { id: 1, sku: '3486', storeExternalId: 'KY-1001', lastDecisionId: null, autoApply: false }
+  const rowUnbound = { id: 2, sku: 'SHARED', storeExternalId: null, lastDecisionId: null, autoApply: false }
+  const rowLegacyMongo = { id: 3, sku: 'OLD-1', storeExternalId: '656f1a2b3c4d5e6f7a8b9c0d', lastDecisionId: null, autoApply: false }
+
+  const byExternalId = new Map([
+    ['KY-1001', rowA],
+    ['656F1A2B3C4D5E6F7A8B9C0D', rowLegacyMongo],
+  ])
+  const bySkuLower = new Map([
+    ['3486', rowA],
+    ['shared', rowUnbound],
+    ['old-1', rowLegacyMongo],
+  ])
+  const matchedIds = new Set()
+
+  // Distinct product with same SKU as rowA (already bound to KY-1001) must NOT overwrite rowA
+  assert.equal(
+    syncMod.matchExistingSyncTarget({ sku: '3486', storeExternalId: 'KY-2002' }, 'id-2002', byExternalId, bySkuLower, matchedIds),
+    null,
+  )
+
+  // Original owner KY-1001 matches rowA once, then matchedIds blocks a second match in same batch
+  const matchA = syncMod.matchExistingSyncTarget({ sku: '3486', storeExternalId: 'KY-1001' }, 'id-1001', byExternalId, bySkuLower, matchedIds)
+  assert.equal(matchA, rowA)
+  syncMod.bindMatchedSyncTarget(matchA, { storeExternalId: 'KY-1001' }, 'id-1001', byExternalId, bySkuLower, matchedIds)
+  assert.equal(
+    syncMod.matchExistingSyncTarget({ sku: '3486', storeExternalId: 'KY-1001' }, 'id-1001', byExternalId, bySkuLower, matchedIds),
+    null,
+  )
+
+  // Legacy unbound row claimed by first product with SKU SHARED must NOT be stolen by second product with same SKU
+  const firstShared = syncMod.matchExistingSyncTarget({ sku: 'SHARED', storeExternalId: 'KY-3001' }, 'id-3001', byExternalId, bySkuLower, matchedIds)
+  assert.equal(firstShared, rowUnbound)
+  syncMod.bindMatchedSyncTarget(firstShared, { storeExternalId: 'KY-3001' }, 'id-3001', byExternalId, bySkuLower, matchedIds)
+  assert.equal(rowUnbound.storeExternalId, 'KY-3001')
+  assert.equal(
+    syncMod.matchExistingSyncTarget({ sku: 'SHARED', storeExternalId: 'KY-3002' }, 'id-3002', byExternalId, bySkuLower, matchedIds),
+    null,
+  )
+  // Even without matchedIds, in-place storeExternalId update blocks stealing
+  assert.equal(
+    syncMod.matchExistingSyncTarget({ sku: 'SHARED', storeExternalId: 'KY-3002' }, 'id-3002', byExternalId, bySkuLower),
+    null,
+  )
+
+  // Legacy row bound by Mongo _id matches via itemId and rebinds to productCode
+  const legacyMatch = syncMod.matchExistingSyncTarget(
+    { sku: 'OLD-1', storeExternalId: 'KY-4001' },
+    '656f1a2b3c4d5e6f7a8b9c0d',
+    byExternalId,
+    bySkuLower,
+    matchedIds,
+  )
+  assert.equal(legacyMatch, rowLegacyMongo)
+  syncMod.bindMatchedSyncTarget(legacyMatch, { storeExternalId: 'KY-4001' }, '656f1a2b3c4d5e6f7a8b9c0d', byExternalId, bySkuLower, matchedIds)
+  assert.equal(byExternalId.get('KY-4001'), rowLegacyMongo)
+})
+
+test('S-SYNC 6: makeSuffixedSku, SKU clamping, and PostgreSQL int4 price clamping protect inserts', () => {
+  const longSku = 'X'.repeat(120)
+  const suffixed = syncMod.makeSuffixedSku(longSku, 12)
+  assert.equal(suffixed.length, 100)
+  assert.equal(suffixed.endsWith('-12'), true)
+
+  const mappedSimple = syncMod.mapExportedProductToRecord({
+    id: '656f1a2b3c4d5e6f7a8b9c11',
+    productCode: 'KY-5001',
+    sku: longSku,
+    name: 'تست طول SKU و قیمت',
+    productType: 'simple',
+    pricing: { basePrice: 9_999_999_999, effectivePrice: 8_888_888_888, discountPercent: Number.POSITIVE_INFINITY },
+  })
+  assert.equal(mappedSimple.sku.length, 100)
+  assert.equal(mappedSimple.basePrice, 2_147_483_647)
+  assert.equal(mappedSimple.finalPrice, 2_147_483_647)
+  assert.equal(mappedSimple.discountPct, 0)
+
+  const mappedVar = syncMod.mapExportedProductToRecord({
+    id: '656f1a2b3c4d5e6f7a8b9c12',
+    productCode: 'KY-5002',
+    name: 'محصول متغیر تست سقف قیمت',
+    productType: 'variable',
+    variants: [{ id: 'v1', price: 5_000_000_000, effectivePrice: 4_000_000_000, discountPercent: 20, stock: 2 }],
+  })
+  assert.equal(mappedVar.basePrice, 2_147_483_647)
+  assert.equal(mappedVar.finalPrice, 2_147_483_647)
+  assert.equal(mappedVar.discountPct, 20)
+})

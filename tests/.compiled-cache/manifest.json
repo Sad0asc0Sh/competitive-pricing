@@ -56,7 +56,7 @@
     "src/components/review-client.tsx": "df898052a61c1f032ccf794e010730d6425122113e104913a528e3fc7fa18fa3",
     "src/components/runs-client.tsx": "d646f41a0a2c0c5812bda0b88cee871338d9893235113e2a0e50daab568a8197",
     "src/components/settings-client.tsx": "9585af02a7ecd32cf6349288fd72cecb88aa66f3212aecab74801826f86534dd",
-    "src/components/settings-panels.tsx": "f1e1357937fe0077a383e58eb1bc3f75566e615691062e7b93fb92a8e114df9b",
+    "src/components/settings-panels.tsx": "66de6195371c8b2d1470f77b72b0ed0e96326a128395d377ffa67ac248580aff",
     "src/components/torob-evidence.tsx": "e52a15149cfde45d4263423a754e8c3baa61bb79da73d2c2051e7c3c2c2bf872",
     "src/components/ui.tsx": "dbf96d10c79f10ecdfcb89a39c432056cf3c076f75686dfb7be5df552c61828d",
     "src/db/index.ts": "3d8674845903d6b1cd91fa393313a6676d045dfc67b7c50eb47efc715f9640d5",
@@ -119,7 +119,7 @@
     "src/lib/sources/types.ts": "3f93b1bbe899587f46e4071eb82291de08c17e9bd454d4cb8b739bd9f9eec9a0",
     "src/lib/store/connectors.ts": "93b224706ea1e902995e7bb5a722aed87205bd1bd5a533440eeb7f62d401e5cd",
     "src/lib/store/sgeooole-ack.ts": "ed315b2726d0bffc6b1db575d07419026d285df1a2f1b7c8393ce76de9824e08",
-    "src/lib/store/sgeooole-sync.ts": "c361c49756588684c3e0ee985785470d31c156f57d361cf0db67820454878fee",
+    "src/lib/store/sgeooole-sync.ts": "abc483dee13ddf5bf0c7ec3430804e0e832c6cc9328edacd3f26b86aa2822ce0",
     "src/lib/torob-relay/config.ts": "5b2fe9679f58931d683012501656626268f6c0ecdcbc10e0598aa7b4538f9b1a",
     "src/lib/torob-relay/crypto.ts": "8398bea55b995fdb71d19c310f2b7caceb1f326d14f18a1ba9a1fea286c7a0cd",
     "src/proxy.ts": "3f319d5f0c373214d39573979fe7827616d5c045fcf45c3db3568753f890889b"

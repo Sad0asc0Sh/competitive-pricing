@@ -1526,8 +1526,9 @@ export function ConnectorEditor({ items }: { items: StoreConnector[] }) {
   const [pending, start] = useTransition();
   const [drafts, setDrafts] = useState(items.map((c) => ({ ...c })));
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
+  const [includeInactiveSync, setIncludeInactiveSync] = useState(false);
   const [connectorFeedback, setConnectorFeedback] = useState<
-    Record<number, { ok: boolean; text: string }>
+    Record<number, { ok: boolean; text: string; errors?: string[] }>
   >({});
 
   const updateLocalRow = (updated: StoreConnector) => {
@@ -1567,12 +1568,18 @@ export function ConnectorEditor({ items }: { items: StoreConnector[] }) {
             connectorId: c.id,
             baseUrl: c.config.baseUrl,
             apiKey: c.config.apiKey,
+            onlyActive: !includeInactiveSync,
           }),
         });
-        const syncJson = (await syncRes.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
+        const syncJson = (await syncRes.json().catch(() => null)) as {
+          ok?: boolean;
+          message?: string;
+          errors?: string[];
+        } | null;
         const ok = Boolean(syncRes.ok && syncJson?.ok);
         const text = syncJson?.message ?? (ok ? "محصولات با موفقیت فراخوانی شدند" : "خطا در فراخوانی محصولات");
-        setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text } }));
+        const syncErrors = Array.isArray(syncJson?.errors) ? syncJson.errors.slice(0, 5) : undefined;
+        setConnectorFeedback((f) => ({ ...f, [c.id]: { ok, text, errors: syncErrors } }));
         if (ok) toast.success(text);
         else toast.error(text);
       } else if (c.type === "sgeooole" && (opts?.testAfter || String(c.config.apiKey || "").startsWith("ekg_live_"))) {
@@ -1667,6 +1674,18 @@ export function ConnectorEditor({ items }: { items: StoreConnector[] }) {
                 })}
               </div>
 
+              {c.type === "sgeooole" && (
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    checked={includeInactiveSync}
+                    onChange={(e) => setIncludeInactiveSync(e.target.checked)}
+                  />
+                  <span>دریافت محصولات غیرفعال فروشگاه هم انجام شود (به‌جای فقط محصولات فعال)</span>
+                </label>
+              )}
+
               {fb && (
                 <div
                   className={`rounded-xl border px-3 py-2 text-xs leading-5 ${
@@ -1675,8 +1694,17 @@ export function ConnectorEditor({ items }: { items: StoreConnector[] }) {
                       : "border-rose-200 bg-rose-50 text-rose-800"
                   }`}
                 >
-                  {fb.ok ? "✅ " : "❌ "}
-                  {fb.text}
+                  <div>
+                    {fb.ok ? "✅ " : "❌ "}
+                    {fb.text}
+                  </div>
+                  {fb.errors && fb.errors.length > 0 && (
+                    <ul className="mt-1.5 list-disc space-y-0.5 pr-4 text-[11px] break-all text-rose-700" dir="ltr">
+                      {fb.errors.map((errLine, idx) => (
+                        <li key={idx}>{errLine}</li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
 

@@ -1,10 +1,13 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.makeSuffixedSku = makeSuffixedSku;
 exports.isMaskedSecretValue = isMaskedSecretValue;
 exports.normalizeStoreBaseUrl = normalizeStoreBaseUrl;
 exports.deriveExportedImportPricing = deriveExportedImportPricing;
 exports.mapExportedProductToRecord = mapExportedProductToRecord;
 exports.resolveSgeoooleConfig = resolveSgeoooleConfig;
+exports.matchExistingSyncTarget = matchExistingSyncTarget;
+exports.bindMatchedSyncTarget = bindMatchedSyncTarget;
 exports.testSgeoooleConnection = testSgeoooleConnection;
 exports.syncProductsFromSgeooole = syncProductsFromSgeooole;
 const index_ts_1 = require("../../db/index.ts");
@@ -12,6 +15,27 @@ const schema_1 = require("../../db/schema");
 const drizzle_orm_1 = require("drizzle-orm");
 const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+const MAX_SKU_LENGTH = 100;
+const PG_INT4_MAX = 2_147_483_647;
+function safePgPrice(value) {
+    const n = Math.round(Number(value) || 0);
+    if (!Number.isFinite(n) || n <= 0)
+        return 0;
+    return Math.min(PG_INT4_MAX, n);
+}
+function safeDiscountPct(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0)
+        return 0;
+    return n;
+}
+function makeSuffixedSku(base, counter) {
+    const clean = String(base || "PRODUCT").trim();
+    if (counter <= 0)
+        return clean.slice(0, MAX_SKU_LENGTH);
+    const suffix = `-${counter}`;
+    return `${clean.slice(0, Math.max(1, MAX_SKU_LENGTH - suffix.length))}${suffix}`;
+}
 function isMaskedSecretValue(value) {
     const s = String(value ?? "").trim();
     return !s || s === "••••••" || s === "••••••••" || /^[•*]+$/.test(s);
@@ -29,9 +53,9 @@ function deriveExportedImportPricing(item) {
     if (isVariable && Array.isArray(item.variants) && item.variants.length > 0) {
         const priced = item.variants
             .map((v) => ({
-            price: Math.max(0, Math.round(Number(v?.price) || 0)),
-            effectivePrice: Math.max(0, Math.round(Number(v?.effectivePrice ?? v?.price) || 0)),
-            discountPercent: Math.max(0, Number(v?.discountPercent) || 0),
+            price: safePgPrice(v?.price),
+            effectivePrice: safePgPrice(v?.effectivePrice ?? v?.price),
+            discountPercent: safeDiscountPct(v?.discountPercent),
             stock: Number(v?.stock) || 0,
         }))
             .filter((v) => v.price > 0 || v.effectivePrice > 0);
@@ -47,9 +71,9 @@ function deriveExportedImportPricing(item) {
             };
         }
     }
-    const basePrice = Math.max(0, Math.round(Number(item?.pricing?.basePrice) || 0));
-    const finalPrice = Math.max(0, Math.round(Number(item?.pricing?.effectivePrice ?? basePrice) || 0));
-    const discountPct = Math.max(0, Number(item?.pricing?.discountPercent) || 0);
+    const basePrice = safePgPrice(item?.pricing?.basePrice);
+    const finalPrice = safePgPrice(item?.pricing?.effectivePrice ?? basePrice);
+    const discountPct = safeDiscountPct(item?.pricing?.discountPercent);
     return { basePrice, finalPrice, discountPct, isVariable };
 }
 function mapExportedProductToRecord(item) {
@@ -59,6 +83,7 @@ function mapExportedProductToRecord(item) {
     if (OBJECT_ID_RE.test(baseSku)) {
         baseSku = `KY-${baseSku.slice(-6).toUpperCase()}`;
     }
+    baseSku = baseSku.slice(0, MAX_SKU_LENGTH);
     const rawName = item.name ? String(item.name).trim() : `محصول ${baseSku}`;
     const brandName = item.brand?.name ? String(item.brand.name).trim() : "";
     const name = brandName && !rawName.toLowerCase().includes(brandName.toLowerCase())
@@ -140,6 +165,45 @@ async function fetchJsonWithTimeout(url, headers, timeoutMs = DEFAULT_SYNC_TIMEO
         clearTimeout(timer);
     }
 }
+/**
+ * Resolve an existing PostgreSQL product row safely without letting a duplicate
+ * store SKU overwrite a different product that already owns another storeExternalId
+ * or was already matched earlier in the same sync batch.
+ */
+function matchExistingSyncTarget(mapped, itemId, byExternalId, bySkuLower, matchedIds) {
+    const extKey = mapped.storeExternalId.trim().toUpperCase();
+    const idKey = itemId ? String(itemId).trim().toUpperCase() : "";
+    const byExt = byExternalId.get(extKey) ?? (idKey ? byExternalId.get(idKey) : undefined);
+    if (byExt) {
+        if (matchedIds?.has(byExt.id))
+            return null;
+        return byExt;
+    }
+    const bySku = bySkuLower.get(mapped.sku.toLowerCase());
+    if (!bySku)
+        return null;
+    if (matchedIds?.has(bySku.id))
+        return null;
+    const existingExt = bySku.storeExternalId ? String(bySku.storeExternalId).trim().toUpperCase() : "";
+    if (!existingExt || existingExt === extKey || (idKey && existingExt === idKey)) {
+        return bySku;
+    }
+    return null;
+}
+/**
+ * Register a matched or inserted target back into all lookup maps in-place
+ * so a second product with the same SKU in the same sync batch cannot steal it.
+ */
+function bindMatchedSyncTarget(target, mapped, itemId, byExternalId, bySkuLower, matchedIds) {
+    const extKey = mapped.storeExternalId.trim().toUpperCase();
+    const idKey = itemId ? String(itemId).trim().toUpperCase() : "";
+    target.storeExternalId = mapped.storeExternalId;
+    matchedIds.add(target.id);
+    byExternalId.set(extKey, target);
+    if (idKey)
+        byExternalId.set(idKey, target);
+    bySkuLower.set(target.sku.toLowerCase(), target);
+}
 async function testSgeoooleConnection(override) {
     const cfg = await resolveSgeoooleConfig(override);
     if (!cfg.baseUrl) {
@@ -174,14 +238,23 @@ async function testSgeoooleConnection(override) {
         const keyInfo = (json.key ?? {});
         const scopes = Array.isArray(keyInfo.scopes) ? keyInfo.scopes : [];
         let totalStoreProducts;
+        let catalogCounts;
         if (scopes.includes("products:read")) {
             const probe = await fetchJsonWithTimeout(`${cfg.baseUrl}/api/v1/integration/products?page=1&limit=1&isActive=true`, headers);
             if (probe.res.ok && probe.json?.meta && typeof probe.json.meta === "object") {
                 const meta = probe.json.meta;
                 if (typeof meta.total === "number")
                     totalStoreProducts = meta.total;
+                if (meta.catalogCounts && typeof meta.catalogCounts.total === "number") {
+                    catalogCounts = meta.catalogCounts;
+                }
             }
         }
+        const countNote = catalogCounts
+            ? ` (${catalogCounts.active.toLocaleString("fa-IR")} فعال و ${catalogCounts.inactive.toLocaleString("fa-IR")} غیرفعال از کل ${catalogCounts.total.toLocaleString("fa-IR")} محصول فروشگاه)`
+            : totalStoreProducts != null
+                ? ` (${totalStoreProducts.toLocaleString("fa-IR")} محصول فعال آماده فراخوانی)`
+                : "";
         return {
             ok: true,
             code: "CONNECTED",
@@ -190,8 +263,9 @@ async function testSgeoooleConnection(override) {
             keyPrefix: keyInfo.keyPrefix,
             scopes,
             totalStoreProducts,
+            catalogCounts,
             message: scopes.includes("products:read")
-                ? `اتصال به فروشگاه برقرار شد${totalStoreProducts != null ? ` (${totalStoreProducts.toLocaleString("fa-IR")} محصول فعال آماده فراخوانی)` : ""}.`
+                ? `اتصال به فروشگاه برقرار شد${countNote}.`
                 : "اتصال برقرار شد، اما این کلید دسترسی products:read برای فراخوانی محصولات را ندارد.",
         };
     }
@@ -215,7 +289,7 @@ async function syncProductsFromSgeooole(opts) {
                 .where((0, drizzle_orm_1.eq)(schema_1.storeConnectors.id, cfg.connectorId))
                 .catch(() => { });
         }
-        return { ok: false, code, message, fetched: 0, created: 0, updated: 0, variableCount: 0, skipped: 0 };
+        return { ok: false, code, message, fetched: 0, created: 0, updated: 0, variableCount: 0, skipped: 0, failed: 0 };
     };
     if (!cfg.baseUrl)
         return fail("MISSING_BASE_URL", "آدرس سرور فروشگاه (baseUrl) تنظیم نشده است.");
@@ -226,12 +300,13 @@ async function syncProductsFromSgeooole(opts) {
         Authorization: `Bearer ${cfg.apiKey}`,
     };
     const allItems = [];
+    let catalogCounts;
     let page = 1;
     let hasNext = true;
     const maxPages = 500;
     try {
         while (hasNext && page <= maxPages) {
-            const url = `${cfg.baseUrl}/api/v1/integration/products?page=${page}&limit=200&isActive=${onlyActive ? "true" : "all"}`;
+            const url = `${cfg.baseUrl}/api/v1/integration/products?page=${page}&limit=200&sort=id_asc&isActive=${onlyActive ? "true" : "all"}`;
             const { res, json } = await fetchJsonWithTimeout(url, headers);
             if (!res.ok || !json?.success) {
                 const errMsg = String(json?.message ?? json?.error ?? `HTTP ${res.status}`);
@@ -240,6 +315,9 @@ async function syncProductsFromSgeooole(opts) {
             const batch = Array.isArray(json.data) ? json.data : [];
             allItems.push(...batch);
             const meta = (json.meta ?? {});
+            if (!catalogCounts && meta.catalogCounts && typeof meta.catalogCounts.total === "number") {
+                catalogCounts = meta.catalogCounts;
+            }
             hasNext = Boolean(meta.hasNext) && batch.length > 0;
             page += 1;
         }
@@ -259,6 +337,7 @@ async function syncProductsFromSgeooole(opts) {
     const byExternalId = new Map();
     const bySkuLower = new Map();
     const usedSkusLower = new Set();
+    const matchedIds = new Set();
     for (const row of existingRows) {
         usedSkusLower.add(row.sku.toLowerCase());
         if (row.storeExternalId) {
@@ -270,6 +349,8 @@ async function syncProductsFromSgeooole(opts) {
     let updated = 0;
     let variableCount = 0;
     let skipped = 0;
+    let failed = 0;
+    const errors = [];
     for (const item of allItems) {
         if (!item || !item.id) {
             skipped += 1;
@@ -278,98 +359,110 @@ async function syncProductsFromSgeooole(opts) {
         const mapped = mapExportedProductToRecord(item);
         if (mapped.isVariable)
             variableCount += 1;
-        const extKey = mapped.storeExternalId.trim().toUpperCase();
-        const existing = byExternalId.get(extKey) ??
-            (item.id ? byExternalId.get(String(item.id).trim().toUpperCase()) : undefined) ??
-            bySkuLower.get(mapped.sku.toLowerCase());
-        if (existing) {
-            const patch = {
-                name: mapped.name,
-                category: mapped.category,
-                storeExternalId: mapped.storeExternalId,
-                updatedAt: new Date(),
-            };
-            if (existing.lastDecisionId == null) {
-                patch.currentBasePrice = mapped.basePrice;
-                patch.currentFinalPrice = mapped.finalPrice;
-                patch.currentDiscountPct = mapped.discountPct;
+        try {
+            const existing = matchExistingSyncTarget(mapped, item.id, byExternalId, bySkuLower, matchedIds);
+            if (existing) {
+                const patch = {
+                    name: mapped.name,
+                    category: mapped.category,
+                    storeExternalId: mapped.storeExternalId,
+                    updatedAt: new Date(),
+                };
+                if (existing.lastDecisionId == null) {
+                    patch.currentBasePrice = mapped.basePrice;
+                    patch.currentFinalPrice = mapped.finalPrice;
+                    patch.currentDiscountPct = mapped.discountPct;
+                }
+                if (mapped.isVariable && existing.autoApply) {
+                    patch.autoApply = false;
+                }
+                await index_ts_1.db.update(schema_1.products).set(patch).where((0, drizzle_orm_1.eq)(schema_1.products.id, existing.id));
+                bindMatchedSyncTarget(existing, mapped, item.id, byExternalId, bySkuLower, matchedIds);
+                updated += 1;
             }
-            if (mapped.isVariable && existing.autoApply) {
-                patch.autoApply = false;
+            else {
+                let counter = 0;
+                let uniqueSku = makeSuffixedSku(mapped.sku, counter);
+                while (usedSkusLower.has(uniqueSku.toLowerCase())) {
+                    counter += 1;
+                    uniqueSku = makeSuffixedSku(mapped.sku, counter);
+                }
+                usedSkusLower.add(uniqueSku.toLowerCase());
+                const [inserted] = await index_ts_1.db
+                    .insert(schema_1.products)
+                    .values({
+                    sku: uniqueSku,
+                    name: mapped.name,
+                    category: mapped.category,
+                    storeExternalId: mapped.storeExternalId,
+                    sourceType: "torob",
+                    costPrice: 0,
+                    supplierQuotes: [],
+                    preferredCampaignType: "auto",
+                    showInFeatured: false,
+                    autoApply: false,
+                    status: "active",
+                    currentBasePrice: mapped.basePrice,
+                    currentFinalPrice: mapped.finalPrice,
+                    currentDiscountPct: mapped.discountPct,
+                })
+                    .returning({ id: schema_1.products.id, sku: schema_1.products.sku, storeExternalId: schema_1.products.storeExternalId });
+                if (inserted) {
+                    const entry = {
+                        id: inserted.id,
+                        sku: inserted.sku,
+                        storeExternalId: inserted.storeExternalId,
+                        lastDecisionId: null,
+                        autoApply: false,
+                    };
+                    bindMatchedSyncTarget(entry, mapped, item.id, byExternalId, bySkuLower, matchedIds);
+                }
+                created += 1;
             }
-            await index_ts_1.db.update(schema_1.products).set(patch).where((0, drizzle_orm_1.eq)(schema_1.products.id, existing.id));
-            updated += 1;
         }
-        else {
-            let uniqueSku = mapped.sku;
-            let counter = 1;
-            while (usedSkusLower.has(uniqueSku.toLowerCase())) {
-                uniqueSku = `${mapped.sku}-${counter++}`;
+        catch (err) {
+            failed += 1;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (errors.length < 20) {
+                errors.push(`${mapped.storeExternalId} (${mapped.sku}): ${errMsg}`);
             }
-            usedSkusLower.add(uniqueSku.toLowerCase());
-            const [inserted] = await index_ts_1.db
-                .insert(schema_1.products)
-                .values({
-                sku: uniqueSku,
-                name: mapped.name,
-                category: mapped.category,
-                storeExternalId: mapped.storeExternalId,
-                sourceType: "torob",
-                costPrice: 0,
-                supplierQuotes: [],
-                preferredCampaignType: "auto",
-                showInFeatured: false,
-                autoApply: false,
-                status: "active",
-                currentBasePrice: mapped.basePrice,
-                currentFinalPrice: mapped.finalPrice,
-                currentDiscountPct: mapped.discountPct,
-            })
-                .returning({ id: schema_1.products.id, sku: schema_1.products.sku, storeExternalId: schema_1.products.storeExternalId });
-            if (inserted) {
-                byExternalId.set(extKey, {
-                    id: inserted.id,
-                    sku: inserted.sku,
-                    storeExternalId: inserted.storeExternalId,
-                    lastDecisionId: null,
-                    autoApply: false,
-                });
-                bySkuLower.set(inserted.sku.toLowerCase(), {
-                    id: inserted.id,
-                    sku: inserted.sku,
-                    storeExternalId: inserted.storeExternalId,
-                    lastDecisionId: null,
-                    autoApply: false,
-                });
-            }
-            created += 1;
         }
     }
     if (cfg.connectorId) {
         await index_ts_1.db
             .update(schema_1.storeConnectors)
-            .set({ lastError: null })
+            .set({ lastError: failed > 0 ? errors[0] ?? `${failed} محصول ثبت نشد` : null })
             .where((0, drizzle_orm_1.eq)(schema_1.storeConnectors.id, cfg.connectorId))
             .catch(() => { });
     }
-    const message = `همگام‌سازی کامل شد: ${allItems.length.toLocaleString("fa-IR")} محصول از فروشگاه دریافت شد (${created.toLocaleString("fa-IR")} جدید، ${updated.toLocaleString("fa-IR")} بروزرسانی${variableCount > 0 ? `، ${variableCount.toLocaleString("fa-IR")} محصول متغیر` : ""}).`;
+    const finalRows = await index_ts_1.db.select({ id: schema_1.products.id }).from(schema_1.products).catch(() => null);
+    const totalInEngine = finalRows ? finalRows.length : existingRows.length + created;
+    const inactiveNote = onlyActive && catalogCounts && catalogCounts.inactive > 0
+        ? ` (${catalogCounts.inactive.toLocaleString("fa-IR")} محصول غیرفعال فروشگاه مستثنی شد؛ کل فروشگاه: ${catalogCounts.total.toLocaleString("fa-IR")})`
+        : "";
+    const failNote = failed > 0 ? ` — ${failed.toLocaleString("fa-IR")} خطا` : "";
+    const message = `همگام‌سازی کامل شد: ${allItems.length.toLocaleString("fa-IR")} محصول دریافت شد (${created.toLocaleString("fa-IR")} جدید، ${updated.toLocaleString("fa-IR")} بروزرسانی${variableCount > 0 ? `، ${variableCount.toLocaleString("fa-IR")} متغیر` : ""}${failNote}) — مجموع کارت‌های موتور: ${totalInEngine.toLocaleString("fa-IR")}${inactiveNote}.`;
     await index_ts_1.db
         .insert(schema_1.activityLogs)
         .values({
-        level: "info",
+        level: failed > 0 ? "warn" : "info",
         scope: "store_sync",
         message,
-        meta: { fetched: allItems.length, created, updated, variableCount, skipped },
+        meta: { fetched: allItems.length, created, updated, variableCount, skipped, failed, errors, totalInEngine, catalogCounts },
     })
         .catch(() => { });
     return {
-        ok: true,
-        code: "SYNC_OK",
+        ok: failed === 0 || created + updated > 0,
+        code: failed > 0 ? "SYNC_PARTIAL" : "SYNC_OK",
         message,
         fetched: allItems.length,
         created,
         updated,
         variableCount,
         skipped,
+        failed,
+        ...(errors.length > 0 ? { errors } : {}),
+        totalInEngine,
+        catalogCounts,
     };
 }
