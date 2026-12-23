@@ -1902,7 +1902,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         if (similarOnly && !candidates.get(prk)?.similarSeedPrk) return [];
         return rank?.eligibility.eligible ? [{ result, ...rank }] : [];
       })
-      .sort((a, b) => b.priority - a.priority);
+      .sort((a, b) => byIdentityAndCapacity(a.result.candidate, b.result.candidate));
 
     const picked = new Set<string>();
     const shortlist: TorobCandidateCard[] = [];
@@ -1933,17 +1933,15 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     for (const { hint, sellers } of pending) {
       const { prk } = hint;
       if (shortlist.length === remaining - 1 && sellers === 1 && !protectedLink(hint)) {
-        const consolidated = scored.filter((item) => item.strongIdentity && item.marketPriority &&
-          item.sellers >= 4 && !confirmedPrks.has(item.result.candidate.prk))
-          .sort((a, b) => b.sellers - a.sellers)[0];
+        const consolidated = scored.find((item) => item.strongIdentity && item.marketPriority &&
+          item.sellers >= 4 && !confirmedPrks.has(item.result.candidate.prk));
         if (consolidated) addCard(consolidated.result.candidate, false);
       }
       addCard({ prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null }, false);
     }
-    const reserved = shortlist.splice(0);
     const preferenceSlotCap = Math.max(1, Math.ceil(detailCap / 2));
     const knownAlreadyInspected = [...inspectedPrks].filter((prk) => knownPrkSet.has(prk)).length;
-    const confirmedAlreadyInspected = inspected.filter((i) => i.result.status === "MATCH_CONFIRMED").length;
+    const freshAlreadyInspected = inspectedPrks.size - knownAlreadyInspected;
     // Rank credible hints alongside fresh cards, including hints absent from today's search.
     const preferred = new Map<string, TorobCandidateCard>();
     for (const prk of knownPrkSet) {
@@ -1962,37 +1960,51 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       if (inspectionRanks.get(prk)?.preferKnown) preferred.set(prk, known);
     }
     for (const item of scored) {
-      if (item.result.status === "MATCH_CONFIRMED" || item.marketPriority) {
+      if (!picked.has(item.result.candidate.prk) && (item.result.status === "MATCH_CONFIRMED" || item.marketPriority)) {
         preferred.set(item.result.candidate.prk, item.result.candidate);
       }
     }
-    // Build the tie order first. Known hints absent from search have no overflow pass.
-    let knownSlots = preferenceSlotCap - knownAlreadyInspected;
-    let freshSlots = preferenceSlotCap - confirmedAlreadyInspected;
-    const rankedPreferred = [...preferred.values()].sort((a, b) =>
-      inspectionRanks.get(b.prk)!.priority - inspectionRanks.get(a.prk)!.priority);
+    // 2. Reserve space before admitting preferred cards. A hint absent from search
+    // has no overflow pass, whereas live cards can still enter through passes 4–6.
+    const rankedPreferred = [...preferred.values()].sort(byIdentityAndCapacity);
+    const probes = scored.filter(({ probe, priority, result }) =>
+      probe && priority >= 115 && !picked.has(result.candidate.prk) && !preferred.has(result.candidate.prk));
+    const open = Math.max(0, remaining - shortlist.length);
+    const probeSlots = Math.min(2, probes.length, Math.max(0, open - Number(preferred.size > 0)));
+    const preferredLimit = remaining - probeSlots;
+    const knownPending = shortlist.filter(({ prk }) => knownPrkSet.has(prk)).length;
+    let knownSlots = preferenceSlotCap - knownAlreadyInspected - knownPending;
+    let freshSlots = preferenceSlotCap - freshAlreadyInspected - (shortlist.length - knownPending);
+    let reservedHints = Math.min(Math.max(0, knownSlots), rankedPreferred.filter(card => !candidates.has(card.prk)).length);
     for (const card of rankedPreferred) {
-      if (inspectionRanks.get(card.prk)!.sellers >= 2) {
-        addCard(card, false);
-      } else if (knownPrkSet.has(card.prk)) {
-        if (knownSlots > 0 && addCard(card, false)) knownSlots--;
-      } else if (freshSlots > 0 && addCard(card, false)) freshSlots--;
+      if (shortlist.length >= preferredLimit) break;
+      const live = candidates.has(card.prk);
+      if (live && preferredLimit - shortlist.length <= reservedHints) continue;
+      if (knownPrkSet.has(card.prk)) {
+        if (knownSlots <= (live ? reservedHints : 0)) continue;
+        if (addCard(card, false)) {
+          knownSlots--;
+          if (!live) reservedHints--;
+        }
+      } else if (freshSlots > 0 || inspectionRanks.get(card.prk)!.sellers >= 2) {
+        // Consolidated panels can use spare capacity but never a reserved hint or probe.
+        if (addCard(card, false)) freshSlots--;
+      }
     }
     // 3. Reserve up to 2 probe slots for high-relevance quantity-label / seller-evidence probes.
-    let probeCount = 0;
-    for (const item of scored) {
-      if (probeCount >= 2) break;
-      if (item.probe && item.priority >= 115 && addCard(item.result.candidate, true)) probeCount++;
-    }
+    for (const item of probes.slice(0, probeSlots)) addCard(item.result.candidate, false);
+    // Capacity order no longer implies that the first unpicked card has the highest score.
+    const bestRemainingPriority = () => scored.reduce((best, item) =>
+      item.highAlignment && !picked.has(item.result.candidate.prk) ? Math.max(best, item.priority) : best, 0);
     // 4a. Top-tier high-alignment candidates within 22 pts of best remaining so far-weaker stream outliers don't jump ahead.
-    const topUnpickedHigh = scored.find((item) => !picked.has(item.result.candidate.prk) && item.highAlignment)?.priority ?? 0;
+    const topUnpickedHigh = bestRemainingPriority();
     for (const item of scored) {
       if (item.highAlignment && item.priority >= topUnpickedHigh - 22) {
         addCard(item.result.candidate, true);
       }
     }
     // 4b. Query-diversity pass: ensure strong remaining candidates across uncovered search/page/sort streams get represented.
-    const topDiverseBase = scored.find((item) => !picked.has(item.result.candidate.prk) && item.highAlignment)?.priority ?? 0;
+    const topDiverseBase = bestRemainingPriority();
     for (const item of scored) {
       if (!item.highAlignment || item.priority < topDiverseBase - 35) continue;
       const streams = candidates.get(item.result.candidate.prk)?.searchKeys;
@@ -2009,13 +2021,11 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || s.preferKnown || s.marketPriority)
         .map((s) => s.result.candidate.prk),
     );
-    // Sort the eligible pool before truncation, keeping the diversity order for exact ties.
-    shortlist.sort(byIdentityAndCapacity);
     for (const card of shortlist) {
-      if (inspectionRanks.get(card.prk)!.sellers >= 2) highPriorityPrks.add(card.prk);
+      if ((inspectionRanks.get(card.prk)?.sellers ?? 0) >= 2) highPriorityPrks.add(card.prk);
     }
     return {
-      cards: reserved.concat(shortlist).slice(0, remaining),
+      cards: shortlist.slice(0, remaining),
       hasHighPriorityLeft: (doneSet: Set<string>) => [...highPriorityPrks].some((prk) => !doneSet.has(prk)),
     };
   };
