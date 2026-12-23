@@ -671,7 +671,7 @@ function scoreInspectionPriority(
     ? { ...assessed, eligible: false, probe: false, hardContradictions: [veto], reason: veto }
     : assessed;
   if (!eligibility.eligible) {
-    return { priority: -100, sellers: 0, probe: false, highAlignment: false, eligibility, preferKnown: false, marketPriority: false };
+    return { priority: -100, sellers: 0, strongIdentity: false, probe: false, highAlignment: false, eligibility, preferKnown: false, marketPriority: false };
   }
   const preferKnown = known && (confirmedHint || (!resultForEligibility.rejected &&
     (resultForEligibility.score >= 40 || resultForEligibility.supportsSubqApproval === true)));
@@ -739,8 +739,16 @@ function scoreInspectionPriority(
   const supported = !result.rejected && !result.hasConflict && result.titleState === "present" &&
     (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval || (highAlignment && eligibility.sharedBrand));
   const marketPriority = Boolean(supported && bonus > 0);
+  // Capacity never supplies identity evidence. For a coded pair, eligibility
+  // has already checked the model relation and ruled out structural conflicts.
+  const evidence = resultForEligibility.parsed;
+  const brandedTarget = targetTitle.brands.length > 0 || targetTitle.impliedBrands.length > 0;
+  const modelPeer = !codeless && eligibility.sharedBrand && evidence?.codes.some((code) => !code.inCompat);
+  const unbrandedPeer = codeless && !brandedTarget && !evidence?.brands.length && !evidence?.impliedBrands.length;
+  const strongIdentity = Boolean(evidence && !resultForEligibility.rejected && !resultForEligibility.hasConflict &&
+    (unbrandedPeer || modelPeer || (supported && (brandedTarget ? eligibility.sharedBrand : !codeless))));
   score += supported ? bonus : Math.min(6, Math.log2(Math.max(1, sellers)) * 2);
-  return { priority: score, sellers, probe, highAlignment, eligibility, preferKnown, marketPriority };
+  return { priority: score, sellers, strongIdentity, probe, highAlignment, eligibility, preferKnown, marketPriority };
 }
 
 function titleBucketKey(card: TorobCandidateCard): string {
@@ -793,7 +801,12 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   const confirmed = [...knownPrkHints.values()].filter(isConfirmedHint);
   const fresh = (hint: KnownPrkHint) => hint.identityStatus === "MATCH_CONFIRMED" &&
     withinDays(hint.lastVerifiedAt, options.now, 14) && Boolean(normalizeText(hint.title) || normalizeText(hint.titleEn));
-  const priority = (hint: KnownPrkHint) => Number(fresh(hint)) * 4 + Number(hint.prk === options.prk) * 2 + Number(hint.isPrimary === true);
+  const isAdminConfirmed = (prk: string) =>
+    (options.confirmation?.origin === "admin_review" && options.confirmation.prk === prk) ||
+    knownPrkHints.get(prk)?.adminConfirmed === true;
+  const isDirectOrAdminConfirmed = (prk: string): boolean => prk === options.prk || isAdminConfirmed(prk);
+  const protectedLink = (hint: KnownPrkHint) => hint.isPrimary || isDirectOrAdminConfirmed(hint.prk);
+  const priority = (hint: KnownPrkHint) => Number(protectedLink(hint)) * 2 + Number(fresh(hint));
   const rememberedMarket = (hint: KnownPrkHint) => inspectionMarketSignals(undefined, hint, ownShopMatcher).bonus;
   confirmed.sort((a, b) => priority(b) - priority(a) || rememberedMarket(b) - rememberedMarket(a) ||
     (b.externalCompetitorCount ?? 0) - (a.externalCompetitorCount ?? 0));
@@ -984,9 +997,6 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   let ranked: ScoredCandidateResult[] = [];
   let aiIdentityCheck: Awaited<ReturnType<typeof verifyTorobMatchesWithAI>> = null;
 
-  const isAdminConfirmed = (prk: string) =>
-    (options.confirmation?.origin === "admin_review" && options.confirmation.prk === prk) ||
-    knownPrkHints.get(prk)?.adminConfirmed === true;
   const rankForInspection = (result: ScoredCandidateResult) => {
     const { prk } = result.candidate;
     return scoreInspectionPriority(target, targetTitle, result, candidates.get(prk), codeless,
@@ -1832,8 +1842,6 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     if (searchFailure) return searchFailure;
   }
 
-  const isDirectOrAdminConfirmed = (prk: string): boolean => prk === options.prk || isAdminConfirmed(prk);
-
   const blockedByKnownPrkHint = (prk: string): boolean => {
     if (!rejectedHints.has(prk) || isDirectOrAdminConfirmed(prk)) return false;
     const hint = knownPrkHints.get(prk)!;
@@ -1862,10 +1870,11 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   const strongSimilar = (result: ScoredCandidateResult) => newSimilarPrks.has(result.candidate.prk) &&
     inspectionRanks.get(result.candidate.prk)?.eligibility.eligible && !result.rejected &&
     (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval);
-  const byMarket = (a: TorobCandidateCard, b: TorobCandidateCard) => {
+  const byIdentityAndCapacity = (a: TorobCandidateCard, b: TorobCandidateCard) => {
     const left = inspectionRanks.get(a.prk)!;
     const right = inspectionRanks.get(b.prk)!;
-    return right.sellers - left.sellers || right.priority - left.priority;
+    return Number(right.strongIdentity) - Number(left.strongIdentity) ||
+      right.sellers - left.sellers || right.priority - left.priority;
   };
   const buildInspectionOrder = ({ detailCap = budgets.maxDetails, similarOnly = false } = {}): {
     cards: TorobCandidateCard[]; hasHighPriorityLeft: (inspectedSet: Set<string>) => boolean;
@@ -1881,7 +1890,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       const limit = Math.min(preCoverage === "SUFFICIENT" ? 2 : 3, Math.max(0, budgets.maxDetails - inspected.length));
       const cards = ranked.filter((r) => newSimilarPrks.has(r.candidate.prk) && !inspectedPrks.has(r.candidate.prk) &&
         inspectionRanks.get(r.candidate.prk)?.eligibility.eligible && (!fullConfirmedSet || strongSimilar(r)))
-        .sort((a, b) => byMarket(a.candidate, b.candidate))
+        .sort((a, b) => byIdentityAndCapacity(a.candidate, b.candidate))
         .slice(0, limit).map((result) => result.candidate);
       return { cards, hasHighPriorityLeft: () => true };
     }
@@ -1890,7 +1899,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         const { prk } = result.candidate;
         if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk)) return [];
         const rank = inspectionRanks.get(prk);
-        if (similarOnly && !candidates.get(prk)?.similarSeedPrk && (rank?.sellers ?? 0) < 2) return [];
+        if (similarOnly && !candidates.get(prk)?.similarSeedPrk) return [];
         return rank?.eligibility.eligible ? [{ result, ...rank }] : [];
       })
       .sort((a, b) => b.priority - a.priority);
@@ -1915,16 +1924,23 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       return true;
     };
 
-    // Keep historical titles out of the live details request. Use them only for eligibility and ranking.
-    const pending: TorobCandidateCard[] = [];
-    for (const hint of confirmed) {
+    // Revalidate confirmed links by PRK even when a search title conflicts.
+    // Only live details can establish drift. Never borrow the historical title.
+    const pending = confirmed.filter(({ prk }) => !inspectedPrks.has(prk))
+      .map(hint => ({ hint, ...inspectionMarketSignals(candidates.get(hint.prk)?.card, hint, ownShopMatcher) }))
+      .sort((a, b) => priority(b.hint) - priority(a.hint) || b.bonus - a.bonus || b.sellers - a.sellers);
+    const remaining = Math.max(0, detailCap - inspected.length);
+    for (const { hint, sellers } of pending) {
       const { prk } = hint;
-      if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk)) continue;
-      if (!canInspect(candidates.get(prk)?.card ?? { prk, titleFa: hint.title ?? "", titleEn: hint.titleEn, specs: hint.specs })) continue;
-      const card = { prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null };
-      if (isAdminConfirmed(prk)) addCard(card, false);
-      else pending.push(card);
+      if (shortlist.length === remaining - 1 && sellers === 1 && !protectedLink(hint)) {
+        const consolidated = scored.filter((item) => item.strongIdentity && item.marketPriority &&
+          item.sellers >= 4 && !confirmedPrks.has(item.result.candidate.prk))
+          .sort((a, b) => b.sellers - a.sellers)[0];
+        if (consolidated) addCard(consolidated.result.candidate, false);
+      }
+      addCard({ prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null }, false);
     }
+    const reserved = shortlist.splice(0);
     const preferenceSlotCap = Math.max(1, Math.ceil(detailCap / 2));
     const knownAlreadyInspected = [...inspectedPrks].filter((prk) => knownPrkSet.has(prk)).length;
     const confirmedAlreadyInspected = inspected.filter((i) => i.result.status === "MATCH_CONFIRMED").length;
@@ -1950,24 +1966,15 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         preferred.set(item.result.candidate.prk, item.result.candidate);
       }
     }
-    // Layer 1: no quota, title bucket or stream may displace an eligible multi-seller panel.
-    const markets = new Map<string, TorobCandidateCard>();
-    for (const { result, sellers } of scored) {
-      if (sellers >= 2) markets.set(result.candidate.prk, result.candidate);
-    }
-    for (const card of [...preferred.values(), ...pending]) {
-      if (inspectionRanks.get(card.prk)!.sellers >= 2) markets.set(card.prk, card);
-    }
-    for (const card of [...markets.values()].sort(byMarket)) addCard(card, false);
-
-    // Layer 2: retain the existing diversity and evidence preferences for singletons and unknown counts.
-    for (const card of pending) addCard(card, false);
+    // Build the tie order first. Known hints absent from search have no overflow pass.
     let knownSlots = preferenceSlotCap - knownAlreadyInspected;
     let freshSlots = preferenceSlotCap - confirmedAlreadyInspected;
     const rankedPreferred = [...preferred.values()].sort((a, b) =>
       inspectionRanks.get(b.prk)!.priority - inspectionRanks.get(a.prk)!.priority);
     for (const card of rankedPreferred) {
-      if (knownPrkSet.has(card.prk)) {
+      if (inspectionRanks.get(card.prk)!.sellers >= 2) {
+        addCard(card, false);
+      } else if (knownPrkSet.has(card.prk)) {
         if (knownSlots > 0 && addCard(card, false)) knownSlots--;
       } else if (freshSlots > 0 && addCard(card, false)) freshSlots--;
     }
@@ -2002,9 +2009,13 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || s.preferKnown || s.marketPriority)
         .map((s) => s.result.candidate.prk),
     );
-    for (const prk of markets.keys()) highPriorityPrks.add(prk);
+    // Sort the eligible pool before truncation, keeping the diversity order for exact ties.
+    shortlist.sort(byIdentityAndCapacity);
+    for (const card of shortlist) {
+      if (inspectionRanks.get(card.prk)!.sellers >= 2) highPriorityPrks.add(card.prk);
+    }
     return {
-      cards: shortlist.slice(0, Math.max(0, detailCap - inspected.length)),
+      cards: reserved.concat(shortlist).slice(0, remaining),
       hasHighPriorityLeft: (doneSet: Set<string>) => [...highPriorityPrks].some((prk) => !doneSet.has(prk)),
     };
   };

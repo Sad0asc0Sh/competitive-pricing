@@ -108,7 +108,7 @@
     "src/lib/sources/humanize.ts": "00d0c4a704feb1f732f952bb7f893a27e3247186291e40dfb391e890d79dfce5",
     "src/lib/sources/registry.ts": "fd37dba3ab5bf93323b010919788ea38b9e08cd109e933dd8408f40a61470078",
     "src/lib/sources/torob-cache.ts": "a04a8312d0bde3f422fb790c4f35377bff3757be37c53ca0a38a82da48722dca",
-    "src/lib/sources/torob-discovery.ts": "0e9abb54267cdccf6607ecc4554b9b32ce9f8736d9a126658e509b5fc4a8aa36",
+    "src/lib/sources/torob-discovery.ts": "9a1b6bbafe81880370225b45a22c9fcaa5829f0190af8d0be4f9a675b45982b7",
     "src/lib/sources/torob-identity.ts": "bdc06a00330e3da923ce6abca70938f367f1b2c49575bc0617135f8e46707f9b",
     "src/lib/sources/torob-index.ts": "bfbbca94590c3d395e1ff7dc4ca3fa7f3ebaa4cf0673d5f3397c3bc452494bde",
     "src/lib/sources/torob-link-revalidation.ts": "6430bbf68cce394e884c9b061cb9358624aaee1211e6dcfd18237e62c9f3aaa6",
