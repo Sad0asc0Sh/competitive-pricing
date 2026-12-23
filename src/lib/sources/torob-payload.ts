@@ -142,8 +142,17 @@ export function countOf(value: unknown): number | null {
 }
 
 export function countSellerText(shopName: string | null): number | null {
-  const count = /\d+(?=\s*(?:فروشگاه|فروشنده))/.exec(toAsciiDigits(shopName ?? ""));
-  return count ? Number(count[0]) : null;
+  const count = /\d+(?=\s*(?:فروشگاه|فروشنده))/.exec(toAsciiDigits(shopName ?? "").replace(/[,٬](?=\d{3}\b)/g, ""));
+  return countOf(count?.[0]);
+}
+
+export function maxSellerCount(...values: unknown[]): number | null {
+  let best: number | null = null;
+  for (const value of values) {
+    const count = countOf(value);
+    if (count != null) best = Math.max(best ?? 0, count);
+  }
+  return best;
 }
 
 export type TorobSearchSort = "popularity" | "price" | "expensive" | "newest" | "sellers";
@@ -207,7 +216,11 @@ export function decodeTorobSearch(payload: unknown, limit: number, requestedPage
       ...titles,
       titleFa: titles.titleFa ?? "",
       priceToman: torobPrice(r.price_toman) || torobPrice(r.price ?? r.price_text, r.currency ?? r.price_unit) || null,
-      sellerCount: countOf(r.shop_count ?? r.sellers_count) ?? countSellerText(shopName),
+      sellerCount: maxSellerCount(
+        r.shop_count, r.shops_count, r.seller_count, r.sellers_count, r.total_seller_count,
+        r.shopCount, r.sellerCount, r.totalSellerCount, r.offer_count,
+        countSellerText(firstText(r.shop_text)), countSellerText(firstText(r.shop_name)),
+      ),
       available: torobStock(r.available ?? r.availability ?? r.stock_status),
       detailsUrl: safeTorobDetailsUrl(r.details_url ?? r.more_info_url, prk, true),
       shopName,

@@ -119,6 +119,37 @@ test('M10. v4.2.0+ (H06/H22): کالای عمومی بدون کد مدل و بد
 // ── ۴.۲.۱: «نسل/شمارهٔ سری» در نام‌های بدون کد (eval/matching/realistic3.cjs، N12)
 const { parseTitle, parseMatchTargetTitle } = loadTsModule('src/lib/pricing/match/parse.ts')
 
+test('model tiers split only at a terminal segment and preserve technical suffixes and bundles', () => {
+  for (const label of ['LITE', 'LIGHT', 'PRO', 'PLUS', 'MAX', 'MINI', 'ULTRA', 'FE']) {
+    for (const sep of ['-', ' ', ' - ']) {
+      const title = 'سیستم اعلام سرقت سایلکس AB1' + sep + label
+      const parsed = parseTitle(title)
+      assert.equal(parsed.head?.cls, 'alarm', title)
+      assert.deepEqual(parsed.codes.map(c => c.canon), ['AB1'], title)
+      assert.deepEqual(parsed.features.tier, [label === 'LIGHT' ? 'lite' : label.toLowerCase()], title)
+    }
+  }
+  assert.equal(parseTitle('اعلام سرقت سایلکس AB1').head?.cls, 'alarm')
+  assert.equal(parseTitle('AB1-805Q-LITE').codes[0].canon, 'AB1805Q')
+  assert.equal(parseTitle('AB1-PRO-Q').codes[0].canon, 'AB1PROQ')
+  assert.equal(parseTitle('AB1-LITEX').features.tier, undefined)
+  assert.deepEqual(parseTitle('دزدگیر AB1 + کابل شبکه').bundleWith, ['cable'])
+})
+
+test('alarm synonyms match the same tier but variant, accessory, model and brand vetoes survive', () => {
+  const target = { productName: 'دزدگیر اماکن سایلکس AB1 LITE' }
+  const compare = title => evaluateTorobCandidate(target, card('alarm', title, null, { sellerCount: 200 }))
+  const title = 'سیستم اعلام سرقت سایلکس AB1-Lite'
+  assert.equal(compare(title).status, 'MATCH_CONFIRMED')
+  for (const other of ['AB1', 'AB1-PRO', 'AB2-LITE', 'AB1-Q', 'AB1-805Q', 'AB1-S',
+    'AB1-LITE با تمام لوازم', 'AB1-LITE با چشمی و متعلقات', 'AB1-LITE پک کامل']) {
+    const result = compare(title.replace('AB1-Lite', other))
+    assert.equal(result.status, 'IDENTITY_MISMATCH', other)
+    assert.ok(result.identityVeto, other)
+  }
+  assert.equal(compare(title.replace('سایلکس', 'هایک ویژن')).status, 'IDENTITY_MISMATCH')
+})
+
 test('M11. v4.2.1: نسل/شمارهٔ سری — Buds 4 ≠ Buds 3 و Band 8 ≠ Band 7 خودکار تایید نمی‌شوند', () => {
   const buds = { productName: 'هدفون بی سیم شیائومی مدل Redmi Buds 4 Lite', sku: null, anchorPriceToman: 1450000 }
   for (const t of ['هدفون بی سیم شیائومی مدل Redmi Buds 3 Lite']) {

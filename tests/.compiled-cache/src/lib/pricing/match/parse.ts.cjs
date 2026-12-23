@@ -70,6 +70,31 @@ function looksLikeCode(tok) {
         return false;
     return true;
 }
+// Split only a complete terminal tier after a model. Keep technical suffixes and
+// compatibility clauses intact. A standalone "+" is still a bundle marker.
+function modelTokens(norm, source) {
+    const tokens = [];
+    // normalizeText also spells a freestanding "+" as "plus". Preserve that distinction in mixed titles.
+    const hasPlusTier = /\bplus\b/i.test(source);
+    const text = hasPlusTier && source.includes("+")
+        ? (0, text_1.normalizeText)(source.replace(/(^|\s)\+(?=\s|$)/g, "$1همراه")) : norm;
+    for (const token of (0, text_1.tokenize)(text)) {
+        const dash = token.lastIndexOf("-");
+        const suffix = token.slice(dash + 1);
+        const tier = lexicon_1.MODEL_TIERS.get(suffix);
+        const base = dash > 0 ? token.slice(0, dash) : tokens.at(-1);
+        if (tier && base && looksLikeCode(base) &&
+            (suffix !== "plus" || dash > 0 || hasPlusTier)) {
+            if (dash > 0)
+                tokens.push(base);
+            tokens.push(tier);
+        }
+        else {
+            tokens.push(token);
+        }
+    }
+    return tokens;
+}
 /** Preserve the series boundary when a one-letter model suffix is spaced out. */
 function spacedModelEnding(tokens, i, consumed) {
     const base = tokens[i];
@@ -845,6 +870,10 @@ const SINGLE_UNIT_PHRASES = [
     ["تکی"], ["تک", "عددی"], ["1", "عددی"], ["یک", "عددی"],
     ["single", "unit"], ["1", "pc"], ["1", "piece"],
 ];
+const ACCESSORY_BUNDLES = [
+    ["با", "تمام", "لوازم"], ["با", "همه", "لوازم"], ["با", "لوازم", "کامل"],
+    ["با", "تمام", "متعلقات"], ["با", "چشمی", "و", "متعلقات"],
+];
 const CACHE = new Map();
 const CACHE_MAX = 600;
 function parseTitle(text, opts = {}) {
@@ -858,7 +887,7 @@ function parseTitle(text, opts = {}) {
     if (cached)
         return cached;
     const norm = (0, text_1.normalizeText)(source);
-    const tokens = (0, text_1.tokenize)(norm);
+    const tokens = modelTokens(norm, source);
     const consumed = new Set();
     // رده/head
     const { hits, headIdx } = productClasses(tokens);
@@ -1068,7 +1097,9 @@ function parseTitle(text, opts = {}) {
         if (!c.inCompat && c.brandHint)
             impliedBrands.add(c.brandHint);
     // پک/استوک/کپی/معیوب (پک فقط پیش از بند «همراه با» معنا دارد: «به همراه ۲ عدد پایه» پک نیست)
-    const pack = detectPack(tokens.slice(0, companionStart >= 0 ? companionStart : tokens.length), head);
+    const accessoryBundle = findPhrase(tokens, ACCESSORY_BUNDLES);
+    const pack = detectPack(tokens.slice(0, companionStart >= 0 ? companionStart : tokens.length), head)
+        ?? (accessoryBundle ? { qty: null, word: accessoryBundle } : null);
     const singleUnit = findPhrase(body, SINGLE_UNIT_PHRASES);
     if (singleUnit) {
         const phrase = (0, text_1.tokenize)(singleUnit);

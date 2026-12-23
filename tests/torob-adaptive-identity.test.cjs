@@ -94,6 +94,80 @@ const fixture = (cards, overrides = {}) => ({
   ...overrides,
 })
 
+test('precise bilingual model queries preserve the tier and use seller order before any overflow', async () => {
+  const exact = buildSearchQueryPlan('Brand AB1 LITE')
+  assert.deepEqual(exact.map(q => [q.query, q.sort]), [['Brand AB1 LITE', 'sellers']])
+  for (const model of ['AB1 LITE', 'AB1-PRO', 'XYZ991-PLUS', 'AB1']) {
+    const name = 'دزدگیر اماکن سایلکس ' + model
+    const plan = buildSearchQueryPlan(name)
+    const precise = 'silex ' + model.replace('-', ' ').toLowerCase()
+    assert.equal(plan.filter(q => q.sort === 'sellers').length, 1)
+    if (model !== 'AB1') {
+      assert.ok(plan.some(q => q.phase === 'fast' && q.query.toLowerCase() === precise.replace('silex', 'سایلکس')))
+      assert.ok(plan.filter(q => q.strategy === 'model_code').every(q => parseTitle(q.query).features.tier))
+    }
+    const calls = []
+    const main = panel('main', name)
+    const source = await resolveTorobSource(fixture([main], {
+      productName: name, matchConfig: {}, budgets: { maxSearchRequests: 2, searchContinuationRequests: 0 },
+      search: async req => {
+        calls.push([req.query.toLowerCase(), req.sort])
+        const hit = req.query.toLowerCase() === precise && req.sort === 'sellers'
+        return { data: { results: hit ? [{ ...row(main), seller_count: '۲۰۰' }] : [] } }
+      },
+    }))
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], [precise, 'sellers'])
+    assert.equal(source.torob.search.candidates[0].sellerCount, 200)
+  }
+})
+
+test('search count aliases, duplicates and unknown counts remain visible in the trace', async () => {
+  const cards = ['rising', 'falling', 'text', 'unknown', 'zero'].map(id => panel(id, productName))
+  const source = await resolveTorobSource(fixture(cards, {
+    matchConfig: {}, search: async ({ sort }) => {
+      const first = sort === 'popularity'
+      const counts = [
+        first ? { shop_count: 1 } : { sellers_count: '۷۹' },
+        first ? { sellerCount: 50 } : { shop_count: 0 },
+        { shop_name: 'نام فروشگاه', shop_text: 'در ۲۶ فروشگاه' },
+        { shop_count: -1, sellers_count: 1.5, seller_count: 'invalid', offer_count: Infinity },
+        { shops_count: 0 },
+      ]
+      return { data: { results: cards.map((c, i) => ({ prk: c.prk, name1: c.titleFa, ...counts[i] })) } }
+    },
+  }))
+  assert.deepEqual(Object.fromEntries(source.torob.search.candidates.map(c => [c.prk, c.sellerCount])),
+    { rising: 79, falling: 50, text: 26, unknown: null, zero: 0 })
+})
+
+test('interactive details exhaust eligible multi-seller panels in descending order before singletons', async () => {
+  const name = 'دزدگیر اماکن سایلکس AB1 LITE'
+  const alt = 'سیستم اعلام سرقت سایلکس AB1-LITE'
+  const counts = [200, 50, 13, 2]
+  const singles = Array.from({ length: 10 }, (_, i) => panel('single-' + i, name))
+  const markets = counts.map(n => panel('market-' + n, alt, 1, 600000, { sellerRows: n }))
+  const vetoed = [alt + ' با تمام لوازم', alt + ' با چشمی و متعلقات', alt + ' پک کامل',
+    alt.replace('AB1', 'AB2'), alt.replace('AB1', 'AB1-Q'), alt.replace('AB1', 'AB1-805Q'),
+    alt.replace('سایلکس', 'هایک ویژن'), alt.replace('-LITE', ''), alt.replace('LITE', 'PRO')]
+    .map((title, i) => panel('veto-' + i, title, 1, 600000, { sellerRows: 200 }))
+  for (const maxDetails of [1, 5, 8]) {
+    const calls = []
+    const cards = [...singles, ...vetoed, ...markets.slice().reverse()]
+    const source = await resolveTorobSource(fixture(cards, {
+      productName: name, matchConfig: {}, budgets: { maxDetails, maxPerTitleBucket: 1 },
+      knownPrkHints: singles.map(reviewHint),
+      details: async ({ prk, sellerCount }) => {
+        calls.push([prk, sellerCount])
+        return { data: cards.find(c => c.prk === prk) }
+      },
+    }))
+    assert.deepEqual(calls.map(([, n]) => n), [...counts, 1, 1, 1, 1].slice(0, maxDetails))
+    assert.ok(calls.every(([prk]) => !prk.startsWith('veto-')))
+    assert.ok(vetoed.every(c => source.torob.search.candidates.find(t => t.prk === c.prk).status === 'IDENTITY_MISMATCH'))
+  }
+})
+
 test('spaced single-letter suffixes preserve the complete code, including a numeric middle segment', () => {
   for (const [canonical, forms] of [
     ['AB12C', ['AB12 C', 'AB12-C', 'ab۱۲‌c']],

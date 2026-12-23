@@ -16,6 +16,7 @@ export type QueryStrategy =
 
 export interface PlannedSearchQuery {
   query: string;
+  sort?: "sellers";
   strategy: QueryStrategy;
   phase: "fast" | "expand";
   priority: number;
@@ -244,8 +245,21 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
   const searchCodes = rawCodeFromTitle && titleCodes.every(({ canon }) => canon.length < 5)
     ? titleCodes : parsed.codes.filter(isSearchModelCode);
   const rawCode = searchCodes.sort((a, b) => b.canon.length - a.canon.length)[0];
+  const tiers = parsed.features.tier ?? [];
+  const withTier = (code: string) => tiers.length ? [code, ...tiers].join(" ").toUpperCase() : code;
+  const original = rawCode && withTier(productName.split(/[\s،,;()[\]]+/)
+    .find((word) => normalizeText(word).replace(/[^0-9a-z]/g, "").toUpperCase() === rawCode.canon) ?? rawCode.raw);
 
   add(coreName || productName, "exact", "fast", 100, true);
+  const modelContext = brandEn ?? (tiers.length ? descriptors.find(word => /^[a-z]{3,}$/.test(word) && !tiers.includes(word)) : undefined);
+  if (original && modelContext) {
+    // Spend the first precise model lookup on seller order, even if it is also the exact title.
+    const precise = `${modelContext} ${original}`;
+    add(precise, "model_code", "fast", 99, true);
+    const lookup = plan.find(({ query }) => normalizeText(query) === normalizeText(precise));
+    if (lookup) lookup.sort = "sellers";
+    if (tiers.length && brandFa) add(`${brandFa} ${original}`, "model_code", "fast", 98);
+  }
   for (const { value, kind } of verifiedAliases) {
     const query = kind === "commercial_name" ? [...headTokens, brandFa ?? brandEn, value].filter(Boolean).join(" ") : value;
     add(query, kind === "model_code" ? "model_code" : "alternative_wording", "expand", 96);
@@ -254,7 +268,7 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
   const aliases = profile.productClass ? CONTROL_PRODUCT_ALIASES[profile.productClass] : undefined;
   if (aliases) {
     const alternative = aliases.find((alias) => alias !== headTokens.join(" ")) ?? aliases[0];
-    const model = profile.modelCodes[0];
+    const model = profile.modelCodes[0] && withTier(profile.modelCodes[0]);
     const label = model ?? brandEn;
     const alternateLabel = model ?? brandFa ?? brandEn;
     if (parsed.attrs.control_application?.includes("shutter")) {
@@ -277,10 +291,8 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
   }
 
   if (rawCode) {
-    const original = productName.split(/[\s،,;()[\]]+/)
-      .find((word) => normalizeText(word).replace(/[^0-9a-z]/g, "").toUpperCase() === rawCode.canon) ?? rawCode.raw;
     if (rawCode.canon.length < 5) {
-      const context = brandEn ?? descriptors.find((word) => !isLowSignalQualifier(word, profile.productClass));
+      const context = modelContext ?? descriptors.find((word) => !tiers.includes(word) && !isLowSignalQualifier(word, profile.productClass));
       if (context) add([...headTokens, context, original].join(" "), "model_code", "fast", 95);
       if (headTokens.length) add([...headTokens, original].join(" "), "model_code", "fast", 92);
     } else {
@@ -288,7 +300,8 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
       if (brand && !original.toLowerCase().startsWith(brand)) {
         add(`${brand} ${original}`, "brand", "fast", 90);
       }
-      const stripped = stripLeadingBrandPrefix(rawCode);
+      const tail = stripLeadingBrandPrefix(rawCode);
+      const stripped = tail && withTier(tail);
       if (stripped) {
         add(brandFa ? `${brandFa} ${stripped}` : brand ? `${brand} ${stripped}` : stripped, "model_code", "expand", 84);
         add(stripped, "model_code", "expand", 80);
@@ -297,7 +310,7 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
       if (headTokens.length) add([...headTokens, brandFa ?? brandEn, original].filter(Boolean).join(" "), "alternative_wording", "expand", 75);
     }
     const stem = rawCode.segs.length === 1 && /^([A-Z]+\d+)[A-Z]{1,3}$/.exec(rawCode.canon)?.[1];
-    if (stem && stem.length >= 3) add(stem, "broad_fallback", "expand", 72);
+    if (stem && stem.length >= 3) add(withTier(stem), "broad_fallback", "expand", 72);
     if (rawCodeFromTitle) return plan;
   }
 

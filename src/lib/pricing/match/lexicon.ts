@@ -299,6 +299,8 @@ export function shutterMotorType(word: string): string | undefined {
 const CLASS_DEFS: ClassDef[] = [
   // ── دزدگیر
   { cls: "alarm", phrase: "پنل مرکزی دزدگیر" },
+  { cls: "alarm", phrase: "سیستم اعلام سرقت" },
+  { cls: "alarm", phrase: "اعلام سرقت" },
   { cls: "alarm", phrase: "پنل دزدگیر" },
   { cls: "alarm", phrase: "دزدگیر", broad: true },
   { cls: "alarm", phrase: "alarm control panel" },
@@ -685,6 +687,13 @@ const FEATURE_DEFS: FeatureDef[] = [
   { feature: "tier", value: "max", phrase: "max" },
   { feature: "tier", value: "fe", phrase: "fe" },
 ];
+
+// Only interpret ambiguous English words as tiers immediately after a model.
+export const MODEL_TIERS: ReadonlyMap<string, string> = new Map([
+  ...FEATURE_DEFS.filter(({ feature }) => feature === "tier").map(({ phrase }) => [phrase, phrase] as const),
+  ["light", "lite"],
+  ["plus", "پلاس"],
+]);
 
 const FEATURE_INDEX = new Map<string, Array<{ tokens: string[]; def: FeatureDef }>>();
 for (const def of FEATURE_DEFS) {

@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.VARIANT_WORDS = exports.GENERIC_WORDS = exports.STOPWORDS = exports.DEFECTIVE_PHRASES = exports.COUNTERFEIT_PHRASES = exports.USED_PHRASES = exports.QTY_UNIT_WORDS = exports.PACK_WORDS = exports.COMPANION_MARKERS = exports.COMPAT_MARKERS = exports.SHUTTER_MOTOR_ALIASES = exports.CONTROL_PRODUCT_ALIASES = exports.isAccessoryClass = void 0;
+exports.VARIANT_WORDS = exports.GENERIC_WORDS = exports.STOPWORDS = exports.DEFECTIVE_PHRASES = exports.COUNTERFEIT_PHRASES = exports.USED_PHRASES = exports.QTY_UNIT_WORDS = exports.PACK_WORDS = exports.COMPANION_MARKERS = exports.COMPAT_MARKERS = exports.MODEL_TIERS = exports.SHUTTER_MOTOR_ALIASES = exports.CONTROL_PRODUCT_ALIASES = exports.isAccessoryClass = void 0;
 exports.brandInfo = brandInfo;
 exports.brandDisplayAliases = brandDisplayAliases;
 exports.expandBrands = expandBrands;
@@ -279,6 +279,8 @@ function shutterMotorType(word) {
 const CLASS_DEFS = [
     // ── دزدگیر
     { cls: "alarm", phrase: "پنل مرکزی دزدگیر" },
+    { cls: "alarm", phrase: "سیستم اعلام سرقت" },
+    { cls: "alarm", phrase: "اعلام سرقت" },
     { cls: "alarm", phrase: "پنل دزدگیر" },
     { cls: "alarm", phrase: "دزدگیر", broad: true },
     { cls: "alarm", phrase: "alarm control panel" },
@@ -651,6 +653,12 @@ const FEATURE_DEFS = [
     { feature: "tier", value: "max", phrase: "max" },
     { feature: "tier", value: "fe", phrase: "fe" },
 ];
+// Only interpret ambiguous English words as tiers immediately after a model.
+exports.MODEL_TIERS = new Map([
+    ...FEATURE_DEFS.filter(({ feature }) => feature === "tier").map(({ phrase }) => [phrase, phrase]),
+    ["light", "lite"],
+    ["plus", "پلاس"],
+]);
 const FEATURE_INDEX = new Map();
 for (const def of FEATURE_DEFS) {
     const tokens = (0, text_1.tokenize)((0, text_1.normalizeText)(def.phrase));

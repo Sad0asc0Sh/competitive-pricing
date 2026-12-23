@@ -78,7 +78,7 @@ function candidateTrace(result, extraction, queries, inspectionPriority) {
         extraction,
         imageUrls: candidate.imageUrls,
         ...(inspectionPriority != null ? { inspectionPriority: Math.round(inspectionPriority * 10) / 10 } : {}),
-        ...(candidate.sellerCount != null ? { sellerCount: candidate.sellerCount } : {}),
+        sellerCount: candidate.sellerCount ?? null,
         ...(candidate.priceToman != null ? { priceToman: candidate.priceToman } : {}),
     };
 }
@@ -97,7 +97,7 @@ function mergeCards(target, prev, next) {
             parsed: Boolean(prev.titleEvidence?.parsed || next.titleEvidence?.parsed),
         },
         priceToman: stronger.priceToman ?? fallback.priceToman,
-        sellerCount: prev.sellerCount ?? next.sellerCount,
+        sellerCount: (0, torob_payload_1.maxSellerCount)(prev.sellerCount, next.sellerCount),
         available: prev.available ?? next.available,
         detailsUrl: prev.detailsUrl ?? next.detailsUrl,
         shopName: prev.shopName ?? next.shopName,
@@ -516,7 +516,7 @@ function inspectionMarketSignals(card, hint, isOwn) {
     const own = Boolean(hint?.ownStorePresent || (card?.shopName && isOwn(card)));
     const sellers = card?.sellerCount ?? hint?.reportedSellerCount ?? ((hint?.externalCompetitorCount ?? 0) + Number(own));
     // Diminishing returns: a consolidated panel can outrank an exact singleton, but size alone cannot bypass identity.
-    const bonus = Math.min(66, 22 * Math.log2(Math.max(1, sellers))) + (own ? 16 : 0);
+    const bonus = 22 * Math.log2(Math.max(1, sellers)) + (own ? 16 : 0);
     return { sellers, bonus };
 }
 function scoreInspectionPriority(target, targetTitle, result, meta, codeless, known, hint, confirmedHint, isOwn) {
@@ -533,7 +533,7 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         ? { ...assessed, eligible: false, probe: false, hardContradictions: [veto], reason: veto }
         : assessed;
     if (!eligibility.eligible) {
-        return { priority: -100, probe: false, highAlignment: false, eligibility, preferKnown: false, marketPriority: false };
+        return { priority: -100, sellers: 0, probe: false, highAlignment: false, eligibility, preferKnown: false, marketPriority: false };
     }
     const preferKnown = known && (confirmedHint || (!resultForEligibility.rejected &&
         (resultForEligibility.score >= 40 || resultForEligibility.supportsSubqApproval === true)));
@@ -611,7 +611,7 @@ function scoreInspectionPriority(target, targetTitle, result, meta, codeless, kn
         (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval || (highAlignment && eligibility.sharedBrand));
     const marketPriority = Boolean(supported && bonus > 0);
     score += supported ? bonus : Math.min(6, Math.log2(Math.max(1, sellers)) * 2);
-    return { priority: score, probe, highAlignment, eligibility, preferKnown, marketPriority };
+    return { priority: score, sellers, probe, highAlignment, eligibility, preferKnown, marketPriority };
 }
 function titleBucketKey(card) {
     const title = (0, text_1.normalizeText)(`${card.titleFa ?? ""} ${card.titleEn ?? ""}`);
@@ -1391,10 +1391,10 @@ async function resolveTorobSource(options) {
         return outcome;
     };
     const toAction = (planned) => ({
-        req: { query: planned.query, limit: ROW_LIMIT, page: 1, sort: "popularity" },
-        strategy: planned.strategy,
+        req: { query: planned.query, limit: ROW_LIMIT, page: 1, sort: planned.sort ?? "popularity" },
+        strategy: planned.sort === "sellers" ? "sort_sellers" : planned.strategy,
         priority: planned.priority,
-        streamKey: `${(0, text_1.normalizeText)(planned.query)}|popularity|`,
+        streamKey: `${(0, text_1.normalizeText)(planned.query)}|${planned.sort ?? "popularity"}|`,
     });
     const buildExpansionActions = () => {
         const actions = [];
@@ -1684,6 +1684,11 @@ async function resolveTorobSource(options) {
     const strongSimilar = (result) => newSimilarPrks.has(result.candidate.prk) &&
         inspectionRanks.get(result.candidate.prk)?.eligibility.eligible && !result.rejected &&
         (result.status === "MATCH_CONFIRMED" || result.supportsSubqApproval);
+    const byMarket = (a, b) => {
+        const left = inspectionRanks.get(a.prk);
+        const right = inspectionRanks.get(b.prk);
+        return right.sellers - left.sellers || right.priority - left.priority;
+    };
     const buildInspectionOrder = ({ detailCap = budgets.maxDetails, similarOnly = false } = {}) => {
         if (directLookup && options.prk && !inspectedPrks.has(options.prk)) {
             return {
@@ -1696,18 +1701,18 @@ async function resolveTorobSource(options) {
             const limit = Math.min(preCoverage === "SUFFICIENT" ? 2 : 3, Math.max(0, budgets.maxDetails - inspected.length));
             const cards = ranked.filter((r) => newSimilarPrks.has(r.candidate.prk) && !inspectedPrks.has(r.candidate.prk) &&
                 inspectionRanks.get(r.candidate.prk)?.eligibility.eligible && (!fullConfirmedSet || strongSimilar(r)))
-                .sort((a, b) => inspectionRanks.get(b.candidate.prk).priority - inspectionRanks.get(a.candidate.prk).priority)
+                .sort((a, b) => byMarket(a.candidate, b.candidate))
                 .slice(0, limit).map((result) => result.candidate);
             return { cards, hasHighPriorityLeft: () => true };
         }
         const scored = ranked
             .flatMap((result) => {
             const { prk } = result.candidate;
-            if (similarOnly && !candidates.get(prk)?.similarSeedPrk)
-                return [];
             if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
                 return [];
             const rank = inspectionRanks.get(prk);
+            if (similarOnly && !candidates.get(prk)?.similarSeedPrk && (rank?.sellers ?? 0) < 2)
+                return [];
             return rank?.eligibility.eligible ? [{ result, ...rank }] : [];
         })
             .sort((a, b) => b.priority - a.priority);
@@ -1732,22 +1737,20 @@ async function resolveTorobSource(options) {
             }
             return true;
         };
-        // Keep verified links ahead of speculative hints. Use today's market size when it is available.
-        const pending = confirmed.filter(({ prk }) => !inspectedPrks.has(prk))
-            .map((hint) => ({ hint, ...inspectionMarketSignals(candidates.get(hint.prk)?.card, hint, ownShopMatcher) }))
-            .sort((a, b) => priority(b.hint) - priority(a.hint) || b.bonus - a.bonus || b.sellers - a.sellers);
-        const remaining = detailCap - inspected.length;
-        const consolidated = scored.find(({ marketPriority, result: { candidate } }) => marketPriority && !confirmedPrks.has(candidate.prk) && (candidate.sellerCount ?? 0) >= 4);
-        for (const { hint, sellers } of pending) {
+        // Keep historical titles out of the live details request. Use them only for eligibility and ranking.
+        const pending = [];
+        for (const hint of confirmed) {
             const { prk } = hint;
-            // When verified singletons fill the entire queue, allow one well-supported consolidated panel.
-            if (consolidated && shortlist.length === remaining - 1 && sellers === 1 && !hint.isPrimary && !isDirectOrAdminConfirmed(prk)) {
-                addCard(consolidated.result.candidate, true);
-            }
-            addCard({ prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null }, false);
+            if (inspectedPrks.has(prk) || blockedByKnownPrkHint(prk))
+                continue;
+            if (!canInspect(candidates.get(prk)?.card ?? { prk, titleFa: hint.title ?? "", titleEn: hint.titleEn, specs: hint.specs }))
+                continue;
+            const card = { prk, titleFa: "", detailsUrl: prk === options.cachedPrk ? options.detailsUrl : null };
+            if (isAdminConfirmed(prk))
+                addCard(card, false);
+            else
+                pending.push(card);
         }
-        // انصاف بازرسی: بلوک‌های «شناخته‌شده» و «تأییدشده» در کل اجرا (نه فقط این shortlist) حداکثر نصف
-        // سهمیهٔ جزئیات را می‌گیرند تا کارت‌های تازهٔ کشف‌شده (تک‌فروشنده/عنوان متفاوت) گرسنه نشوند.
         const preferenceSlotCap = Math.max(1, Math.ceil(detailCap / 2));
         const knownAlreadyInspected = [...inspectedPrks].filter((prk) => knownPrkSet.has(prk)).length;
         const confirmedAlreadyInspected = inspected.filter((i) => i.result.status === "MATCH_CONFIRMED").length;
@@ -1778,7 +1781,21 @@ async function resolveTorobSource(options) {
                 preferred.set(item.result.candidate.prk, item.result.candidate);
             }
         }
-        // Separate quotas keep known links and exact singletons from consuming each other's slots.
+        // Layer 1: no quota, title bucket or stream may displace an eligible multi-seller panel.
+        const markets = new Map();
+        for (const { result, sellers } of scored) {
+            if (sellers >= 2)
+                markets.set(result.candidate.prk, result.candidate);
+        }
+        for (const card of [...preferred.values(), ...pending]) {
+            if (inspectionRanks.get(card.prk).sellers >= 2)
+                markets.set(card.prk, card);
+        }
+        for (const card of [...markets.values()].sort(byMarket))
+            addCard(card, false);
+        // Layer 2: retain the existing diversity and evidence preferences for singletons and unknown counts.
+        for (const card of pending)
+            addCard(card, false);
         let knownSlots = preferenceSlotCap - knownAlreadyInspected;
         let freshSlots = preferenceSlotCap - confirmedAlreadyInspected;
         const rankedPreferred = [...preferred.values()].sort((a, b) => inspectionRanks.get(b.prk).priority - inspectionRanks.get(a.prk).priority);
@@ -1823,6 +1840,8 @@ async function resolveTorobSource(options) {
             addCard(item.result.candidate, false);
         const highPriorityPrks = new Set(scored.filter((s) => s.result.status === "MATCH_CONFIRMED" || (s.probe && s.priority >= 115) || s.highAlignment || s.preferKnown || s.marketPriority)
             .map((s) => s.result.candidate.prk));
+        for (const prk of markets.keys())
+            highPriorityPrks.add(prk);
         return {
             cards: shortlist.slice(0, Math.max(0, detailCap - inspected.length)),
             hasHighPriorityLeft: (doneSet) => [...highPriorityPrks].some((prk) => !doneSet.has(prk)),

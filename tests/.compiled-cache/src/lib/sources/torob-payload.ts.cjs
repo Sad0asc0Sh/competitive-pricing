@@ -13,6 +13,7 @@ exports.torobStock = torobStock;
 exports.torobPrice = torobPrice;
 exports.countOf = countOf;
 exports.countSellerText = countSellerText;
+exports.maxSellerCount = maxSellerCount;
 exports.decodeTorobSearch = decodeTorobSearch;
 exports.readTorobSpecs = readTorobSpecs;
 const text_1 = require("../pricing/match/text");
@@ -163,8 +164,17 @@ function countOf(value) {
     return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 function countSellerText(shopName) {
-    const count = /\d+(?=\s*(?:فروشگاه|فروشنده))/.exec((0, text_1.toAsciiDigits)(shopName ?? ""));
-    return count ? Number(count[0]) : null;
+    const count = /\d+(?=\s*(?:فروشگاه|فروشنده))/.exec((0, text_1.toAsciiDigits)(shopName ?? "").replace(/[,٬](?=\d{3}\b)/g, ""));
+    return countOf(count?.[0]);
+}
+function maxSellerCount(...values) {
+    let best = null;
+    for (const value of values) {
+        const count = countOf(value);
+        if (count != null)
+            best = Math.max(best ?? 0, count);
+    }
+    return best;
 }
 function decodeTorobSearch(payload, limit, requestedPage = 1) {
     const envelope = record(payload);
@@ -202,7 +212,7 @@ function decodeTorobSearch(payload, limit, requestedPage = 1) {
             ...titles,
             titleFa: titles.titleFa ?? "",
             priceToman: torobPrice(r.price_toman) || torobPrice(r.price ?? r.price_text, r.currency ?? r.price_unit) || null,
-            sellerCount: countOf(r.shop_count ?? r.sellers_count) ?? countSellerText(shopName),
+            sellerCount: maxSellerCount(r.shop_count, r.shops_count, r.seller_count, r.sellers_count, r.total_seller_count, r.shopCount, r.sellerCount, r.totalSellerCount, r.offer_count, countSellerText(firstText(r.shop_text)), countSellerText(firstText(r.shop_name))),
             available: torobStock(r.available ?? r.availability ?? r.stock_status),
             detailsUrl: safeTorobDetailsUrl(r.details_url ?? r.more_info_url, prk, true),
             shopName,
