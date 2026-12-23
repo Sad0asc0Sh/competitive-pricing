@@ -199,8 +199,9 @@ function buildSearchQueryPlan(productName, sku, verifiedAliases = []) {
     const rawCode = searchCodes.sort((a, b) => b.canon.length - a.canon.length)[0];
     const tiers = parsed.features.tier ?? [];
     const withTier = (code) => tiers.length ? [code, ...tiers].join(" ").toUpperCase() : code;
-    const original = rawCode && withTier(productName.split(/[\s،,;()[\]]+/)
+    const code = rawCode && (productName.split(/[\s،,;()[\]]+/)
         .find((word) => (0, text_1.normalizeText)(word).replace(/[^0-9a-z]/g, "").toUpperCase() === rawCode.canon) ?? rawCode.raw);
+    const original = code && withTier(code);
     add(coreName || productName, "exact", "fast", 100, true);
     const modelContext = brandEn ?? (tiers.length ? descriptors.find(word => /^[a-z]{3,}$/.test(word) && !tiers.includes(word)) : undefined);
     if (original && modelContext) {
@@ -210,8 +211,30 @@ function buildSearchQueryPlan(productName, sku, verifiedAliases = []) {
         const lookup = plan.find(({ query }) => (0, text_1.normalizeText)(query) === (0, text_1.normalizeText)(precise));
         if (lookup)
             lookup.sort = "sellers";
-        if (tiers.length && brandFa)
-            add(`${brandFa} ${original}`, "model_code", "fast", 98);
+        // A secondary spelling may already be the exact title. Upgrade that request in place.
+        const sellerVariant = (text, phase, priority) => {
+            const existing = plan.find(({ query }) => (0, text_1.normalizeText)(query) === (0, text_1.normalizeText)(text));
+            if (existing) {
+                if (!existing.sort) {
+                    existing.strategy = "sort_sellers";
+                    existing.phase = phase;
+                    existing.priority = priority;
+                }
+            }
+            else {
+                add(text, "sort_sellers", phase, priority, true);
+            }
+        };
+        if (brandFa)
+            sellerVariant(`${brandFa} ${original}`, tiers.length ? "fast" : "expand", 98);
+        if (tiers.length) {
+            const joined = [`${code}-${tiers[0]}`, ...tiers.slice(1)].join(" ").toUpperCase();
+            const variant = `${brandFa ?? modelContext} ${joined}`;
+            if (brand)
+                sellerVariant(variant, "expand", 97);
+            else if (lookup)
+                lookup.inferredModelVariant = variant;
+        }
     }
     for (const { value, kind } of verifiedAliases) {
         const query = kind === "commercial_name" ? [...headTokens, brandFa ?? brandEn, value].filter(Boolean).join(" ") : value;
@@ -454,6 +477,11 @@ function buildSearchQueryPlan(productName, sku, verifiedAliases = []) {
 function buildSearchQueries(productName, sku, verifiedAliases) {
     const plan = buildSearchQueryPlan(productName, sku, verifiedAliases);
     const fast = plan.filter((item) => item.phase === "fast");
+    // The text-only caller cannot request alternate sort modes. Keep its original
+    // full-title, brand/model and bare-code lookups when all three are available.
+    const core = fast.filter((item) => item.strategy !== "sort_sellers");
+    if (core.length >= 3)
+        return core.slice(0, 6).map(({ query }) => query);
     const selected = fast.length >= 3 || plan.length <= 6 ? (fast.length ? fast : plan) : plan;
     return selected.slice(0, 6).map(({ query }) => query);
 }

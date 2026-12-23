@@ -597,7 +597,7 @@ interface CandidateMeta {
 
 interface QueuedSearchAction {
   req: TorobSearchRequest;
-  strategy: QueryStrategy | "pagination" | "sort_sellers" | "sort_price" | "category";
+  strategy: QueryStrategy | "pagination" | "sort_price" | "category";
   priority: number;
   streamKey: string;
 }
@@ -1366,7 +1366,17 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     });
   };
 
-  let queryPlan = buildSearchQueryPlan(options.productName, options.sku, target.verifiedAliases);
+  const planDiscovery = () => {
+    const plan = buildSearchQueryPlan(options.productName, options.sku, target.verifiedAliases);
+    const inferred = plan.find(q => q.inferredModelVariant)?.inferredModelVariant;
+    if (inferred) {
+      const existing = plan.find(q => normalizeText(q.query) === normalizeText(inferred));
+      if (existing) existing.strategy = "sort_sellers";
+      else plan.push({ query: inferred, strategy: "sort_sellers", phase: "expand", priority: 97 });
+    }
+    return plan;
+  };
+  let queryPlan = planDiscovery();
   let searchRequestsUsed = 0;
   let searchTimeLeft = budgets.searchBudgetMs;
   // ادامهٔ واجدشرط: سهمیهٔ درخواست مازاد بر بودجهٔ پایه که فقط وقتی بازدهٔ PRK تازه ادامه دارد مصرف می‌شود.
@@ -1562,20 +1572,23 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     return outcome;
   };
 
-  const toAction = (planned: PlannedSearchQuery): QueuedSearchAction => ({
-    req: { query: planned.query, limit: ROW_LIMIT, page: 1, sort: planned.sort ?? "popularity" },
-    strategy: planned.sort === "sellers" ? "sort_sellers" : planned.strategy,
-    priority: planned.priority,
-    streamKey: `${normalizeText(planned.query)}|${planned.sort ?? "popularity"}|`,
-  });
+  const toAction = (planned: PlannedSearchQuery): QueuedSearchAction => {
+    const sort = planned.strategy === "sort_sellers" ? "sellers" : planned.sort ?? "popularity";
+    return {
+      req: { query: planned.query, limit: ROW_LIMIT, page: 1, sort },
+      strategy: sort === "sellers" ? "sort_sellers" : planned.strategy,
+      priority: planned.priority,
+      streamKey: `${normalizeText(planned.query)}|${sort}|`,
+    };
+  };
 
+  const expandedSellerStreams = new Set<string>();
   const buildExpansionActions = (): QueuedSearchAction[] => {
     const actions: QueuedSearchAction[] = [];
     const expandExecutedCount = search.queries.filter((q) =>
       q.strategy && ["alternative_wording", "vocabulary_expansion", "broad_fallback"].includes(q.strategy)).length;
     const phase2ExecCount = Math.max(0, search.queries.length - fastQueries.length);
     const paginationExecutedCount = search.queries.filter((q) => q.strategy === "pagination").length;
-    const sellersSortExecuted = sortModesUsed.has("sellers");
 
     // 1. Diversified planned expansion queries (alternative wording, brandless tech, Persian brands).
     let boostedAlt = false;
@@ -1644,20 +1657,24 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         actions.push({ req, strategy: "pagination", priority: basePrio + yieldBoost - lowYieldPenalty, streamKey });
       }
     });
-    // 4. Alternative sort modes (sellers & price) when top popularity stream has overflow / many results.
-    const richStream = [...streamLastPage.values()]
+    // 4. Count overflow lookups separately from precise model searches, across all waves.
+    const richStreams = [...streamLastPage.values()]
       .filter((s) => (s.sort ?? "popularity") === "popularity" && !s.category &&
         (s.page > 1 || s.hasNextPage || (s.totalMatches ?? 0) > ROW_LIMIT || s.rows >= ROW_LIMIT))
-      .sort((a, b) => b.promisingYield - a.promisingYield)[0];
-    if (richStream) {
-      for (const [sort, strategy, prio] of [
-        ["sellers", "sort_sellers", sellersSortExecuted ? 78 : 93] as const,
-        ["price", "sort_price", 82] as const,
-      ]) {
-        const req: TorobSearchRequest = { query: richStream.query, limit: ROW_LIMIT, page: 1, sort };
-        if (!executedKeys.has(searchCacheKey(req))) {
-          actions.push({ req, strategy, priority: prio, streamKey: `${normalizeText(richStream.query)}|${sort}|` });
-        }
+      .sort((a, b) => b.promisingYield - a.promisingYield);
+    let sellerSlots = Math.min(2 - expandedSellerStreams.size, budgets.maxSearchRequests - searchRequestsUsed);
+    for (const { query } of richStreams) {
+      if (sellerSlots <= 0) break;
+      const action = toAction({ query, strategy: "sort_sellers", phase: "expand", priority: sellerSlots === 2 ? 93 : 89 });
+      if (executedKeys.has(searchCacheKey(action.req)) || actions.some(a => a.streamKey === action.streamKey)) continue;
+      actions.push(action);
+      sellerSlots--;
+    }
+    if (richStreams.length) {
+      const { query } = richStreams[0];
+      const req: TorobSearchRequest = { query, limit: ROW_LIMIT, page: 1, sort: "price" };
+      if (!executedKeys.has(searchCacheKey(req))) {
+        actions.push({ req, strategy: "sort_price", priority: 82, streamKey: `${normalizeText(query)}|price|` });
       }
     }
     // 5. Category-restricted search when unfiltered broad searches suffer heavy class/off-domain noise.
@@ -1684,7 +1701,11 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   };
 
   let fastIdx = 0;
-  const fastQueries = queryPlan.filter((q) => q.phase === "fast");
+  const fastQueries = queryPlan.filter(q => q.phase === "fast");
+  // Only tier variants must survive an otherwise conclusive fast search.
+  const pendingTierVariant = () => Boolean(profile.parsed.features.tier?.length) &&
+    queryPlan.some(q => q.phase === "expand" && q.strategy === "sort_sellers" &&
+      !executedKeys.has(searchCacheKey(toAction(q).req)));
 
   const runSearchPhase = async (allowEarlyConsolidationStop: boolean): Promise<SourceResult | undefined> => {
     const searchStart = Date.now();
@@ -1733,7 +1754,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
             Boolean(lastDecoded?.hasNextPage) ||
             (lastDecoded?.rows ?? 0) >= ROW_LIMIT ||
             (bestCodeRel !== "equal" && bestCodeRel !== "alias");
-          if (!hasExpansionSignals) {
+          if (!hasExpansionSignals && !pendingTierVariant()) {
             stoppingReason = "confirmed_consolidated";
             return undefined;
           }
@@ -1750,7 +1771,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         Boolean(knownPrkHints.get(r.candidate.prk)?.ownStorePresent && (knownPrkHints.get(r.candidate.prk)?.externalCompetitorCount ?? 0) === 0));
       const needsExpansion =
         budgetExhaustedReason === "none" &&
-        (codeless ||
+        (codeless || pendingTierVariant() ||
           mode === "extended" ||
           Boolean(options.matchConfig?.preferBroadDiscovery) ||
           !bestOutcome.confident ||
@@ -1801,7 +1822,12 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
         if (blocked) return fail("SOURCE_UNAVAILABLE", "ترب دسترسی جستجو را محدود کرده است", { challenged: blocked.challenged, accessRestricted: true });
         recomputeRanking();
         if (outcomes.some((o) => o.abortedBudget)) break;
-        batch.forEach((a) => triedStrategies.add(a.strategy));
+        for (const action of batch) {
+          triedStrategies.add(action.strategy);
+          if (action.strategy === "sort_sellers" && streamLastPage.has(`${normalizeText(action.req.query)}|popularity|`)) {
+            expandedSellerStreams.add(action.streamKey);
+          }
+        }
         // متریک plateau بر پایهٔ بازده واقعی: PRKهای یکتای تازه + کاندیدهای امیدبخش؛ کشف PRK تازهٔ
         // کم‌اولویت، موج را «بی‌بازده» نمی‌شمارد و گسترشِ زنده را نمی‌کُشد. در ناحیهٔ continuation،
         // نخستین موج بدون PRK تازه پایان ادامه است.
@@ -1960,7 +1986,8 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
       if (inspectionRanks.get(prk)?.preferKnown) preferred.set(prk, known);
     }
     for (const item of scored) {
-      if (!picked.has(item.result.candidate.prk) && (item.result.status === "MATCH_CONFIRMED" || item.marketPriority)) {
+      const similarMarket = similarOnly && item.strongIdentity && item.sellers >= 2;
+      if (!picked.has(item.result.candidate.prk) && (item.result.status === "MATCH_CONFIRMED" || item.marketPriority || similarMarket)) {
         preferred.set(item.result.candidate.prk, item.result.candidate);
       }
     }
@@ -2209,7 +2236,7 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   await Promise.all([fast ? probeFastSeeds() : undefined, inspectShortlist(initialPlan)]);
   if (driftedPrks.size) {
     target.verifiedAliases = target.verifiedAliases?.filter((a) => !driftedPrks.has(a.sourcePrk));
-    queryPlan = buildSearchQueryPlan(options.productName, options.sku, target.verifiedAliases);
+    queryPlan = planDiscovery();
   }
   if (fast && !accessRestricted) {
     const noMarket = !inspected.some((item) => verifiedExternalOffers(item).some(isUsableSellerRow));
@@ -2244,24 +2271,19 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
   if (
     !fast && options.similar && !accessRestricted && searchTimeLeft > 0
   ) {
-    const rankSimilarSeeds = (): InspectedCard[] => {
-      const extCount = (item: InspectedCard) => buildItemPanelEvidence(item).uniqueExternalSellerCount;
-      const ownCount = (item: InspectedCard) => buildItemPanelEvidence(item).ownStoreOfferCount;
+    const rankSimilarSeeds = () => {
       const eligibleSeeds = inspected.filter((item) => !item.result.rejected && !item.result.hasConflict &&
         !driftedPrks.has(item.result.candidate.prk) && item.result.titleState === "present" &&
         (item.extraction === "extracted" || item.extraction === "empty"));
-      return [...eligibleSeeds].sort((a, b) => {
-        const tier = (item: InspectedCard) => {
-          if (verifiedOffers(item).length > 0 && extCount(item) <= 3) return 4;
-          if (ownCount(item) > 0 && extCount(item) === 0) return 3;
-          if (item.result.status === "REVIEW_REQUIRED" && extCount(item) > 0) return 2;
-          return 1;
-        };
-        const ta = tier(a);
-        const tb = tier(b);
-        if (tb !== ta) return tb - ta;
-        return (b.result.score ?? 0) - (a.result.score ?? 0);
-      });
+      return eligibleSeeds.map(item => {
+        const { uniqueExternalSellerCount: external, ownStoreOfferCount: own } = buildItemPanelEvidence(item);
+        const { candidate, score, status } = item.result;
+        const sellers = Math.max(external, candidate.sellerCount ?? 0, candidates.get(candidate.prk)?.card.sellerCount ?? 0);
+        const confirmed = resolveIdentity(item) === "MATCH_CONFIRMED";
+        const tier = verifiedOffers(item).length > 0 && external <= 3 ? 4
+          : own > 0 && external === 0 ? 3 : status === "REVIEW_REQUIRED" && external > 0 ? 2 : 1;
+        return { candidate, score, tier, sellers, confirmed };
+      }).sort((a, b) => b.tier - a.tier || b.score - a.score);
     };
 
     // §8/§11 سند رخداد — فروشندگان کارت‌های دارای مارکر خانوادهٔ حل‌نشده یا تعارض سخت، پوششِ بازارِ هدف نیستند
@@ -2269,11 +2291,11 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
     const aligned = inspected.filter((item) => item.parentGate !== "PARENT_HARD_CONFLICT" &&
       !(item.parentGate === "PARENT_AMBIGUOUS" && item.familyMarkers.length));
     const totalExternalCount = distinctSellerCount(aligned.flatMap(verifiedExternalOffers).filter(isUsableSellerRow));
-    const topSeed = rankSimilarSeeds()[0];
+    const seeds = rankSimilarSeeds();
     const fragmentedInspectedMarket = inspected.some((item) => (item.result.candidate.sellerCount ?? 1) <= 2);
     // پروب‌های similar از باقیماندهٔ بودجهٔ پایه + سهمیهٔ continuation واجدشرط استفاده می‌کنند (یک بودجهٔ محدود مشترک).
     searchSoftAllowance = budgets.searchContinuationRequests;
-    const shouldProbeSimilar = Boolean(topSeed && similarBudgetRoom() > 0);
+    const shouldProbeSimilar = seeds.length > 0 && similarBudgetRoom() > 0;
     const maxSimilarProbes = !shouldProbeSimilar ? 0 : directLookup ? 1
       : mode === "extended"
         ? Math.min(3, similarBudgetRoom())
@@ -2281,22 +2303,40 @@ export async function resolveTorobSource(options: DiscoveryOptions): Promise<Sou
           ? Math.min(2, similarBudgetRoom())
           : Math.min(1, similarBudgetRoom());
 
+    // Preserve the single-probe policy. With two probes, explore both sides of
+    // the market before newly returned cards can displace either original seed.
+    const mainMarket = maxSimilarProbes >= 2
+      ? seeds.filter(s => s.confirmed && s.sellers >= 4).sort((a, b) => b.sellers - a.sellers)[0]
+      : undefined;
+    const smallMarket = mainMarket && seeds.find(s => s.confirmed && s.sellers < 4);
+    const firstSeeds = [mainMarket, smallMarket].filter(s => s !== undefined && !probedSeedPrks.has(s.candidate.prk));
+    let pendingSimilarCards = false;
     while (
       probedSeedPrks.size < maxSimilarProbes &&
       similarBudgetRoom() > 0 &&
       searchTimeLeft > 0 && !accessRestricted
     ) {
-      const nextSeed = rankSimilarSeeds().find((s) => !probedSeedPrks.has(s.result.candidate.prk));
+      const nextSeed = firstSeeds.shift() ??
+        rankSimilarSeeds().find(s => !probedSeedPrks.has(s.candidate.prk));
       if (!nextSeed) break;
-      const seedPrk = nextSeed.result.candidate.prk;
-      const simDecoded = await probeSimilar(nextSeed.result.candidate);
+      const seedPrk = nextSeed.candidate.prk;
+      const inspectedBeforeProbe = inspected.length;
+      const simDecoded = await probeSimilar(nextSeed.candidate);
       if (!simDecoded) break;
       const simGain = ingestSimilar(simDecoded, seedPrk);
-      if (inspected.length < budgets.maxDetails && simDecoded.candidates.length) {
-        // Keep unused slots available to later seeds until the final backfill.
+      pendingSimilarCards ||= simDecoded.candidates.length > 0;
+      // Compare both result sets before a singleton can spend the last reserved slot.
+      if (firstSeeds.length) continue;
+      if (inspected.length < budgets.maxDetails && pendingSimilarCards) {
         await inspectShortlist(buildInspectionOrder({ similarOnly: reserveDetailSlotForSimilar }));
+        pendingSimilarCards = false;
       }
-      if (mode !== "extended" && simGain.newPromising > 0 && searchRequestsUsed === budgets.maxSearchRequests - 1) break;
+      const reservedSlotOpen = reserveDetailSlotForSimilar && inspected.length < budgets.maxDetails;
+      if (mode !== "extended" && simGain.newPromising > 0 && searchRequestsUsed === budgets.maxSearchRequests - 1 &&
+          !reservedSlotOpen && inspected.length > inspectedBeforeProbe) break;
+    }
+    if (pendingSimilarCards && !accessRestricted && inspected.length < budgets.maxDetails) {
+      await inspectShortlist(buildInspectionOrder({ similarOnly: reserveDetailSlotForSimilar }));
     }
   }
   if (reserveDetailSlotForSimilar && inspected.length < budgets.maxDetails && !accessRestricted) {

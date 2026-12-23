@@ -7,6 +7,7 @@ import { normalizeText, numberFromToken, NUMBER_WORDS } from "@/lib/pricing/matc
 export type QueryStrategy =
   | "exact"
   | "model_code"
+  | "sort_sellers"
   | "technical"
   | "brand"
   | "descriptor"
@@ -17,6 +18,8 @@ export type QueryStrategy =
 export interface PlannedSearchQuery {
   query: string;
   sort?: "sellers";
+  /** An inferred label is only a search hint, never a catalog brand. */
+  inferredModelVariant?: string;
   strategy: QueryStrategy;
   phase: "fast" | "expand";
   priority: number;
@@ -247,8 +250,9 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
   const rawCode = searchCodes.sort((a, b) => b.canon.length - a.canon.length)[0];
   const tiers = parsed.features.tier ?? [];
   const withTier = (code: string) => tiers.length ? [code, ...tiers].join(" ").toUpperCase() : code;
-  const original = rawCode && withTier(productName.split(/[\s،,;()[\]]+/)
+  const code = rawCode && (productName.split(/[\s،,;()[\]]+/)
     .find((word) => normalizeText(word).replace(/[^0-9a-z]/g, "").toUpperCase() === rawCode.canon) ?? rawCode.raw);
+  const original = code && withTier(code);
 
   add(coreName || productName, "exact", "fast", 100, true);
   const modelContext = brandEn ?? (tiers.length ? descriptors.find(word => /^[a-z]{3,}$/.test(word) && !tiers.includes(word)) : undefined);
@@ -258,7 +262,26 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
     add(precise, "model_code", "fast", 99, true);
     const lookup = plan.find(({ query }) => normalizeText(query) === normalizeText(precise));
     if (lookup) lookup.sort = "sellers";
-    if (tiers.length && brandFa) add(`${brandFa} ${original}`, "model_code", "fast", 98);
+    // A secondary spelling may already be the exact title. Upgrade that request in place.
+    const sellerVariant = (text: string, phase: PlannedSearchQuery["phase"], priority: number) => {
+      const existing = plan.find(({ query }) => normalizeText(query) === normalizeText(text));
+      if (existing) {
+        if (!existing.sort) {
+          existing.strategy = "sort_sellers";
+          existing.phase = phase;
+          existing.priority = priority;
+        }
+      } else {
+        add(text, "sort_sellers", phase, priority, true);
+      }
+    };
+    if (brandFa) sellerVariant(`${brandFa} ${original}`, tiers.length ? "fast" : "expand", 98);
+    if (tiers.length) {
+      const joined = [`${code}-${tiers[0]}`, ...tiers.slice(1)].join(" ").toUpperCase();
+      const variant = `${brandFa ?? modelContext} ${joined}`;
+      if (brand) sellerVariant(variant, "expand", 97);
+      else if (lookup) lookup.inferredModelVariant = variant;
+    }
   }
   for (const { value, kind } of verifiedAliases) {
     const query = kind === "commercial_name" ? [...headTokens, brandFa ?? brandEn, value].filter(Boolean).join(" ") : value;
@@ -490,6 +513,10 @@ export function buildSearchQueryPlan(productName: string, sku?: string | null, v
 export function buildSearchQueries(productName: string, sku?: string | null, verifiedAliases?: ProductIdentityMemory["verifiedAliases"]): string[] {
   const plan = buildSearchQueryPlan(productName, sku, verifiedAliases);
   const fast = plan.filter((item) => item.phase === "fast");
+  // The text-only caller cannot request alternate sort modes. Keep its original
+  // full-title, brand/model and bare-code lookups when all three are available.
+  const core = fast.filter((item) => item.strategy !== "sort_sellers");
+  if (core.length >= 3) return core.slice(0, 6).map(({ query }) => query);
   const selected = fast.length >= 3 || plan.length <= 6 ? (fast.length ? fast : plan) : plan;
   return selected.slice(0, 6).map(({ query }) => query);
 }

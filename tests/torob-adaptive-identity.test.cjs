@@ -1772,3 +1772,104 @@ test('searchCacheKey normalizes Persian/Arabic/ZWNJ/digit variants and discovery
   assert.equal(res.torob.coverage.candidatePrksInspected, 1)
   assert.ok(seenQueries.every((q) => !q.includes('وایرلس')), 'must not spend continuation searches on vocab once maxDetails is exhausted')
 })
+
+// Derive both spellings from the catalog fixture; no particular alias or PRK is required.
+const { brandDisplayAliases } = load('src/lib/pricing/match/lexicon.ts')
+const aliases = brandDisplayAliases(parseTitle(productName).brands[0])
+
+test('Persian seller search finds a local-only consolidated panel with and without a model tier', async () => {
+  for (const model of ['AZ91', 'AZ91 LITE']) {
+    const name = `دزدگیر اماکن ${aliases.fa} ${model}`
+    const single = panel('single', name)
+    const local = panel('local', `سیستم اعلام سرقت ${aliases.fa} ${model}`, 6)
+    const queries = []
+    const details = []
+    const source = await resolveTorobSource(fixture([], {
+      productName: name, matchConfig: {},
+      budgets: { maxSearchRequests: 4, searchContinuationRequests: 0, maxDetails: 1 },
+      search: async ({ query, sort }) => {
+        queries.push([query, sort])
+        const hit = query === `${aliases.fa} ${model}` && sort === 'sellers'
+        return { data: { results: [row(hit ? local : single)] } }
+      },
+      details: async ({ prk }) => { details.push(prk); return { data: prk === local.prk ? local : single } },
+    }))
+    for (const alias of [aliases.en, aliases.fa]) {
+      assert.equal(queries.filter(([q, sort]) => q === `${alias} ${model}` && sort === 'sellers').length, 1)
+    }
+    assert.ok(queries.length <= 4)
+    assert.deepEqual(details, [local.prk])
+    assert.equal(source.torob.identityStatus, 'MATCH_CONFIRMED')
+  }
+})
+
+test('hyphenated model-tier expansion survives an early consolidated match and runs once', async () => {
+  const name = `دزدگیر اماکن ${aliases.fa} AZ91 LITE`
+  const spaced = panel('spaced', name, 5)
+  const joined = panel('joined', name.replace('AZ91 LITE', 'AZ91-LITE'), 12)
+  const variant = `${aliases.fa} AZ91-LITE`
+  assert.ok(buildSearchQueryPlan(name).some(q => q.query === variant && q.phase === 'expand'))
+  const queries = []
+  const details = []
+  await resolveTorobSource(fixture([], {
+    productName: name, matchConfig: {},
+    budgets: { maxSearchRequests: 4, searchContinuationRequests: 0, maxDetails: 2 },
+    search: async ({ query, sort }) => {
+      queries.push([query, sort])
+      return { data: { results: [row(query === variant && sort === 'sellers' ? joined : spaced)] } }
+    },
+    details: async ({ prk }) => { details.push(prk); return { data: prk === joined.prk ? joined : spaced } },
+  }))
+  assert.deepEqual(queries.filter(([query]) => query === variant), [[variant, 'sellers']])
+  assert.deepEqual(details, [joined.prk, spaced.prk])
+})
+
+test('two distinct overflowing popularity streams get seller order within the base budget', async () => {
+  const name = `دزدگیر اماکن ${aliases.fa} AZ912 LITE`
+  const card = panel('base', name)
+  const calls = []
+  await resolveTorobSource(fixture([card], {
+    productName: name, matchConfig: {},
+    budgets: { maxSearchRequests: 8, searchContinuationRequests: 0, maxPagesPerQuery: 1 },
+    search: async ({ query, sort }) => {
+      calls.push([query, sort])
+      return { data: { results: [row(card)], has_next_page: sort === 'popularity', total_matches: 65 } }
+    },
+  }))
+  const popular = new Set(calls.filter(([, s]) => s === 'popularity').map(([q]) => q))
+  const repeats = calls.filter(([q, s]) => s === 'sellers' && popular.has(q))
+  assert.equal(repeats.length, 2)
+  assert.equal(new Set(repeats.map(([q]) => q)).size, 2)
+  assert.ok(calls.length <= 8)
+})
+
+test('similar probes cover the largest confirmed market and a small seed, reserving details for a new market', async () => {
+  const name = `دزدگیر اماکن ${aliases.fa} AZ91`
+  const large = panel('large', name, 6, 600000, { totalSellerCount: 70, sellerRows: 70 })
+  const medium = panel('medium', name, 5)
+  const small = [panel('one', name), panel('two', name)]
+  const other = panel('other', name, 15)
+  const single = panel('similar-single', name)
+  const conflict = panel('wrong', name.replace('AZ91', 'AZ92'), 1, 600000, { sellerRows: 200 })
+  const cards = [medium, ...small, large]
+  const seeds = []
+  const details = []
+  const source = await resolveTorobSource(fixture(cards, {
+    productName: name, matchConfig: {},
+    budgets: { maxDetails: 5, maxSearchRequests: 8, searchContinuationRequests: 0 },
+    similar: async ({ prk }) => {
+      seeds.push(prk)
+      return { data: { results: prk === large.prk ? [single, conflict, other].map(row) : [] } }
+    },
+    details: async ({ prk }) => {
+      details.push(prk)
+      return { data: [...cards, other, single, conflict].find(c => c.prk === prk) }
+    },
+  }))
+  assert.equal(seeds.length, 2)
+  assert.ok(seeds.includes(large.prk) && small.some(c => seeds.includes(c.prk)))
+  assert.equal(details.length, 5)
+  assert.equal(details.at(-1), other.prk)
+  assert.deepEqual(source.torob.newSimilarPrksInspected, [other.prk])
+  assert.ok(source.torob.selectedPanelPrks.includes(other.prk))
+})
