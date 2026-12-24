@@ -712,3 +712,79 @@ test('21. Live-like interactive density: diversity balances pagination/alt-wordi
   assert.ok(source.torob.coverage.similarProbesExecuted >= 1, 'similar_products probe must execute for fragmented primary (bounded ≤2 در تعاملی)')
   assert.ok(source.torob.search.queries.some((q) => q.query.includes('طرح بنزی')), 'alternative wording query must execute in Phase 2')
 })
+
+test('codeless searches keep the exact title and offer clean two- and three-word cores outside the catalog', () => {
+  for (const noun of ['بلندگو', 'ژرفاسنج']) {
+    const pair = noun + ' نوتاش'
+    const clean = pair + ' صدا بلند'
+    if (noun === 'ژرفاسنج') assert.equal(parseTitle(clean).head, null)
+    assert.deepEqual(parseTitle(clean).brands, [])
+    for (const title of [clean + ' درجه یک', clean + ' درجه ۱', clean + ' درجه 1', clean + ' درجه دو',
+      noun + ' فوق العاده نوتاش صدا بلند باکیفیت ممتاز اورجینال پرفروش وارداتی']) {
+      const [exact, ...rest] = buildSearchQueryPlan(title)
+      assert.deepEqual(exact, { query: title, strategy: 'exact', phase: 'fast', priority: 100 })
+      assert.ok(rest.some(q => q.query === clean && q.phase === 'fast'), title)
+      assert.ok(rest.some(q => q.query === pair && q.sort === 'sellers'), title)
+      assert.ok(rest.some(q => q.query === pair + ' صدا'), title)
+      assert.equal(new Set(rest.map(q => q.query)).size, rest.length)
+    }
+    const short = buildSearchQueryPlan(pair)
+    assert.deepEqual(short.map(q => q.sort ?? 'popularity'), ['popularity', 'sellers'])
+  }
+})
+
+test('siren phrases identify accessories and veto remote controls and alarm panels', () => {
+  for (const noun of ['بلندگو دزدگیر', 'آژیر دزدگیر', 'بلندگو آژیر', 'آژیر پیزو', 'بلندگو', 'آژیر', 'پیزو', 'هورن', 'siren', 'speaker']) {
+    assert.equal(parseTitle(noun).head?.cls, 'acc:siren', noun)
+  }
+  assert.ok(parseTitle('بلندگو').head.broad && parseTitle('speaker').head.broad)
+  for (const productName of ['بلندگو نوتاش', 'آژیر پیزو نوتاش']) {
+    for (const titleFa of ['ریموت نوتاش', 'پنل دزدگیر نوتاش']) {
+      const result = evaluateTorobCandidate({ productName }, { prk: 'conflict', titleFa, sellerCount: 200 })
+      assert.equal(result.status, 'IDENTITY_MISMATCH')
+      assert.ok(result.rejected && result.hasConflict)
+    }
+  }
+})
+
+test('search page metadata reports coverage separately from malformed rows and conflicting IDs', () => {
+  const { decodeTorobSearch } = loadTsModule('src/lib/sources/torob-payload.ts')
+  const products = Array.from({ length: 24 }, (_, i) => ({ prk: 'result-' + i }))
+  for (const [rows, count] of [[[], 0], [[], 3], [products.slice(0, 1), 1], [products.slice(0, 2), 8], [products, 26]]) {
+    const result = decodeTorobSearch({ data: { products: rows, page_count: count, has_next_page: false } }, 30)
+    assert.equal(result.issue, undefined)
+    assert.equal(result.rows, rows.length)
+    assert.equal(result.candidates.length, rows.length)
+    assert.equal(result.truncated, count > rows.length)
+  }
+  for (const invalid of [{ name_fa: 'بدون شناسه' }, { prk: 'first', url: 'https://torob.com/p/second/' }]) {
+    const result = decodeTorobSearch({ products: [products[0], invalid], page_count: 26, truncated: true }, 30)
+    assert.equal(result.issue, 'search_card_id_missing_or_conflicting')
+    assert.deepEqual(result.candidates.map(c => c.prk), ['result-0'])
+  }
+  assert.equal(decodeTorobSearch({ page_count: 0 }, 30).issue, 'search_schema')
+})
+
+test('empty pages leave room for a codeless seller search and real missing IDs still fail closed', async () => {
+  const { resolveTorobSource } = loadTsModule('src/lib/sources/torob-discovery.ts')
+  const productName = 'بلندگو نوتاش صدا بلند درجه یک'
+  const details = []
+  const run = products => resolveTorobSource({
+    productName, now: NOW, via: 'fixture', matchConfig: {},
+    budgets: { maxSearchRequests: 4, searchContinuationRequests: 0, maxDetails: 1 },
+    search: async ({ query, sort }) => ({
+      data: { products: query === 'بلندگو نوتاش' && sort === 'sellers' ? products : [], page_count: 25 },
+    }),
+    details: async ({ prk }) => {
+      details.push(prk)
+      return { data: { prk, titleFa: productName, offers: [], sellerRows: 0 } }
+    },
+    priceTrend: async () => null,
+  })
+  assert.equal((await run([])).torob.status, 'REVIEW_REQUIRED')
+  assert.equal((await run([{ name_fa: productName }])).torob.status, 'EXTRACTION_INCOMPLETE')
+  assert.deepEqual(details, [])
+  const found = await run([{ prk: 'market', name_fa: productName, shop_count: 12 }])
+  assert.notEqual(found.torob.status, 'EXTRACTION_INCOMPLETE')
+  assert.deepEqual(details, ['market'])
+})

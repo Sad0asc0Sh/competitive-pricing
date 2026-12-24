@@ -153,6 +153,13 @@ function isLowSignalQualifier(word, productClass) {
     return GENERIC_QUERY_QUALIFIERS.has(word) || Object.hasOwn(text_1.NUMBER_WORDS, word) ||
         (productClass === "acc:remote" && word === "میت");
 }
+// Only shorten search alternatives. Keep the original title for identity and exact search.
+function codelessQueryTokens(normalized, productClass) {
+    return normalized
+        .replace(/(^| )(?:درجه (?:یک|دو|اول|دوم|1|2)|با ?کیفیت|فوق ?العاده|اورجینال|اوریجینال|وارداتی|پر فروش)(?= |$)/gu, " ")
+        .split(/\s+/)
+        .filter(word => word && (0, descriptors_1.classifyDescriptorToken)(word, productClass).group !== "marketing");
+}
 function isSearchModelCode({ canon, inCompat }) {
     return !inCompat && (canon.length >= 5 || (canon.length >= 3 && /[a-z]/i.test(canon) && /\d/.test(canon)));
 }
@@ -311,8 +318,12 @@ function buildSearchQueryPlan(productName, sku, verifiedAliases = []) {
         return plan;
     }
     const head = headTokens;
-    const words = descriptors.slice(0, 3);
     const remote = parsed.head?.cls === "acc:remote";
+    const normalizedCore = (0, text_1.normalizeText)(coreName);
+    const tokens = rawCode ? [] : codelessQueryTokens(normalizedCore, profile.productClass);
+    const cleaned = tokens.join(" ");
+    const shortened = cleaned.length > 0 && cleaned !== normalizedCore;
+    const words = (shortened && !remote ? descriptors.filter(word => tokens.includes(word)) : descriptors).slice(0, 3);
     if (!remote && words.length && (brand || head.length)) {
         add([...head, brand, ...words].filter(Boolean).join(" "), "descriptor", "fast", 90);
     }
@@ -470,6 +481,29 @@ function buildSearchQueryPlan(productName, sku, verifiedAliases = []) {
         }
         if (brandFa && words.length) {
             add([...head, brandFa, ...words.slice(0, 2)].filter(Boolean).join(" "), "brand", "expand", 75);
+        }
+    }
+    // A broad head has no consumed tokens. Use the title order so unknown names
+    // and words omitted from the matcher descriptors stay together in search.
+    if (tokens.length && (!head.length || plan.length <= 1 || (shortened && !remote))) {
+        if (shortened)
+            add(cleaned, "alternative_wording", "fast", 96);
+        const hasDescriptor = words.some(word => !isLowSignalQualifier(word, profile.productClass));
+        if (tokens.length >= 2 && (!head.length || brand || hasDescriptor)) {
+            const pair = tokens.slice(0, 2).join(" ");
+            const triple = tokens.slice(0, 3).join(" ");
+            add(pair, "broad_fallback", "fast", 95);
+            if (tokens.length >= 3)
+                add(triple, "descriptor", "fast", 94);
+            // A noun phrase alone may fail the evidence check. Prefer the shortest admitted core.
+            const core = plan.find(item => (0, text_1.normalizeText)(item.query) === pair) ??
+                plan.find(item => (0, text_1.normalizeText)(item.query) === triple);
+            if (core?.strategy === "exact") {
+                plan.push({ query: core.query, strategy: "sort_sellers", phase: "expand", priority: 95, sort: "sellers" });
+            }
+            else if (core) {
+                core.sort = "sellers";
+            }
         }
     }
     return plan;

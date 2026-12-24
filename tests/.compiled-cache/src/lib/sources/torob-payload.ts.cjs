@@ -219,9 +219,9 @@ function decodeTorobSearch(payload, limit, requestedPage = 1) {
             imageUrls: readTorobImages(r),
         });
     }
+    // MCP counts raw page rows before projecting cards and applying its own limit.
+    // A gap indicates incomplete coverage, not an invalid ID in a returned row.
     const upstreamRowCount = countOf(data?.page_count) ?? rows.length;
-    if (Math.min(upstreamRowCount, limit) > rows.length)
-        unmapped += Math.min(upstreamRowCount, limit) - rows.length;
     const rawCats = Array.isArray(data?.suggested_categories)
         ? data.suggested_categories
         : Array.isArray(data?.categories) ? data.categories : [];
@@ -240,9 +240,9 @@ function decodeTorobSearch(payload, limit, requestedPage = 1) {
     const page = countOf(data?.page) ?? requestedPage;
     const hasNextPage = data?.has_next_page === true || (typeof data?.next === "string" && data.next.trim().length > 0);
     const totalMatches = countOf(data?.total_matches ?? data?.count);
-    const truncated = data?.truncated === true || rows.length > limit;
+    const truncated = data?.truncated === true || rows.length > limit || upstreamRowCount > rows.length;
     return {
-        rows: Math.max(rows.length, upstreamRowCount),
+        rows: rows.length,
         candidates,
         ...(unmapped ? { issue: "search_card_id_missing_or_conflicting" } : {}),
         page,
