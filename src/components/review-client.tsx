@@ -9,6 +9,7 @@ import { useRouter } from "next/navigation";
 import { useMemo, useState, useTransition } from "react";
 import {
   campaignLabel,
+  searchKey,
   faDate,
   faNum,
   pct,
@@ -18,9 +19,9 @@ import {
   torobStatusLabel,
   toman,
 } from "@/lib/format";
-import { DecisionActions, RelinkTorobAction, RunButton, safeJsonFetch } from "./actions";
+import { DecisionActions, RelinkTorobAction, safeJsonFetch } from "./actions";
 import { IconSearch } from "./icons";
-import { EmptyState, SegmentedTabs, useToast } from "./ui";
+import { ConfirmDialog, EmptyState, SegmentedTabs, useToast } from "./ui";
 
 export interface ReviewAlternativeScenario {
   finalPrice: number;
@@ -151,6 +152,8 @@ export function ReviewClient({
   const [tab, setTab] = useState<ReviewTab>("all_pending");
   const [query, setQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [editing, setEditing] = useState<number[]>([]);
+  const [confirmBulk, setConfirmBulk] = useState(false);
   const [bulkPending, startBulk] = useTransition();
   const [bulkProgress, setBulkProgress] = useState<string | null>(null);
 
@@ -169,31 +172,31 @@ export function ReviewClient({
   );
 
   const filteredPending = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = searchKey(query);
     return pendingItems.filter((item) => {
       if (tab === "ready" && (!item.readyForApproval || item.syncFailed)) return false;
       if (tab === "pending_review" && (item.status !== "pending_review" || item.syncFailed)) return false;
       if (tab === "sync_issues" && !item.syncFailed) return false;
       if (tab === "warnings" && !item.marketConflict && !item.isBelowFloor) return false;
-      if (q && !item.name.toLowerCase().includes(q) && !item.sku.toLowerCase().includes(q)) return false;
+      if (q && !searchKey(item.name).includes(q) && !searchKey(item.sku).includes(q)) return false;
       return true;
     });
   }, [pendingItems, tab, query]);
 
   const filteredRejected = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = searchKey(query);
     if (!q) return rejectedItems;
     return rejectedItems.filter(
-      (item) => item.name.toLowerCase().includes(q) || item.sku.toLowerCase().includes(q),
+      (item) => searchKey(item.name).includes(q) || searchKey(item.sku).includes(q),
     );
   }, [rejectedItems, query]);
 
   const selectableIds = useMemo(
     () =>
       filteredPending
-        .filter((x) => x.readyForApproval)
+        .filter((x) => x.readyForApproval && !editing.includes(x.id))
         .map((x) => x.id),
-    [filteredPending],
+    [filteredPending, editing],
   );
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selectedVisibleIds = useMemo(
@@ -221,6 +224,7 @@ export function ReviewClient({
         if (ok) okCount++;
         else errCount++;
       }
+      setConfirmBulk(false);
       setBulkProgress(null);
       setSelectedIds([]);
       if (errCount === 0) toast.success(`${faNum(okCount)} تصمیم با موفقیت تأیید و ارسال شد`);
@@ -233,18 +237,17 @@ export function ReviewClient({
     <div className="space-y-5 sm:space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0">
-          <h1 className="text-xl font-bold text-slate-900">صف بررسی قیمت‌ها</h1>
+          <h1 className="text-xl font-extrabold text-slate-900 sm:text-2xl">بررسی قیمت‌ها</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <RunButton label="استعلام ۵ محصول اول" className="btn-primary btn-sm" />
           <div className="relative w-full sm:w-56">
-            <IconSearch className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <IconSearch className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
               className="input pr-9 text-xs"
-              placeholder="جستجو (نام یا SKU)…"
+              aria-label="جستجوی قیمت‌ها" type="search" placeholder="نام یا کد محصول"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => { setQuery(e.target.value); setSelectedIds([]); setEditing([]); }}
             />
           </div>
         </div>
@@ -252,15 +255,26 @@ export function ReviewClient({
 
       <SegmentedTabs<ReviewTab>
         value={tab}
-        onChange={setTab}
+        onChange={(next) => { if (next !== tab) { setTab(next); setSelectedIds([]); setEditing([]); } }}
         items={[
-          { key: "all_pending", label: "همه صف قیمت‌گذاری", count: counts.all_pending },
-          { key: "ready", label: "آماده تأیید سریع", count: counts.ready },
+          { key: "all_pending", label: "همه صف", count: counts.all_pending },
+          { key: "ready", label: "آماده تأیید", count: counts.ready },
           { key: "pending_review", label: "در انتظار بررسی", count: counts.pending_review },
-          { key: "sync_issues", label: "خطای همگام‌سازی", count: counts.sync_issues },
+          { key: "sync_issues", label: "پیگیری ارسال", count: counts.sync_issues },
           { key: "warnings", label: "تعارض / زیر کف", count: counts.warnings },
-          { key: "rejected", label: "ردشده‌های ناظر", count: counts.rejected },
+          { key: "rejected", label: "ردشده‌ها", count: counts.rejected },
         ]}
+      />
+
+      <ConfirmDialog
+        open={confirmBulk}
+        title="تأیید گروهی قیمت‌ها"
+        description={`قیمت پیشنهادی ${faNum(selectedVisibleIds.length)} محصول انتخابی برای فروشگاه ارسال شود؟`}
+        tone="primary"
+        confirmLabel={bulkPending ? `در حال ارسال ${bulkProgress ?? ""}` : "تأیید و ارسال"}
+        busy={bulkPending}
+        onConfirm={runBulkApprove}
+        onCancel={() => setConfirmBulk(false)}
       />
 
       {tab !== "rejected" && selectableIds.length > 0 && (
@@ -288,13 +302,13 @@ export function ReviewClient({
           {selectedVisibleIds.length > 0 && (
             <button
               type="button"
-              onClick={runBulkApprove}
+              onClick={() => setConfirmBulk(true)}
               disabled={bulkPending}
               className="btn-success btn-sm text-xs"
             >
               {bulkPending
                 ? `در حال تأیید ${bulkProgress ?? ""}…`
-                : `✅ تأیید گروهی ${faNum(selectedVisibleIds.length)} مورد انتخاب‌شده`}
+                : `تأیید گروهی ${faNum(selectedVisibleIds.length)} مورد انتخاب‌شده`}
             </button>
           )}
         </div>
@@ -304,17 +318,18 @@ export function ReviewClient({
         <div className="space-y-4">
           {filteredPending.map((item) => {
             const blocked = item.inquiry && item.inquiry.status !== "MATCH_CONFIRMED";
-            const canBulkSelect = item.readyForApproval;
+            const canBulkSelect = item.readyForApproval && !editing.includes(item.id);
             const confPct = Math.round((item.confidence ?? 0) * 100);
             const quickPrices = buildQuickPrices(item);
             return (
               <div key={item.id} className="card space-y-3.5">
-                <div className="flex flex-col gap-3 border-b border-slate-100 pb-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="flex flex-col gap-3 border-b border-slate-100 pb-3 lg:flex-row lg:items-start lg:justify-between">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       {canBulkSelect && (
                         <input
                           type="checkbox"
+                          disabled={bulkPending}
                           checked={selectedSet.has(item.id)}
                           onChange={() => toggleSelect(item.id)}
                           aria-label={`انتخاب ${item.name}`}
@@ -331,12 +346,12 @@ export function ReviewClient({
                         {statusLabel[item.status] ?? item.status}
                       </span>
                       {item.readyForApproval && !item.syncFailed && (
-                        <span className="badge bg-emerald-100 text-emerald-800">✅ آماده تأیید سریع</span>
+                        <span className="badge bg-emerald-100 text-emerald-800">آماده تأیید</span>
                       )}
                       {item.isBelowFloor && (
-                        <span className="badge bg-rose-100 text-rose-800">⚠️ زیر کف سود</span>
+                        <span className="badge bg-rose-100 text-rose-800">زیر کف سود</span>
                       )}
-                      {item.effectiveCost <= 0 && <Link className="text-xs text-amber-800 underline" href={`/products/${item.productId}`}>ثبت بهای خرید</Link>}
+                      {item.effectiveCost <= 0 && <Link className="text-xs text-amber-800 underline" href={`/products/${item.productId}?tab=edit#edit-product`}>ثبت بهای خرید</Link>}
                       {item.marketConflict && (
                         <span className="badge bg-amber-100 text-amber-900">تعارض بازار</span>
                       )}
@@ -346,7 +361,7 @@ export function ReviewClient({
                         </span>
                       )}
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                       <span>
                         {item.sku} · تصمیم #{faNum(item.id)} · {faDate(item.createdAt)} ·{" "}
                         <OfferCounts inquiry={item.inquiry} used={item.offersUsed} total={item.offersTotal} />
@@ -360,6 +375,11 @@ export function ReviewClient({
 
                   {!blocked && <DecisionActions
                     decisionId={item.id}
+                    editing={editing.includes(item.id)}
+                    onEditingChange={open => {
+                      setEditing(ids => open ? [...ids, item.id] : ids.filter(id => id !== item.id));
+                      setSelectedIds(ids => ids.filter(id => id !== item.id));
+                    }}
                     force
                     hardFloor={item.effectiveFloor}
                     isBelowFloor={item.isBelowFloor || item.effectiveCost <= 0}
@@ -394,7 +414,7 @@ export function ReviewClient({
                 {!blocked && <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-bold text-indigo-950">📊 تحلیل آماری و ضریب خطا:</span>
+                      <span className="font-bold text-indigo-950">تحلیل آماری و ضریب خطا:</span>
                       <span
                         className={`badge ${
                           item.errorRiskPct <= 15
@@ -497,7 +517,7 @@ export function ReviewClient({
                             <span className="mr-1 text-[10px] text-slate-500">{c.sellerType === "in_person" ? "حضوری" : "اینترنتی"}</span>
                             {c.listingTitle && <div className="truncate" title={c.listingTitle}>{c.listingTitle}</div>}
                             {c.shopCity && (
-                              <span className={`mr-1 text-[10px] ${c.isLocalCity ? "font-bold text-indigo-700" : "text-slate-400"}`}>
+                              <span className={`mr-1 text-[10px] ${c.isLocalCity ? "font-bold text-indigo-700" : "text-slate-500"}`}>
                                 ({c.shopCity})
                               </span>
                             )}
@@ -515,7 +535,7 @@ export function ReviewClient({
 
                 {item.marketConflict && (
                   <p className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-6 text-rose-800">
-                    ⚠️ تعارض بازار: فروشنده‌ی «مشکوک پایین» زیر قیمت پیشنهادی ما هست — پیش از تأیید، رتبه‌ی ستون
+                    تعارض بازار: فروشنده‌ی «مشکوک پایین» زیر قیمت پیشنهادی ما هست — پیش از تأیید، رتبه‌ی ستون
                     «با مشکوک» را با رتبه‌ی رسمی مقایسه کنید.
                   </p>
                 )}
@@ -540,13 +560,13 @@ export function ReviewClient({
 
                 {item.supMsg && (
                   <p className="rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs leading-6 text-indigo-900">
-                    🛡️ ناظر: {item.supMsg}
+                    ناظر: {item.supMsg}
                   </p>
                 )}
 
                 {item.aiMsg && (
                   <p className="rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2.5 text-xs leading-6 text-slate-700">
-                    🤖 هوش مصنوعی: {item.aiMsg}
+                    هوش مصنوعی: {item.aiMsg}
                   </p>
                 )}
                 <TorobPanelComparison panels={item.inquiry?.panelEvidence} />
@@ -558,12 +578,9 @@ export function ReviewClient({
 
           {filteredPending.length === 0 && (
             <EmptyState
-              title={pendingItems.length === 0 ? "صف قیمت‌گذاری خالی است ✅" : "موردی مطابق فیلتر انتخاب‌شده یافت نشد"}
-              description={
-                pendingItems.length === 0
-                  ? "در حال حاضر همه تصمیم‌ها بررسی شده‌اند یا منتظر اجرای بعدی هستند."
-                  : "فیلتر یا عبارت جستجو را تغییر دهید."
-              }
+              title={pendingItems.length === 0 ? "صف بررسی خالی است" : "موردی با این مشخصات پیدا نشد"}
+              action={pendingItems.length === 0 ? <Link className="btn-secondary" href="/products">مشاهده محصولات</Link> :
+                <button className="btn-secondary" onClick={() => { setTab("all_pending"); setEditing([]); setQuery(""); }}>پاک کردن فیلترها</button>}
             />
           )}
 
@@ -572,17 +589,14 @@ export function ReviewClient({
         <div className="space-y-3">
           <div>
             <h2 className="text-base font-bold text-slate-900 sm:text-lg">
-              ردشده‌های اخیر ناظر (وارد فروشگاه نمی‌شوند)
+              قیمت‌های ردشدهٔ اخیر
             </h2>
-            <p className="mt-1 text-xs text-slate-500">
-              این تصمیم‌ها به‌خاطر امتیاز کل پایین‌تر از ۴۵٪ یا رد شدن در یکی از مقیاس‌های حیاتی متوقف شده‌اند؛ اگر پنل ترب انتخاب‌شده صحیح است با یک کلیک تأیید و استعلام مجدد بگیرید یا لینک دیگری ثبت کنید.
-            </p>
           </div>
           {filteredRejected.map((r) => (
             <RejectedCard key={r.id} item={r} />
           ))}
           {filteredRejected.length === 0 && (
-            <EmptyState title="مورد ردشده‌ای ثبت نشده است" />
+            <EmptyState title={query ? "موردی با این مشخصات پیدا نشد" : "مورد ردشده‌ای ثبت نشده است"} />
           )}
         </div>
       )}
@@ -637,7 +651,7 @@ function RejectedCard({ item }: { item: ReviewRejectedItem }) {
               </span>
             )}
           </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <span>
               {item.sku} · تصمیم #{faNum(item.id)} · {faDate(item.createdAt)} ·{" "}
               <OfferCounts inquiry={item.inquiry} used={item.offersUsed} total={item.offersTotal} />

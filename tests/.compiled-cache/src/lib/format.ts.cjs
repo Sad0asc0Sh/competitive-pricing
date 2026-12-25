@@ -3,6 +3,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.strategyLabel = exports.badgeThemeLabel = exports.campaignColor = exports.campaignShortLabel = exports.campaignLabel = exports.statusColor = exports.torobStatusLabel = exports.statusLabel = exports.faDate = exports.pct = exports.faNum = exports.toman = void 0;
 exports.parsePositiveInt = parsePositiveInt;
 exports.toIsoString = toIsoString;
+exports.searchKey = searchKey;
+exports.parseSelection = parseSelection;
 const toman = (n) => (n == null ? "—" : `${Math.round(n).toLocaleString("fa-IR")} تومان`);
 exports.toman = toman;
 const faNum = (n, digits = 0) => (n == null ? "—" : Number(n).toLocaleString("fa-IR", { maximumFractionDigits: digits }));
@@ -120,3 +122,24 @@ exports.strategyLabel = {
     no_data: "بدون داده",
     identity_unconfirmed: "نیازمند تأیید هویت",
 };
+/** Match Persian and Arabic keyboard variants and Latin product codes. */
+function searchKey(value) {
+    return value.toLowerCase()
+        .replace(/[يى]/g, "ی").replace(/ك/g, "ک")
+        .replace(/[۰-۹٠-٩]/g, (digit) => String(digit.charCodeAt(0) & 15))
+        .replace(/[\s\u200c]+/g, "");
+}
+/** Empty selections mean all hours/days, while an explicit zero is a valid selection. */
+function parseSelection(value, min, max) {
+    const tokens = value.split(/[,،]/).map(item => item.trim()).filter(Boolean);
+    const result = [];
+    for (const token of tokens) {
+        if (!/^[0-9۰-۹٠-٩]+$/.test(token))
+            return null;
+        const n = Number(searchKey(token));
+        if (!Number.isSafeInteger(n) || n < min || n > max)
+            return null;
+        result.push(n);
+    }
+    return [...new Set(result)];
+}

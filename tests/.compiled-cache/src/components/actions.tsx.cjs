@@ -27,12 +27,14 @@ async function safeJsonFetch(url, init) {
         const text = await res.text();
         let data = {};
         try {
-            data = text ? JSON.parse(text) : {};
+            data = JSON.parse(text);
+            if (!data || typeof data !== "object")
+                throw new Error();
         }
         catch {
-            data = { error: text ? text.slice(0, 180) : `پاسخ نامعتبر سرور (HTTP ${res.status})` };
+            return { ok: false, status: res.status, data: { error: `پاسخ نامعتبر سرور (HTTP ${res.status})` } };
         }
-        return { ok: res.ok, status: res.status, data };
+        return { ok: res.ok && data.ok !== false, status: res.status, data };
     }
     catch (e) {
         return {
@@ -42,17 +44,15 @@ async function safeJsonFetch(url, init) {
         };
     }
 }
-function RunButton({ productIds, forceDeepDiscovery, discoveryMode, cardRangeFrom, cardRangeTo, label = "اجرای استعلام", className = "btn-primary", onDone, }) {
+function RunButton({ productIds, forceDeepDiscovery, discoveryMode, category, disabled, cardRangeFrom, cardRangeTo, label = "اجرای استعلام", className = "btn-primary", onDone, }) {
     const router = (0, navigation_1.useRouter)();
     const toast = (0, ui_1.useToast)();
     const [pending, start] = (0, react_1.useTransition)();
     const [msg, setMsg] = (0, react_1.useState)(null);
-    return ((0, jsx_runtime_1.jsxs)("span", { className: "inline-flex max-w-full flex-wrap items-center gap-2", children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: className, disabled: pending, onClick: () => start(async () => {
+    const target = JSON.stringify({ productIds, cardRangeFrom, cardRangeTo, category });
+    return ((0, jsx_runtime_1.jsxs)("span", { className: "inline-flex max-w-full flex-wrap items-center gap-2", children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: className, disabled: pending || disabled || (!productIds?.length && (cardRangeFrom == null || cardRangeTo == null)), onClick: () => start(async () => {
                     setMsg(null);
-                    // برای جلوگیری از تایم‌اوت مرورگر، اگر دکمه کلی زده شد و هیچ رنجی مشخص نبود، ۵ کارت اول استعلام می‌شود
-                    const bodyPayload = !productIds?.length && cardRangeFrom == null && cardRangeTo == null
-                        ? { cardRangeFrom: 1, cardRangeTo: 5 }
-                        : { productIds, cardRangeFrom, cardRangeTo };
+                    const bodyPayload = { productIds, cardRangeFrom, cardRangeTo, category };
                     const { ok, data } = await safeJsonFetch("/api/runs", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
@@ -71,125 +71,62 @@ function RunButton({ productIds, forceDeepDiscovery, discoveryMode, cardRangeFro
                         const isSuccess = total > 0 &&
                             (failed === 0 || applied + pendingReview > 0) &&
                             !(skippedLocked > 0 && applied + pendingReview + failed === 0);
-                        setMsg({ ok: isSuccess, text, runId });
-                        if (isSuccess)
+                        setMsg({ ok: isSuccess, text, runId, target });
+                        if (isSuccess && onDone) {
                             toast.success(text);
-                        else
-                            toast.error(text);
-                        onDone?.();
+                            onDone();
+                        }
                     }
                     else {
                         const errText = String(data.error ?? "خطا در اجرای استعلام");
-                        setMsg({ ok: false, text: errText });
-                        toast.error(errText);
+                        setMsg({ ok: false, text: errText, target });
                     }
                     router.refresh();
-                }), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4 shrink-0" }), (0, jsx_runtime_1.jsx)("span", { children: pending ? "در حال استعلام…" : label })] }), msg && ((0, jsx_runtime_1.jsxs)("span", { className: `text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`, children: [msg.text, msg.runId && ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [" · ", (0, jsx_runtime_1.jsx)(link_1.default, { href: `/runs?run=${msg.runId}`, className: "underline hover:opacity-80", children: "\u0646\u062A\u0627\u06CC\u062C \u0648 \u0644\u06CC\u0646\u06A9 \u067E\u0646\u0644\u200C\u0647\u0627\u06CC \u062A\u0631\u0628 \u2190" })] }))] }))] }));
+                }), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4 shrink-0" }), (0, jsx_runtime_1.jsx)("span", { children: pending ? "در حال استعلام…" : label })] }), msg?.target === target && ((0, jsx_runtime_1.jsxs)("span", { role: "status", className: `text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`, children: [msg.text, msg.runId && ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [" · ", (0, jsx_runtime_1.jsx)(link_1.default, { href: `/runs?run=${msg.runId}`, className: "underline hover:opacity-80", children: "\u0645\u0634\u0627\u0647\u062F\u0647 \u0646\u062A\u06CC\u062C\u0647" })] }))] }))] }));
 }
-/**
- * نوار ابزار اجرای هوشمند روی یک رنج دلخواه از کارت‌ها + دکمه پاک‌سازی فوری دسته ۳ و ریست قفل ترب
- */
-function CardRangeRunner({ totalCards, defaultCollapsedOnMobile = false, }) {
-    const router = (0, navigation_1.useRouter)();
-    const toast = (0, ui_1.useToast)();
-    const [fromCard, setFromCard] = (0, react_1.useState)(1);
-    const [toCard, setToCard] = (0, react_1.useState)(Math.max(1, Math.min(3, totalCards || 3)));
+function CardRangeRunner({ totalCards, secondary = false }) {
+    const [open, setOpen] = (0, react_1.useState)(false);
+    const [from, setFrom] = (0, react_1.useState)("1");
+    const [to, setTo] = (0, react_1.useState)(String(Math.min(5, totalCards)));
     const [category, setCategory] = (0, react_1.useState)("");
-    const [pending, start] = (0, react_1.useTransition)();
-    const [msg, setMsg] = (0, react_1.useState)(null);
-    const [mobileOpen, setMobileOpen] = (0, react_1.useState)(!defaultCollapsedOnMobile);
-    const [cleanupConfirmOpen, setCleanupConfirmOpen] = (0, react_1.useState)(false);
-    const presets = [
-        [1, 3],
-        [1, 5],
-        [6, 10],
-        [11, 15],
-    ];
-    const runCleanup = () => start(async () => {
-        setMsg(null);
-        const { ok, data } = await safeJsonFetch("/api/campaigns/cleanup", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
-        });
-        const text = String(data.message ?? data.error ?? "پاک‌سازی انجام شد");
-        setMsg({ ok, text });
-        if (ok)
-            toast.success(text);
-        else
-            toast.error(text);
-        setCleanupConfirmOpen(false);
-        router.refresh();
-    });
-    return ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [(0, jsx_runtime_1.jsxs)("div", { className: "rounded-2xl border border-indigo-200/80 bg-indigo-50/50 p-3.5 sm:p-4", children: [(0, jsx_runtime_1.jsxs)("div", { className: "flex flex-wrap items-center justify-between gap-2", children: [(0, jsx_runtime_1.jsxs)("div", { className: "min-w-0 flex-1", children: [(0, jsx_runtime_1.jsx)("div", { className: "text-xs font-bold text-indigo-950 sm:text-sm", children: "\uD83C\uDFAF \u0627\u062C\u0631\u0627\u06CC \u0647\u062F\u0641\u0645\u0646\u062F \u06A9\u0641 \u0648 \u0633\u0642\u0641 + \u062A\u062E\u0641\u06CC\u0641 \u0631\u0648\u06CC \u0631\u0646\u062C\u06CC \u0627\u0632 \u06A9\u0627\u0631\u062A\u200C\u0647\u0627" }), (0, jsx_runtime_1.jsx)("div", { className: "mt-0.5 text-[11px] leading-5 text-slate-600 sm:text-xs", children: "\u0628\u0631\u0627\u06CC \u062C\u0644\u0648\u06AF\u06CC\u0631\u06CC \u0627\u0632 \u0686\u0627\u0644\u0634 \u06A9\u067E\u0686\u0627\u06CC \u062A\u0631\u0628 (HTTP 490)\u060C \u0627\u0633\u062A\u0639\u0644\u0627\u0645 \u0631\u0627 \u062F\u0631 \u062F\u0633\u062A\u0647\u200C\u0647\u0627\u06CC \u06F3 \u062A\u0627 \u06F5 \u06A9\u0627\u0631\u062A\u06CC \u0627\u062C\u0631\u0627 \u06A9\u0646\u06CC\u062F" })] }), defaultCollapsedOnMobile && ((0, jsx_runtime_1.jsxs)("button", { type: "button", onClick: () => setMobileOpen((o) => !o), "aria-expanded": mobileOpen, className: "btn-secondary btn-sm md:hidden", children: [(0, jsx_runtime_1.jsx)(icons_1.IconSliders, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: mobileOpen ? "بستن ابزار" : "تنظیم و اجرا" }), (0, jsx_runtime_1.jsx)(icons_1.IconChevronDown, { className: `h-3.5 w-3.5 transition-transform ${mobileOpen ? "rotate-180" : ""}` })] }))] }), (0, jsx_runtime_1.jsxs)("div", { className: `mt-3 space-y-3 ${mobileOpen ? "block" : "hidden md:block"}`, children: [(0, jsx_runtime_1.jsxs)("div", { className: "no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5", children: [(0, jsx_runtime_1.jsx)("span", { className: "shrink-0 text-[11px] font-medium text-slate-500", children: "\u0631\u0646\u062C \u0633\u0631\u06CC\u0639:" }), presets.map(([f, t]) => {
-                                        const clampedTo = totalCards > 0 ? Math.min(t, totalCards) : t;
-                                        if (totalCards > 0 && f > totalCards)
-                                            return null;
-                                        const isCurrent = fromCard === f && toCard === clampedTo;
-                                        return ((0, jsx_runtime_1.jsxs)("button", { type: "button", onClick: () => {
-                                                setFromCard(f);
-                                                setToCard(clampedTo);
-                                            }, className: `chip num min-h-8 text-[11px] ${isCurrent ? "chip-active" : ""}`, children: ["\u06A9\u0627\u0631\u062A #", f.toLocaleString("fa-IR"), " \u062A\u0627 #", clampedTo.toLocaleString("fa-IR")] }, `${f}-${t}`));
-                                    })] }), (0, jsx_runtime_1.jsxs)("div", { className: "grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-[110px_110px_minmax(150px,1fr)_auto_auto] lg:items-end", children: [(0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u0627\u0632 \u06A9\u0627\u0631\u062A #" }), (0, jsx_runtime_1.jsx)("input", { className: "input num", type: "number", min: 1, value: fromCard, onChange: (e) => setFromCard(Math.max(1, Number(e.target.value))) })] }), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u062A\u0627 \u06A9\u0627\u0631\u062A #" }), (0, jsx_runtime_1.jsx)("input", { className: "input num", type: "number", min: 1, value: toCard, onChange: (e) => setToCard(Math.max(1, Number(e.target.value))) })] }), (0, jsx_runtime_1.jsxs)("div", { className: "col-span-2 sm:col-span-2 lg:col-span-1", children: [(0, jsx_runtime_1.jsx)("label", { className: "label", children: "\u0641\u06CC\u0644\u062A\u0631 \u062F\u0633\u062A\u0647 (\u0627\u062E\u062A\u06CC\u0627\u0631\u06CC)" }), (0, jsx_runtime_1.jsx)("input", { className: "input", placeholder: "\u0647\u0645\u0647 \u062F\u0633\u062A\u0647\u200C\u0647\u0627", value: category, onChange: (e) => setCategory(e.target.value) })] }), (0, jsx_runtime_1.jsx)("div", { className: "col-span-2 sm:col-span-2 lg:col-span-1", children: (0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary w-full", disabled: pending, onClick: () => start(async () => {
-                                                setMsg(null);
-                                                const { ok, data } = await safeJsonFetch("/api/runs", {
-                                                    method: "POST",
-                                                    headers: { "Content-Type": "application/json" },
-                                                    body: JSON.stringify({
-                                                        cardRangeFrom: fromCard,
-                                                        cardRangeTo: toCard,
-                                                        category: category.trim() || undefined,
-                                                    }),
-                                                });
-                                                if (ok) {
-                                                    const runId = typeof data.runId === "number" ? data.runId : undefined;
-                                                    const applied = Number(data.applied ?? 0);
-                                                    const pendingReview = Number(data.pendingReview ?? 0);
-                                                    const failed = Number(data.failed ?? 0);
-                                                    const total = Number(data.total ?? 0);
-                                                    const skippedLocked = Number(data.skippedLocked ?? 0);
-                                                    const lastErr = typeof data.lastError === "string" && data.lastError ? ` — علت خطا: ${data.lastError}` : "";
-                                                    const lockNote = skippedLocked > 0 ? ` | ردشده (قفل): ${skippedLocked}` : "";
-                                                    const text = `کارت #${fromCard} تا #${toCard} بررسی شد → اعمال: ${applied} | صف بازبینی: ${pendingReview} | رد/خطا: ${failed}${lockNote}${lastErr}`;
-                                                    const isOk = total > 0 &&
-                                                        (failed === 0 || applied + pendingReview > 0) &&
-                                                        !(skippedLocked > 0 && applied + pendingReview + failed === 0);
-                                                    setMsg({ ok: isOk, text, runId });
-                                                    if (isOk)
-                                                        toast.success(text);
-                                                    else
-                                                        toast.error(text);
-                                                }
-                                                else {
-                                                    const errText = String(data.error ?? "خطا در اجرای رنج کارت‌ها");
-                                                    setMsg({ ok: false, text: errText });
-                                                    toast.error(errText);
-                                                }
-                                                router.refresh();
-                                            }), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4 shrink-0" }), (0, jsx_runtime_1.jsx)("span", { children: pending ? "در حال اجرا…" : `🔍 استعلام و پیشنهاد کارت #${fromCard} تا #${toCard}` })] }) }), (0, jsx_runtime_1.jsx)("div", { className: "col-span-2 sm:col-span-2 lg:col-span-1", children: (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary w-full text-xs", disabled: pending, onClick: () => setCleanupConfirmOpen(true), children: "\uD83E\uDDF9 \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u062F\u0633\u062A\u0647 \u06F3 + \u0631\u06CC\u0633\u062A \u0642\u0641\u0644 \u062A\u0631\u0628" }) })] }), msg && ((0, jsx_runtime_1.jsxs)("div", { className: `rounded-xl border px-3 py-2 text-xs font-medium break-words ${msg.ok
-                                    ? "border-emerald-300 bg-emerald-50 text-emerald-900"
-                                    : "border-rose-300 bg-rose-50 text-rose-900"}`, children: [(0, jsx_runtime_1.jsx)("span", { children: msg.text }), msg.runId && ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [" · ", (0, jsx_runtime_1.jsxs)(link_1.default, { href: `/runs?run=${msg.runId}`, className: "underline hover:opacity-80", children: ["\u0645\u0634\u0627\u0647\u062F\u0647 \u062C\u0632\u0626\u06CC\u0627\u062A \u0627\u062C\u0631\u0627 #", msg.runId.toLocaleString("fa-IR"), " \u2190"] })] }))] }))] })] }), (0, jsx_runtime_1.jsx)(ui_1.ConfirmDialog, { open: cleanupConfirmOpen, title: "\u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u062F\u0633\u062A\u0647 \u06F3 \u0648 \u0631\u06CC\u0633\u062A \u0642\u0641\u0644 \u062A\u0631\u0628", description: "\u06A9\u0627\u0631\u062A\u200C\u0647\u0627\u06CC\u06CC \u06A9\u0647 \u0628\u062F\u0648\u0646 \u0642\u06CC\u0645\u062A \u062E\u0631\u06CC\u062F \u0628\u0647 \u0627\u0634\u062A\u0628\u0627\u0647 \u0648\u0627\u0631\u062F \u062F\u0633\u062A\u0647 \u06F3 (\u0641\u0631\u0635\u062A \u0632\u0645\u0627\u0646\u200C\u062F\u0627\u0631) \u0634\u062F\u0647\u200C\u0627\u0646\u062F \u0627\u0632 \u062F\u06CC\u062A\u0627\u0628\u06CC\u0633 \u0648 \u0641\u0631\u0648\u0634\u06AF\u0627\u0647 \u0628\u0627\u0632\u06AF\u0631\u062F\u0627\u0646\u06CC \u0634\u062F\u0647 \u0648 \u0642\u0641\u0644 \u0645\u0648\u0642\u062A \u0627\u0633\u062A\u0639\u0644\u0627\u0645 \u062A\u0631\u0628 \u0631\u06CC\u0633\u062A \u0645\u06CC\u200C\u0634\u0648\u062F. \u0627\u062F\u0627\u0645\u0647 \u0645\u06CC\u200C\u062F\u0647\u06CC\u062F\u061F", confirmLabel: "\u062A\u0623\u06CC\u06CC\u062F \u0648 \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC", tone: "primary", busy: pending, onConfirm: runCleanup, onCancel: () => setCleanupConfirmOpen(false) })] }));
+    const start = Number(from);
+    const end = Number(to);
+    const valid = Number.isInteger(start) && Number.isInteger(end) && start > 0 && start <= end && end <= totalCards;
+    const presets = [[1, 3], [1, 5], [6, 10], [11, 15]].filter(([f, t]) => f <= totalCards && (t !== 5 || totalCards > 3));
+    if (!totalCards)
+        return null;
+    return ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: `${secondary ? "btn-secondary" : "btn-primary"} max-sm:flex-1`, "aria-haspopup": "dialog", onClick: () => setOpen(true), children: [(0, jsx_runtime_1.jsx)(icons_1.IconBolt, { className: "size-4" }), secondary ? "استعلام بازه‌ای" : "استعلام قیمت"] }), (0, jsx_runtime_1.jsx)(ui_1.ModalSheet, { open: open, onClose: () => setOpen(false), title: "\u0627\u0633\u062A\u0639\u0644\u0627\u0645 \u0642\u06CC\u0645\u062A \u0645\u062D\u0635\u0648\u0644\u0627\u062A", maxWidth: "sm", children: (0, jsx_runtime_1.jsxs)("div", { className: "space-y-4", children: [(0, jsx_runtime_1.jsx)("div", { className: "flex flex-wrap items-center gap-2", children: presets.map(([f, t]) => {
+                                const last = Math.min(t, totalCards);
+                                const selected = start === f && end === last;
+                                return ((0, jsx_runtime_1.jsxs)("button", { type: "button", "aria-pressed": selected, className: `chip ${selected ? "chip-active" : ""}`, onClick: () => { setFrom(String(f)); setTo(String(last)); }, children: [f.toLocaleString("fa-IR"), f !== last && ` تا ${last.toLocaleString("fa-IR")}`] }, t));
+                            }) }), (0, jsx_runtime_1.jsxs)("div", { className: "grid grid-cols-2 gap-3", children: [(0, jsx_runtime_1.jsxs)("label", { children: [(0, jsx_runtime_1.jsx)("span", { className: "label", children: "\u0627\u0632 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A" }), (0, jsx_runtime_1.jsx)("input", { className: "input", type: "number", min: 1, max: totalCards, value: from, onChange: e => setFrom(e.target.value) })] }), (0, jsx_runtime_1.jsxs)("label", { children: [(0, jsx_runtime_1.jsx)("span", { className: "label", children: "\u062A\u0627 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A" }), (0, jsx_runtime_1.jsx)("input", { className: "input", type: "number", min: 1, max: totalCards, value: to, onChange: e => setTo(e.target.value) })] })] }), !valid && (0, jsx_runtime_1.jsxs)("p", { role: "alert", className: "text-xs text-rose-700", children: ["\u0628\u0627\u0632\u0647 \u0631\u0627 \u0628\u0647 \u062A\u0631\u062A\u06CC\u0628 \u0627\u0632 \u06F1 \u062A\u0627 ", totalCards.toLocaleString("fa-IR"), " \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F."] }), (0, jsx_runtime_1.jsxs)("label", { className: "block", children: [(0, jsx_runtime_1.jsx)("span", { className: "label", children: "\u0646\u0627\u0645 \u062F\u0642\u06CC\u0642 \u062F\u0633\u062A\u0647\u200C\u0628\u0646\u062F\u06CC (\u0627\u062E\u062A\u06CC\u0627\u0631\u06CC)" }), (0, jsx_runtime_1.jsx)("input", { className: "input", placeholder: "\u0647\u0645\u0647 \u062F\u0633\u062A\u0647\u200C\u0647\u0627", value: category, onChange: e => setCategory(e.target.value) })] }), (0, jsx_runtime_1.jsx)("p", { className: "text-xs leading-6 text-slate-600", children: category.trim() ? "شماره‌ها در این بازه بر اساس محصولات فعال و نیازمند بررسی در همین دسته محاسبه می‌شوند." : "شماره‌ها مربوط به فهرست کامل محصولات هستند. محصولات متوقف استعلام نمی‌شوند." }), (0, jsx_runtime_1.jsx)(RunButton, { cardRangeFrom: start, cardRangeTo: end, category: category.trim() || undefined, label: "\u0634\u0631\u0648\u0639 \u0627\u0633\u062A\u0639\u0644\u0627\u0645", disabled: !valid })] }) })] }));
 }
-function DecisionActions({ decisionId, id, force = false, isBelowFloor = false, syncFailed = false, initialFinalPrice, initialBasePrice, initialDiscountPct, initialCampaignType, effectiveCost, hardFloor, quickPrices, }) {
+function DecisionActions({ decisionId, id, force = false, isBelowFloor = false, syncFailed = false, initialFinalPrice, initialBasePrice, initialDiscountPct, initialCampaignType, effectiveCost, hardFloor, quickPrices, onEditingChange, editing, }) {
     const targetId = decisionId ?? id ?? 0;
     const router = (0, navigation_1.useRouter)();
     const toast = (0, ui_1.useToast)();
     const [pending, start] = (0, react_1.useTransition)();
     const [msg, setMsg] = (0, react_1.useState)(null);
-    const [showEditPanel, setShowEditPanel] = (0, react_1.useState)(false);
+    const [internalEdit, setShowEditPanel] = (0, react_1.useState)(false);
+    const showEditPanel = !syncFailed && (editing ?? internalEdit);
+    const toggleEdit = (open) => {
+        setShowEditPanel(open);
+        onEditingChange?.(open);
+    };
     const [editFinalPrice, setEditFinalPrice] = (0, react_1.useState)(initialFinalPrice && initialFinalPrice > 0 ? String(Math.round(initialFinalPrice)) : "");
     const [useDiscount, setUseDiscount] = (0, react_1.useState)(Boolean((initialDiscountPct ?? 0) > 0 && (initialBasePrice ?? 0) > (initialFinalPrice ?? 0)));
     const [editDiscountPct, setEditDiscountPct] = (0, react_1.useState)(initialDiscountPct && initialDiscountPct > 0 ? String(Math.round(initialDiscountPct)) : "10");
     const [editCampaignType, setEditCampaignType] = (0, react_1.useState)(initialCampaignType ?? "none");
     const parsedFinal = Math.round(Number(editFinalPrice) || 0);
-    const parsedPct = useDiscount ? Math.max(1, Math.min(60, Math.round(Number(editDiscountPct) || 0))) : 0;
-    const previewBasePrice = useDiscount && parsedFinal > 0 && parsedPct > 0
+    const parsedPct = useDiscount ? Number(editDiscountPct) : 0;
+    const invalidDiscount = useDiscount && (!Number.isInteger(parsedPct) || parsedPct < 1 || parsedPct > 60);
+    const previewBasePrice = useDiscount && !invalidDiscount && parsedFinal > 0
         ? Math.round(parsedFinal / (1 - parsedPct / 100))
         : parsedFinal;
     const previewProfit = effectiveCost && effectiveCost > 0 && parsedFinal > 0 ? parsedFinal - effectiveCost : null;
     const effectiveBelowFloor = showEditPanel
-        ? !parsedFinal || !effectiveCost || parsedFinal <= effectiveCost || parsedFinal < (hardFloor ?? 0)
-        : isBelowFloor;
+        ? invalidDiscount || !parsedFinal || !Number.isInteger(Number(editFinalPrice)) || !effectiveCost || parsedFinal <= effectiveCost || parsedFinal < (hardFloor ?? 0)
+        : isBelowFloor || !initialFinalPrice;
     const act = (action) => {
         if (action !== "reject" && effectiveBelowFloor)
             return;
@@ -213,7 +150,7 @@ function DecisionActions({ decisionId, id, force = false, isBelowFloor = false, 
                 }),
             });
             if (ok)
-                setShowEditPanel(false);
+                toggleEdit(false);
             const text = String(data.message ?? (ok ? "انجام شد" : data.error ?? "خطا"));
             setMsg({ ok, text });
             if (ok)
@@ -223,13 +160,10 @@ function DecisionActions({ decisionId, id, force = false, isBelowFloor = false, 
             router.refresh();
         });
     };
-    return ((0, jsx_runtime_1.jsxs)("div", { className: "flex w-full flex-col items-stretch gap-2 sm:w-auto sm:items-end", children: [(0, jsx_runtime_1.jsxs)("div", { className: "flex flex-wrap items-center gap-2", children: [syncFailed ? ((0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary flex-1 text-xs sm:flex-initial", disabled: pending || effectiveBelowFloor, onClick: () => act("retry_sync"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: "\uD83D\uDD04 \u062A\u0644\u0627\u0634 \u0645\u062C\u062F\u062F \u0627\u0631\u0633\u0627\u0644 \u0628\u0647 \u0641\u0631\u0648\u0634\u06AF\u0627\u0647" })] })) : ((0, jsx_runtime_1.jsxs)("button", { type: "button", className: `flex-1 sm:flex-initial ${effectiveBelowFloor ? "btn-danger text-xs" : "btn-success"}`, disabled: pending || effectiveBelowFloor, onClick: () => act("approve"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: effectiveBelowFloor
-                                    ? "قیمت نیاز به اصلاح دارد"
-                                    : showEditPanel
-                                        ? "✅ ذخیره تغییرات و تأیید"
-                                        : "تأیید و اعمال" })] })), !syncFailed && ((0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 text-xs sm:flex-initial", disabled: pending, onClick: () => setShowEditPanel((s) => !s), children: "\u270F\uFE0F \u0648\u06CC\u0631\u0627\u06CC\u0634 \u0642\u06CC\u0645\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641" })), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 sm:flex-initial", disabled: pending, onClick: () => act("reject"), children: "\u0631\u062F" })] }), msg && ((0, jsx_runtime_1.jsx)("span", { className: `text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`, children: msg.text })), showEditPanel && !syncFailed && ((0, jsx_runtime_1.jsxs)("div", { className: "w-full space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-right sm:w-96", children: [(0, jsx_runtime_1.jsx)("div", { className: "text-xs font-bold text-indigo-900", children: "\u270F\uFE0F \u0648\u06CC\u0631\u0627\u06CC\u0634 \u062F\u0633\u062A\u06CC \u0642\u06CC\u0645\u062A \u06CC\u0648\u0632\u0631 \u0648 \u062A\u062E\u0641\u06CC\u0641 \u0646\u0645\u0627\u06CC\u0634\u06CC \u067E\u06CC\u0634 \u0627\u0632 \u0627\u0631\u0633\u0627\u0644 \u0628\u0647 \u0633\u0627\u06CC\u062A" }), quickPrices && quickPrices.length > 0 && ((0, jsx_runtime_1.jsx)("div", { className: "flex flex-wrap gap-1.5", children: quickPrices.map((qp) => ((0, jsx_runtime_1.jsxs)("button", { type: "button", onClick: () => setEditFinalPrice(String(Math.round(qp.price))), className: `rounded-lg border px-2 py-1 text-[11px] font-medium transition ${parsedFinal === Math.round(qp.price)
+    return ((0, jsx_runtime_1.jsxs)("div", { className: "flex w-full flex-col items-stretch gap-2 sm:w-auto sm:items-end", children: [!showEditPanel && (0, jsx_runtime_1.jsxs)("div", { className: "flex flex-wrap items-center gap-2", children: [syncFailed ? ((0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-primary flex-1 text-xs sm:flex-initial", disabled: pending || effectiveBelowFloor, onClick: () => act("retry_sync"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: "\u062A\u0644\u0627\u0634 \u0645\u062C\u062F\u062F \u0627\u0631\u0633\u0627\u0644 \u0628\u0647 \u0641\u0631\u0648\u0634\u06AF\u0627\u0647" })] })) : ((0, jsx_runtime_1.jsxs)("button", { type: "button", className: `flex-1 sm:flex-initial ${effectiveBelowFloor ? "btn-danger text-xs" : "btn-success"}`, disabled: pending || effectiveBelowFloor, onClick: () => act("approve"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: effectiveBelowFloor ? "قیمت نیاز به اصلاح دارد" : "تأیید و اعمال" })] })), !syncFailed && ((0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 text-xs sm:flex-initial", disabled: pending, onClick: () => toggleEdit(true), children: "\u0648\u06CC\u0631\u0627\u06CC\u0634 \u0642\u06CC\u0645\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641" })), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 sm:flex-initial", disabled: pending, onClick: () => act("reject"), children: "\u0631\u062F" })] }), msg && ((0, jsx_runtime_1.jsx)("span", { className: `text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`, children: msg.text })), showEditPanel && ((0, jsx_runtime_1.jsxs)("div", { className: "w-full space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-right sm:w-96", children: [(0, jsx_runtime_1.jsx)("div", { className: "text-xs font-bold text-indigo-900", children: "\u0648\u06CC\u0631\u0627\u06CC\u0634 \u0642\u06CC\u0645\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641" }), quickPrices && quickPrices.length > 0 && ((0, jsx_runtime_1.jsx)("div", { className: "flex flex-wrap gap-1.5", children: quickPrices.map((qp) => ((0, jsx_runtime_1.jsxs)("button", { type: "button", onClick: () => setEditFinalPrice(String(Math.round(qp.price))), className: `rounded-lg border px-2 py-1 text-[11px] font-medium transition ${parsedFinal === Math.round(qp.price)
                                 ? "border-indigo-500 bg-indigo-600 text-white"
-                                : "border-indigo-200 bg-white text-indigo-900 hover:bg-indigo-100"}`, children: [qp.label, ": ", Math.round(qp.price).toLocaleString("fa-IR")] }, `${qp.label}-${qp.price}`))) })), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label text-[11px]", children: "\u0642\u06CC\u0645\u062A \u0646\u0647\u0627\u06CC\u06CC \u0641\u0631\u0648\u0634 \u0628\u0647 \u06CC\u0648\u0632\u0631 (\u062A\u0648\u0645\u0627\u0646)" }), (0, jsx_runtime_1.jsx)("input", { type: "number", min: 1, className: "input num text-xs", value: editFinalPrice, onChange: (e) => setEditFinalPrice(e.target.value) })] }), (0, jsx_runtime_1.jsxs)("label", { className: "flex cursor-pointer items-center gap-2 text-xs text-slate-800", children: [(0, jsx_runtime_1.jsx)("input", { type: "checkbox", className: "h-4 w-4 rounded border-slate-300 text-indigo-600", checked: useDiscount, onChange: (e) => setUseDiscount(e.target.checked) }), (0, jsx_runtime_1.jsx)("span", { children: "\u0646\u0645\u0627\u06CC\u0634 \u062A\u062E\u0641\u06CC\u0641 \u062E\u0637\u200C\u062E\u0648\u0631\u062F\u0647 (\u0633\u0642\u0641 \u0645\u0639\u06CC\u0627\u0631 + \u062F\u0631\u0635\u062F \u062A\u062E\u0641\u06CC\u0641) \u062F\u0631 \u0633\u0627\u06CC\u062A" })] }), useDiscount && ((0, jsx_runtime_1.jsxs)("div", { className: "grid grid-cols-2 gap-2", children: [(0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label text-[11px]", children: "\u062F\u0631\u0635\u062F \u062A\u062E\u0641\u06CC\u0641 \u0646\u0645\u0627\u06CC\u0634\u06CC (\u066A)" }), (0, jsx_runtime_1.jsx)("input", { type: "number", min: 1, max: 60, className: "input num text-xs", value: editDiscountPct, onChange: (e) => setEditDiscountPct(e.target.value) })] }), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label text-[11px]", children: "\u0646\u0648\u0639 \u06A9\u0645\u067E\u06CC\u0646 \u0633\u0627\u06CC\u062A" }), (0, jsx_runtime_1.jsxs)("select", { className: "input text-xs", value: editCampaignType, onChange: (e) => setEditCampaignType(e.target.value), children: [(0, jsx_runtime_1.jsx)("option", { value: "none", children: "\u0639\u0627\u062F\u06CC (\u062E\u0637\u200C\u062E\u0648\u0631\u062F\u0647 \u0628\u062F\u0648\u0646 \u06A9\u0645\u067E\u06CC\u0646)" }), (0, jsx_runtime_1.jsx)("option", { value: "flash", children: "\u067E\u06CC\u0634\u0646\u0647\u0627\u062F \u0644\u062D\u0638\u0647\u200C\u0627\u06CC" }), (0, jsx_runtime_1.jsx)("option", { value: "featured", children: "\u067E\u06CC\u0634\u0646\u0647\u0627\u062F \u0634\u06AF\u0641\u062A\u200C\u0627\u0646\u06AF\u06CC\u0632" }), (0, jsx_runtime_1.jsx)("option", { value: "timed_sale", children: "\u0641\u0631\u0635\u062A \u0632\u0645\u0627\u0646\u200C\u062F\u0627\u0631" })] })] })] })), (0, jsx_runtime_1.jsxs)("div", { className: "rounded-lg bg-white/80 px-2.5 py-2 text-[11px] leading-5 text-slate-700", children: [(0, jsx_runtime_1.jsxs)("div", { children: ["\u0633\u0642\u0641 \u062E\u0637\u200C\u062E\u0648\u0631\u062F\u0647 \u0645\u062D\u0627\u0633\u0628\u0647\u200C\u0634\u062F\u0647:", " ", (0, jsx_runtime_1.jsx)("strong", { className: "num text-slate-900", children: previewBasePrice > 0 ? `${previewBasePrice.toLocaleString("fa-IR")} تومان` : "—" }), " ", useDiscount ? `(${parsedPct.toLocaleString("fa-IR")}٪ تخفیف)` : "(بدون تخفیف نمایشی)"] }), previewProfit !== null && ((0, jsx_runtime_1.jsxs)("div", { children: ["\u0633\u0648\u062F \u062E\u0627\u0644\u0635 \u062A\u062E\u0645\u06CC\u0646\u06CC \u0631\u0648\u06CC \u0642\u06CC\u0645\u062A \u0647\u0645\u06A9\u0627\u0631:", " ", (0, jsx_runtime_1.jsxs)("strong", { className: `num ${previewProfit > 0 ? "text-emerald-700" : "text-rose-700"}`, children: [previewProfit.toLocaleString("fa-IR"), " \u062A\u0648\u0645\u0627\u0646"] })] }))] }), (0, jsx_runtime_1.jsxs)("div", { className: "flex flex-wrap gap-2", children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: `flex-1 text-xs sm:flex-initial ${effectiveBelowFloor ? "btn-danger" : "btn-success"}`, disabled: pending || effectiveBelowFloor, onClick: () => act("approve"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: "\u2705 \u0630\u062E\u06CC\u0631\u0647 \u0648 \u062A\u0623\u06CC\u06CC\u062F \u0646\u0647\u0627\u06CC\u06CC" })] }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 text-xs sm:flex-initial", onClick: () => setShowEditPanel(false), children: "\u0628\u0633\u062A\u0646" })] })] }))] }));
+                                : "border-indigo-200 bg-white text-indigo-900 hover:bg-indigo-100"}`, children: [qp.label, ": ", Math.round(qp.price).toLocaleString("fa-IR")] }, `${qp.label}-${qp.price}`))) })), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label text-[11px]", children: "\u0642\u06CC\u0645\u062A \u0641\u0631\u0648\u0634 (\u062A\u0648\u0645\u0627\u0646)" }), (0, jsx_runtime_1.jsx)("input", { "aria-label": "\u0642\u06CC\u0645\u062A \u0641\u0631\u0648\u0634 (\u062A\u0648\u0645\u0627\u0646)", type: "number", min: 1, className: "input num text-xs", value: editFinalPrice, onChange: (e) => setEditFinalPrice(e.target.value) })] }), (0, jsx_runtime_1.jsxs)("label", { className: "flex cursor-pointer items-center gap-2 text-xs text-slate-800", children: [(0, jsx_runtime_1.jsx)("input", { type: "checkbox", className: "h-4 w-4 rounded border-slate-300 text-indigo-600", checked: useDiscount, onChange: (e) => setUseDiscount(e.target.checked) }), (0, jsx_runtime_1.jsx)("span", { children: "\u0646\u0645\u0627\u06CC\u0634 \u062A\u062E\u0641\u06CC\u0641 \u062E\u0637\u200C\u062E\u0648\u0631\u062F\u0647 (\u0633\u0642\u0641 \u0645\u0639\u06CC\u0627\u0631 + \u062F\u0631\u0635\u062F \u062A\u062E\u0641\u06CC\u0641) \u062F\u0631 \u0633\u0627\u06CC\u062A" })] }), useDiscount && ((0, jsx_runtime_1.jsxs)("div", { className: "grid grid-cols-2 gap-2", children: [(0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label text-[11px]", children: "\u062F\u0631\u0635\u062F \u062A\u062E\u0641\u06CC\u0641 \u0646\u0645\u0627\u06CC\u0634\u06CC (\u066A)" }), (0, jsx_runtime_1.jsx)("input", { type: "number", min: 1, max: 60, "aria-label": "\u062F\u0631\u0635\u062F \u062A\u062E\u0641\u06CC\u0641", className: "input num text-xs", value: editDiscountPct, onChange: (e) => setEditDiscountPct(e.target.value) })] }), (0, jsx_runtime_1.jsxs)("div", { children: [(0, jsx_runtime_1.jsx)("label", { className: "label text-[11px]", children: "\u0646\u0648\u0639 \u06A9\u0645\u067E\u06CC\u0646 \u0633\u0627\u06CC\u062A" }), (0, jsx_runtime_1.jsxs)("select", { className: "input text-xs", "aria-label": "\u0646\u0648\u0639 \u06A9\u0645\u067E\u06CC\u0646", value: editCampaignType, onChange: (e) => setEditCampaignType(e.target.value), children: [(0, jsx_runtime_1.jsx)("option", { value: "none", children: "\u0639\u0627\u062F\u06CC (\u062E\u0637\u200C\u062E\u0648\u0631\u062F\u0647 \u0628\u062F\u0648\u0646 \u06A9\u0645\u067E\u06CC\u0646)" }), (0, jsx_runtime_1.jsx)("option", { value: "flash", children: "\u067E\u06CC\u0634\u0646\u0647\u0627\u062F \u0644\u062D\u0638\u0647\u200C\u0627\u06CC" }), (0, jsx_runtime_1.jsx)("option", { value: "featured", children: "\u067E\u06CC\u0634\u0646\u0647\u0627\u062F \u0634\u06AF\u0641\u062A\u200C\u0627\u0646\u06AF\u06CC\u0632" }), (0, jsx_runtime_1.jsx)("option", { value: "timed_sale", children: "\u0641\u0631\u0635\u062A \u0632\u0645\u0627\u0646\u200C\u062F\u0627\u0631" })] })] })] })), (0, jsx_runtime_1.jsxs)("div", { className: "rounded-lg bg-white/80 px-2.5 py-2 text-[11px] leading-5 text-slate-700", children: [(0, jsx_runtime_1.jsxs)("div", { children: ["\u0633\u0642\u0641 \u062E\u0637\u200C\u062E\u0648\u0631\u062F\u0647 \u0645\u062D\u0627\u0633\u0628\u0647\u200C\u0634\u062F\u0647:", " ", (0, jsx_runtime_1.jsx)("strong", { className: "num text-slate-900", children: previewBasePrice > 0 ? `${previewBasePrice.toLocaleString("fa-IR")} تومان` : "—" }), " ", useDiscount ? `(${parsedPct.toLocaleString("fa-IR")}٪ تخفیف)` : "(بدون تخفیف نمایشی)"] }), previewProfit !== null && ((0, jsx_runtime_1.jsxs)("div", { children: ["\u0627\u062E\u062A\u0644\u0627\u0641 \u0628\u0627 \u0628\u0647\u0627\u06CC \u062E\u0631\u06CC\u062F:", " ", (0, jsx_runtime_1.jsxs)("strong", { className: `num ${previewProfit > 0 ? "text-emerald-700" : "text-rose-700"}`, children: [previewProfit.toLocaleString("fa-IR"), " \u062A\u0648\u0645\u0627\u0646"] })] }))] }), (0, jsx_runtime_1.jsxs)("div", { className: "flex flex-wrap gap-2", children: [effectiveBelowFloor && (0, jsx_runtime_1.jsx)("p", { role: "alert", className: "w-full text-xs leading-6 text-rose-700", children: invalidDiscount ? "درصد تخفیف باید عدد صحیح بین ۱ و ۶۰ باشد." : !effectiveCost ? "ابتدا بهای خرید را ثبت کنید." :
+                                    `حداقل قیمت فروش ${Math.max(effectiveCost + 1, hardFloor ?? 0).toLocaleString("fa-IR")} تومان است. قیمت را به تومان و بدون اعشار وارد کنید.` }), (0, jsx_runtime_1.jsxs)("button", { type: "button", className: `flex-1 text-xs sm:flex-initial ${effectiveBelowFloor ? "btn-danger" : "btn-success"}`, disabled: pending || effectiveBelowFloor, onClick: () => act("approve"), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-3.5 w-3.5" }), (0, jsx_runtime_1.jsx)("span", { children: "\u0630\u062E\u06CC\u0631\u0647 \u0648 \u062A\u0623\u06CC\u06CC\u062F \u0646\u0647\u0627\u06CC\u06CC" })] }), (0, jsx_runtime_1.jsx)("button", { type: "button", className: "btn-secondary flex-1 text-xs sm:flex-initial", disabled: pending, onClick: () => toggleEdit(false), children: "\u0628\u0633\u062A\u0646" })] })] }))] }));
 }
 function RelinkTorobAction({ decisionId, initialTorobUrl, canConfirmCurrent = false, }) {
     const router = (0, navigation_1.useRouter)();
@@ -281,7 +215,7 @@ function ProductStatusToggle({ id, status }) {
                 toast.error(String(data.error ?? "خطا در تغییر وضعیت محصول"));
             }
             router.refresh();
-        }), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: status === "paused" ? "فعال‌سازی" : "توقف قیمت‌گذاری" })] }));
+        }), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { className: "max-sm:text-xs", children: status === "paused" ? "فعال‌سازی" : "توقف قیمت‌گذاری" })] }));
 }
 function DeleteProductButton({ id, name }) {
     const router = (0, navigation_1.useRouter)();
@@ -300,5 +234,5 @@ function DeleteProductButton({ id, name }) {
             toast.error(String(data.error ?? "خطا در حذف محصول"));
         }
     });
-    return ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-danger", disabled: pending, onClick: () => setConfirmOpen(true), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: "\u062D\u0630\u0641" })] }), (0, jsx_runtime_1.jsx)(ui_1.ConfirmDialog, { open: confirmOpen, title: "\u062D\u0630\u0641 \u06A9\u0627\u0631\u062A \u0645\u062D\u0635\u0648\u0644", description: `آیا از حذف ${name ? `«${name}»` : "این محصول"} و تمام تاریخچه تصمیم‌های آن مطمئن هستید؟ این عمل قابل بازگشت نیست.`, confirmLabel: "\u0628\u0644\u0647\u060C \u062D\u0630\u0641 \u0634\u0648\u062F", tone: "danger", busy: pending, onConfirm: remove, onCancel: () => setConfirmOpen(false) })] }));
+    return ((0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, { children: [(0, jsx_runtime_1.jsxs)("button", { type: "button", className: "btn-secondary border-rose-200 text-rose-700 hover:bg-rose-50", disabled: pending, onClick: () => setConfirmOpen(true), children: [pending && (0, jsx_runtime_1.jsx)(icons_1.IconSpinner, { className: "h-4 w-4" }), (0, jsx_runtime_1.jsx)("span", { children: "\u062D\u0630\u0641 \u0645\u062D\u0635\u0648\u0644" })] }), (0, jsx_runtime_1.jsx)(ui_1.ConfirmDialog, { open: confirmOpen, title: "\u062D\u0630\u0641 \u06A9\u0627\u0631\u062A \u0645\u062D\u0635\u0648\u0644", description: `آیا از حذف ${name ? `«${name}»` : "این محصول"} و تمام تاریخچه تصمیم‌های آن مطمئن هستید؟ این عمل قابل بازگشت نیست.`, confirmLabel: "\u0628\u0644\u0647\u060C \u062D\u0630\u0641 \u0634\u0648\u062F", tone: "danger", busy: pending, onConfirm: remove, onCancel: () => setConfirmOpen(false) })] }));
 }

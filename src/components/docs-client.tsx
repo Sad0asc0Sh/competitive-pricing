@@ -39,7 +39,7 @@ export function DocsClient({ html, toc }: { html: string; toc: DocsTocItem[] }) 
           <div className="mt-8 border-t border-slate-100 pt-4">
             <button
               type="button"
-              onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+              onClick={() => window.scrollTo({ top: 0 })}
               className="btn-secondary btn-sm"
             >
               ↑ بازگشت به بالای صفحه
@@ -48,7 +48,7 @@ export function DocsClient({ html, toc }: { html: string; toc: DocsTocItem[] }) 
         </article>
 
         {toc.length > 0 && (
-          <aside className="card hidden xl:sticky xl:top-20 xl:block">
+          <aside className="card hidden xl:sticky xl:top-20 xl:block xl:max-h-[calc(100dvh-6rem)] xl:overflow-y-auto">
             <div className="mb-2.5 text-xs font-bold text-slate-900">فهرست سرفصل‌ها</div>
             {tocLinks}
           </aside>

@@ -179,3 +179,15 @@ test('GET /api/runs reads recorded decisions during a run and after completion',
     await db.delete(priceRuns).where(inArray(priceRuns.id, [run.id, emptyRun.id]))
   }
 })
+
+
+test('panel search accepts both keyboards and campaign selections distinguish empty fields from zero', () => {
+  const { parseSelection, searchKey } = loadTsModule('src/lib/format.ts')
+  assert.equal(searchKey('  كالا ی ۱۲٣ CP-۴  '), searchKey('کالا‌ي 123 cp-4'))
+  assert.deepEqual(parseSelection('', 0, 6), [])
+  assert.deepEqual(parseSelection('۰، ٦, 2,0,', 0, 6), [0, 6, 2])
+  assert.equal(parseSelection('0', 1, 100), null)
+  assert.equal(parseSelection('7, 24', 0, 23), null)
+  assert.equal(parseSelection('2.5', 0, 23), null)
+  assert.equal(parseSelection('1 9', 0, 23), null)
+})

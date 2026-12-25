@@ -199,7 +199,8 @@ export default async function ReviewPage() {
       );
 
       const readyForApproval = Boolean(
-        !isBelowFloor &&
+        (!inquiry || inquiry.status === "MATCH_CONFIRMED") &&
+          !isBelowFloor &&
           !syncFailed &&
           !d.marketConflict && !d.isSimulated && effectiveCost > 0 &&
           finalPrice > 0 &&

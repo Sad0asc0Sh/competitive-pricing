@@ -1,5 +1,6 @@
 "use client";
 
+import { createPortal } from "react-dom";
 import {
   createContext,
   useCallback,
@@ -40,6 +41,7 @@ const noopToast: ToastContextValue = {
   info: () => {},
 };
 
+const ToastHost = createContext<(host: HTMLDivElement | null) => void>(() => {});
 const ToastContext = createContext<ToastContextValue>(noopToast);
 
 export function useToast() {
@@ -47,6 +49,7 @@ export function useToast() {
 }
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [items, setItems] = useState<ToastItem[]>([]);
   const nextId = useRef(1);
   const timers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
@@ -89,11 +92,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [push],
   );
 
-  return (
-    <ToastContext.Provider value={value}>
-      {children}
+  const messages = (
       <div
-        className="pointer-events-none fixed inset-x-3.5 bottom-20 z-[70] flex flex-col gap-2 lg:bottom-6 lg:left-6 lg:right-auto lg:w-96"
+        className="pointer-events-none fixed inset-x-3.5 bottom-[calc(5rem+env(safe-area-inset-bottom))] z-[70] flex flex-col gap-2 lg:bottom-6 lg:left-6 lg:right-auto lg:w-96"
         aria-live="polite"
         aria-atomic="false"
       >
@@ -132,6 +133,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           );
         })}
       </div>
+  );
+
+  return (
+    <ToastContext.Provider value={value}>
+      <ToastHost.Provider value={setHost}>{children}</ToastHost.Provider>
+      {host ? createPortal(messages, host) : messages}
     </ToastContext.Provider>
   );
 }
@@ -152,6 +159,8 @@ export function ModalSheet({
   title,
   subtitle,
   maxWidth = "lg",
+  busy = false,
+  swipeToClose = false,
   children,
   footer,
 }: {
@@ -160,47 +169,44 @@ export function ModalSheet({
   title: string;
   subtitle?: string;
   maxWidth?: keyof typeof modalWidths;
+  busy?: boolean;
+  swipeToClose?: boolean;
   children: ReactNode;
   footer?: ReactNode;
 }) {
+  const touchY = useRef<number | null>(null);
+  const toastHost = useContext(ToastHost);
   const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
-    if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open, onClose]);
+    const node = dialog.current;
+    if (!open || !node) return;
+    node.showModal();
+    node.querySelector<HTMLElement>("[data-initial-focus]")?.focus();
+    return () => node.close();
+  }, [open]);
 
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-[65] flex items-end justify-center p-0 sm:items-center sm:p-4"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialog}
+      className={`fixed inset-x-0 top-auto bottom-0 mx-auto max-h-[90dvh] w-full max-w-full overflow-hidden rounded-t-3xl bg-white text-slate-900 shadow-2xl sm:inset-y-0 sm:my-auto sm:w-[calc(100%-2rem)] sm:rounded-2xl ${modalWidths[maxWidth]} animate-sheet-up`}
       aria-labelledby={titleId}
+      onCancel={(e) => { e.preventDefault(); if (!busy) onClose(); }}
+      onClick={(e) => { if (!busy && e.target === e.currentTarget) onClose(); }}
     >
-      <div
-        onClick={onClose}
-        className="fixed inset-0 bg-slate-900/55 backdrop-blur-[2px] transition-opacity"
-      />
-      <div
-        className={`relative z-10 flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-3xl border border-slate-200 bg-white shadow-2xl sm:rounded-2xl ${modalWidths[maxWidth]} animate-sheet-up`}
-      >
-        {/* دستگیره بصری شیت در موبایل */}
-        <div className="flex justify-center pt-2.5 pb-1 sm:hidden">
-          <span className="h-1 w-10 rounded-full bg-slate-300" />
-        </div>
-
-        <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-4 py-3 sm:px-5 sm:py-4">
+      <div className="flex max-h-[90dvh] flex-col">
+        <div
+          onTouchStart={e => { touchY.current = swipeToClose && e.touches.length === 1 ? e.touches[0].clientY : null; }}
+          onTouchEnd={e => {
+            if (!busy && touchY.current !== null && e.changedTouches[0].clientY - touchY.current > 60) onClose();
+            touchY.current = null;
+          }}
+          className={`relative flex items-start justify-between gap-3 border-b border-slate-100 px-4 py-3 sm:px-5 sm:py-4 ${swipeToClose ? "touch-none pt-5" : ""}`}
+        >
+          {swipeToClose && <span className="absolute top-2 left-1/2 h-1 w-10 -translate-x-1/2 rounded-full bg-slate-300" />}
           <div className="min-w-0">
             <h2 id={titleId} className="text-base font-bold text-slate-900">
               {title}
@@ -210,8 +216,9 @@ export function ModalSheet({
           <button
             type="button"
             onClick={onClose}
+            disabled={busy}
             aria-label="بستن پنجره"
-            className="btn-icon h-9 w-9 shrink-0"
+            className="btn-icon h-11 w-11 shrink-0"
           >
             <IconClose className="h-4 w-4" />
           </button>
@@ -227,7 +234,8 @@ export function ModalSheet({
           <div className="safe-bottom sm:hidden" />
         )}
       </div>
-    </div>
+      <div ref={toastHost} />
+    </dialog>
   );
 }
 
@@ -256,7 +264,7 @@ export function ConfirmDialog({
   onCancel: () => void;
 }) {
   return (
-    <ModalSheet open={open} onClose={busy ? () => {} : onCancel} title={title} maxWidth="sm">
+    <ModalSheet open={open} busy={busy} onClose={onCancel} title={title} maxWidth="sm">
       <p className="text-sm leading-7 text-slate-600">{description}</p>
       <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
         <button type="button" className="btn-secondary" disabled={busy} onClick={onCancel}>
@@ -393,7 +401,7 @@ export function CollapsibleSection({
 }
 
 /* =========================================================
- * ۶) تب‌های واکنش‌گرا (SegmentedTabs) با اسکرول لمسی روی موبایل
+ * ۶) انتخاب بخش در نمایشگرهای کوچک و بزرگ
  * =======================================================*/
 export type TabItem<T extends string = string> = {
   key: T;
@@ -415,8 +423,8 @@ export function SegmentedTabs<T extends string>({
 }) {
   return (
     <div
-      role="tablist"
-      className={`no-scrollbar flex items-center gap-1.5 overflow-x-auto rounded-2xl border border-slate-200/80 bg-slate-100/80 p-1.5 ${className}`}
+      role="group"
+      className={`grid grid-cols-2 gap-1.5 rounded-2xl border border-slate-200/80 bg-white p-1.5 sm:flex sm:flex-wrap ${className}`}
     >
       {items.map((item) => {
         const active = item.key === value;
@@ -424,13 +432,12 @@ export function SegmentedTabs<T extends string>({
           <button
             key={item.key}
             type="button"
-            role="tab"
-            aria-selected={active}
+            aria-pressed={active}
             onClick={() => onChange(item.key)}
-            className={`inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition sm:text-sm ${
+            className={`inline-flex min-h-11 flex-auto items-center justify-center gap-1.5 rounded-xl px-1.5 py-1.5 text-xs font-semibold transition sm:px-3 sm:text-sm ${
               active
-                ? "bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/70"
-                : "text-slate-600 hover:bg-white/60 hover:text-slate-900"
+                ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200"
+                : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
             }`}
           >
             {item.icon && <span className="shrink-0">{item.icon}</span>}

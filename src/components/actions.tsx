@@ -3,8 +3,8 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
-import { IconChevronDown, IconSliders, IconSpinner } from "./icons";
-import { ConfirmDialog, useToast } from "./ui";
+import { IconBolt, IconSpinner } from "./icons";
+import { ConfirmDialog, ModalSheet, useToast } from "./ui";
 
 export async function safeJsonFetch(
   url: string,
@@ -19,11 +19,12 @@ export async function safeJsonFetch(
     const text = await res.text();
     let data: Record<string, unknown> = {};
     try {
-      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      data = JSON.parse(text) as Record<string, unknown>;
+      if (!data || typeof data !== "object") throw new Error();
     } catch {
-      data = { error: text ? text.slice(0, 180) : `پاسخ نامعتبر سرور (HTTP ${res.status})` };
+      return { ok: false, status: res.status, data: { error: `پاسخ نامعتبر سرور (HTTP ${res.status})` } };
     }
-    return { ok: res.ok, status: res.status, data };
+    return { ok: res.ok && data.ok !== false, status: res.status, data };
   } catch (e) {
     return {
       ok: false,
@@ -37,6 +38,8 @@ export function RunButton({
   productIds,
   forceDeepDiscovery,
   discoveryMode,
+  category,
+  disabled,
   cardRangeFrom,
   cardRangeTo,
   label = "اجرای استعلام",
@@ -46,6 +49,8 @@ export function RunButton({
   productIds?: number[];
   forceDeepDiscovery?: boolean;
   discoveryMode?: "interactive" | "extended";
+  category?: string;
+  disabled?: boolean;
   cardRangeFrom?: number;
   cardRangeTo?: number;
   label?: string;
@@ -55,22 +60,19 @@ export function RunButton({
   const router = useRouter();
   const toast = useToast();
   const [pending, start] = useTransition();
-  const [msg, setMsg] = useState<{ ok: boolean; text: string; runId?: number } | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string; runId?: number; target: string } | null>(null);
+  const target = JSON.stringify({ productIds, cardRangeFrom, cardRangeTo, category });
 
   return (
     <span className="inline-flex max-w-full flex-wrap items-center gap-2">
       <button
         type="button"
         className={className}
-        disabled={pending}
+        disabled={pending || disabled || (!productIds?.length && (cardRangeFrom == null || cardRangeTo == null))}
         onClick={() =>
           start(async () => {
             setMsg(null);
-            // برای جلوگیری از تایم‌اوت مرورگر، اگر دکمه کلی زده شد و هیچ رنجی مشخص نبود، ۵ کارت اول استعلام می‌شود
-            const bodyPayload =
-              !productIds?.length && cardRangeFrom == null && cardRangeTo == null
-                ? { cardRangeFrom: 1, cardRangeTo: 5 }
-                : { productIds, cardRangeFrom, cardRangeTo };
+            const bodyPayload = { productIds, cardRangeFrom, cardRangeTo, category };
             const { ok, data } = await safeJsonFetch("/api/runs", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -90,14 +92,14 @@ export function RunButton({
                 total > 0 &&
                 (failed === 0 || applied + pendingReview > 0) &&
                 !(skippedLocked > 0 && applied + pendingReview + failed === 0);
-              setMsg({ ok: isSuccess, text, runId });
-              if (isSuccess) toast.success(text);
-              else toast.error(text);
-              onDone?.();
+              setMsg({ ok: isSuccess, text, runId, target });
+              if (isSuccess && onDone) {
+                toast.success(text);
+                onDone();
+              }
             } else {
               const errText = String(data.error ?? "خطا در اجرای استعلام");
-              setMsg({ ok: false, text: errText });
-              toast.error(errText);
+              setMsg({ ok: false, text: errText, target });
             }
             router.refresh();
           })
@@ -106,14 +108,14 @@ export function RunButton({
         {pending && <IconSpinner className="h-4 w-4 shrink-0" />}
         <span>{pending ? "در حال استعلام…" : label}</span>
       </button>
-      {msg && (
-        <span className={`text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`}>
+      {msg?.target === target && (
+        <span role="status" className={`text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`}>
           {msg.text}
           {msg.runId && (
             <>
               {" · "}
               <Link href={`/runs?run=${msg.runId}`} className="underline hover:opacity-80">
-                نتایج و لینک پنل‌های ترب ←
+                مشاهده نتیجه
               </Link>
             </>
           )}
@@ -123,222 +125,55 @@ export function RunButton({
   );
 }
 
-/**
- * نوار ابزار اجرای هوشمند روی یک رنج دلخواه از کارت‌ها + دکمه پاک‌سازی فوری دسته ۳ و ریست قفل ترب
- */
-export function CardRangeRunner({
-  totalCards,
-  defaultCollapsedOnMobile = false,
-}: {
-  totalCards: number;
-  defaultCollapsedOnMobile?: boolean;
-}) {
-  const router = useRouter();
-  const toast = useToast();
-  const [fromCard, setFromCard] = useState(1);
-  const [toCard, setToCard] = useState(Math.max(1, Math.min(3, totalCards || 3)));
+export function CardRangeRunner({ totalCards, secondary = false }: { totalCards: number; secondary?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [from, setFrom] = useState("1");
+  const [to, setTo] = useState(String(Math.min(5, totalCards)));
   const [category, setCategory] = useState("");
-  const [pending, start] = useTransition();
-  const [msg, setMsg] = useState<{ ok: boolean; text: string; runId?: number } | null>(null);
-  const [mobileOpen, setMobileOpen] = useState(!defaultCollapsedOnMobile);
-  const [cleanupConfirmOpen, setCleanupConfirmOpen] = useState(false);
-
-  const presets: Array<[number, number]> = [
-    [1, 3],
-    [1, 5],
-    [6, 10],
-    [11, 15],
-  ];
-
-  const runCleanup = () =>
-    start(async () => {
-      setMsg(null);
-      const { ok, data } = await safeJsonFetch("/api/campaigns/cleanup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const text = String(data.message ?? data.error ?? "پاک‌سازی انجام شد");
-      setMsg({ ok, text });
-      if (ok) toast.success(text);
-      else toast.error(text);
-      setCleanupConfirmOpen(false);
-      router.refresh();
-    });
-
+  const start = Number(from);
+  const end = Number(to);
+  const valid = Number.isInteger(start) && Number.isInteger(end) && start > 0 && start <= end && end <= totalCards;
+  const presets = [[1, 3], [1, 5], [6, 10], [11, 15]].filter(([f, t]) => f <= totalCards && (t !== 5 || totalCards > 3));
+  if (!totalCards) return null;
   return (
     <>
-      <div className="rounded-2xl border border-indigo-200/80 bg-indigo-50/50 p-3.5 sm:p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-bold text-indigo-950 sm:text-sm">
-              🎯 اجرای هدفمند کف و سقف + تخفیف روی رنجی از کارت‌ها
-            </div>
-            <div className="mt-0.5 text-[11px] leading-5 text-slate-600 sm:text-xs">
-              برای جلوگیری از چالش کپچای ترب (HTTP 490)، استعلام را در دسته‌های ۳ تا ۵ کارتی اجرا کنید
-            </div>
-          </div>
-
-          {defaultCollapsedOnMobile && (
-            <button
-              type="button"
-              onClick={() => setMobileOpen((o) => !o)}
-              aria-expanded={mobileOpen}
-              className="btn-secondary btn-sm md:hidden"
-            >
-              <IconSliders className="h-3.5 w-3.5" />
-              <span>{mobileOpen ? "بستن ابزار" : "تنظیم و اجرا"}</span>
-              <IconChevronDown className={`h-3.5 w-3.5 transition-transform ${mobileOpen ? "rotate-180" : ""}`} />
-            </button>
-          )}
-        </div>
-
-        <div className={`mt-3 space-y-3 ${mobileOpen ? "block" : "hidden md:block"}`}>
-          {/* میانبرهای سریع رنج کارت */}
-          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            <span className="shrink-0 text-[11px] font-medium text-slate-500">رنج سریع:</span>
+      <button type="button" className={`${secondary ? "btn-secondary" : "btn-primary"} max-sm:flex-1`}
+        aria-haspopup="dialog" onClick={() => setOpen(true)}>
+        <IconBolt className="size-4" />{secondary ? "استعلام بازه‌ای" : "استعلام قیمت"}
+      </button>
+      <ModalSheet open={open} onClose={() => setOpen(false)} title="استعلام قیمت محصولات" maxWidth="sm">
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
             {presets.map(([f, t]) => {
-              const clampedTo = totalCards > 0 ? Math.min(t, totalCards) : t;
-              if (totalCards > 0 && f > totalCards) return null;
-              const isCurrent = fromCard === f && toCard === clampedTo;
+              const last = Math.min(t, totalCards);
+              const selected = start === f && end === last;
               return (
-                <button
-                  key={`${f}-${t}`}
-                  type="button"
-                  onClick={() => {
-                    setFromCard(f);
-                    setToCard(clampedTo);
-                  }}
-                  className={`chip num min-h-8 text-[11px] ${isCurrent ? "chip-active" : ""}`}
-                >
-                  کارت #{f.toLocaleString("fa-IR")} تا #{clampedTo.toLocaleString("fa-IR")}
+                <button type="button" key={t} aria-pressed={selected} className={`chip ${selected ? "chip-active" : ""}`}
+                  onClick={() => { setFrom(String(f)); setTo(String(last)); }}>
+                  {f.toLocaleString("fa-IR")}{f !== last && ` تا ${last.toLocaleString("fa-IR")}`}
                 </button>
               );
             })}
           </div>
-
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-[110px_110px_minmax(150px,1fr)_auto_auto] lg:items-end">
-            <div>
-              <label className="label">از کارت #</label>
-              <input
-                className="input num"
-                type="number"
-                min={1}
-                value={fromCard}
-                onChange={(e) => setFromCard(Math.max(1, Number(e.target.value)))}
-              />
-            </div>
-            <div>
-              <label className="label">تا کارت #</label>
-              <input
-                className="input num"
-                type="number"
-                min={1}
-                value={toCard}
-                onChange={(e) => setToCard(Math.max(1, Number(e.target.value)))}
-              />
-            </div>
-            <div className="col-span-2 sm:col-span-2 lg:col-span-1">
-              <label className="label">فیلتر دسته (اختیاری)</label>
-              <input
-                className="input"
-                placeholder="همه دسته‌ها"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-              />
-            </div>
-            <div className="col-span-2 sm:col-span-2 lg:col-span-1">
-              <button
-                type="button"
-                className="btn-primary w-full"
-                disabled={pending}
-                onClick={() =>
-                  start(async () => {
-                    setMsg(null);
-                    const { ok, data } = await safeJsonFetch("/api/runs", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        cardRangeFrom: fromCard,
-                        cardRangeTo: toCard,
-                        category: category.trim() || undefined,
-                      }),
-                    });
-                    if (ok) {
-                      const runId = typeof data.runId === "number" ? data.runId : undefined;
-                      const applied = Number(data.applied ?? 0);
-                      const pendingReview = Number(data.pendingReview ?? 0);
-                      const failed = Number(data.failed ?? 0);
-                      const total = Number(data.total ?? 0);
-                      const skippedLocked = Number(data.skippedLocked ?? 0);
-                      const lastErr =
-                        typeof data.lastError === "string" && data.lastError ? ` — علت خطا: ${data.lastError}` : "";
-                      const lockNote = skippedLocked > 0 ? ` | ردشده (قفل): ${skippedLocked}` : "";
-                      const text = `کارت #${fromCard} تا #${toCard} بررسی شد → اعمال: ${applied} | صف بازبینی: ${pendingReview} | رد/خطا: ${failed}${lockNote}${lastErr}`;
-                      const isOk =
-                        total > 0 &&
-                        (failed === 0 || applied + pendingReview > 0) &&
-                        !(skippedLocked > 0 && applied + pendingReview + failed === 0);
-                      setMsg({ ok: isOk, text, runId });
-                      if (isOk) toast.success(text);
-                      else toast.error(text);
-                    } else {
-                      const errText = String(data.error ?? "خطا در اجرای رنج کارت‌ها");
-                      setMsg({ ok: false, text: errText });
-                      toast.error(errText);
-                    }
-                    router.refresh();
-                  })
-                }
-              >
-                {pending && <IconSpinner className="h-4 w-4 shrink-0" />}
-                <span>{pending ? "در حال اجرا…" : `🔍 استعلام و پیشنهاد کارت #${fromCard} تا #${toCard}`}</span>
-              </button>
-            </div>
-            <div className="col-span-2 sm:col-span-2 lg:col-span-1">
-              <button
-                type="button"
-                className="btn-secondary w-full text-xs"
-                disabled={pending}
-                onClick={() => setCleanupConfirmOpen(true)}
-              >
-                🧹 پاک‌سازی دسته ۳ + ریست قفل ترب
-              </button>
-            </div>
+          <div className="grid grid-cols-2 gap-3">
+            <label><span className="label">از شماره کارت</span>
+              <input className="input" type="number" min={1} max={totalCards} value={from} onChange={e => setFrom(e.target.value)} />
+            </label>
+            <label><span className="label">تا شماره کارت</span>
+              <input className="input" type="number" min={1} max={totalCards} value={to} onChange={e => setTo(e.target.value)} />
+            </label>
           </div>
-
-          {msg && (
-            <div
-              className={`rounded-xl border px-3 py-2 text-xs font-medium break-words ${
-                msg.ok
-                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
-                  : "border-rose-300 bg-rose-50 text-rose-900"
-              }`}
-            >
-              <span>{msg.text}</span>
-              {msg.runId && (
-                <>
-                  {" · "}
-                  <Link href={`/runs?run=${msg.runId}`} className="underline hover:opacity-80">
-                    مشاهده جزئیات اجرا #{msg.runId.toLocaleString("fa-IR")} ←
-                  </Link>
-                </>
-              )}
-            </div>
-          )}
+          {!valid && <p role="alert" className="text-xs text-rose-700">بازه را به ترتیب از ۱ تا {totalCards.toLocaleString("fa-IR")} وارد کنید.</p>}
+          <label className="block"><span className="label">نام دقیق دسته‌بندی (اختیاری)</span>
+            <input className="input" placeholder="همه دسته‌ها" value={category} onChange={e => setCategory(e.target.value)} />
+          </label>
+          <p className="text-xs leading-6 text-slate-600">
+            {category.trim() ? "شماره‌ها در این بازه بر اساس محصولات فعال و نیازمند بررسی در همین دسته محاسبه می‌شوند." : "شماره‌ها مربوط به فهرست کامل محصولات هستند. محصولات متوقف استعلام نمی‌شوند."}
+          </p>
+          <RunButton cardRangeFrom={start} cardRangeTo={end} category={category.trim() || undefined}
+            label="شروع استعلام" disabled={!valid} />
         </div>
-      </div>
-
-      <ConfirmDialog
-        open={cleanupConfirmOpen}
-        title="پاک‌سازی دسته ۳ و ریست قفل ترب"
-        description="کارت‌هایی که بدون قیمت خرید به اشتباه وارد دسته ۳ (فرصت زمان‌دار) شده‌اند از دیتابیس و فروشگاه بازگردانی شده و قفل موقت استعلام ترب ریست می‌شود. ادامه می‌دهید؟"
-        confirmLabel="تأیید و پاک‌سازی"
-        tone="primary"
-        busy={pending}
-        onConfirm={runCleanup}
-        onCancel={() => setCleanupConfirmOpen(false)}
-      />
+      </ModalSheet>
     </>
   );
 }
@@ -356,7 +191,11 @@ export function DecisionActions({
   effectiveCost,
   hardFloor,
   quickPrices,
+  onEditingChange,
+  editing,
 }: {
+  editing?: boolean;
+  onEditingChange?: (open: boolean) => void;
   decisionId?: number;
   id?: number;
   force?: boolean;
@@ -375,7 +214,12 @@ export function DecisionActions({
   const toast = useToast();
   const [pending, start] = useTransition();
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [showEditPanel, setShowEditPanel] = useState(false);
+  const [internalEdit, setShowEditPanel] = useState(false);
+  const showEditPanel = !syncFailed && (editing ?? internalEdit);
+  const toggleEdit = (open: boolean) => {
+    setShowEditPanel(open);
+    onEditingChange?.(open);
+  };
   const [editFinalPrice, setEditFinalPrice] = useState(
     initialFinalPrice && initialFinalPrice > 0 ? String(Math.round(initialFinalPrice)) : "",
   );
@@ -386,16 +230,17 @@ export function DecisionActions({
   const [editCampaignType, setEditCampaignType] = useState(initialCampaignType ?? "none");
 
   const parsedFinal = Math.round(Number(editFinalPrice) || 0);
-  const parsedPct = useDiscount ? Math.max(1, Math.min(60, Math.round(Number(editDiscountPct) || 0))) : 0;
+  const parsedPct = useDiscount ? Number(editDiscountPct) : 0;
+  const invalidDiscount = useDiscount && (!Number.isInteger(parsedPct) || parsedPct < 1 || parsedPct > 60);
   const previewBasePrice =
-    useDiscount && parsedFinal > 0 && parsedPct > 0
+    useDiscount && !invalidDiscount && parsedFinal > 0
       ? Math.round(parsedFinal / (1 - parsedPct / 100))
       : parsedFinal;
   const previewProfit =
     effectiveCost && effectiveCost > 0 && parsedFinal > 0 ? parsedFinal - effectiveCost : null;
   const effectiveBelowFloor = showEditPanel
-    ? !parsedFinal || !effectiveCost || parsedFinal <= effectiveCost || parsedFinal < (hardFloor ?? 0)
-    : isBelowFloor;
+    ? invalidDiscount || !parsedFinal || !Number.isInteger(Number(editFinalPrice)) || !effectiveCost || parsedFinal <= effectiveCost || parsedFinal < (hardFloor ?? 0)
+    : isBelowFloor || !initialFinalPrice;
   const act = (action: "approve" | "reject" | "retry_sync") => {
     if (action !== "reject" && effectiveBelowFloor) return;
     const editPayload =
@@ -419,7 +264,7 @@ export function DecisionActions({
           ...editPayload,
         }),
       });
-      if (ok) setShowEditPanel(false);
+      if (ok) toggleEdit(false);
       const text = String(data.message ?? (ok ? "انجام شد" : data.error ?? "خطا"));
       setMsg({ ok, text });
       if (ok) toast.success(text);
@@ -430,7 +275,7 @@ export function DecisionActions({
 
   return (
     <div className="flex w-full flex-col items-stretch gap-2 sm:w-auto sm:items-end">
-      <div className="flex flex-wrap items-center gap-2">
+      {!showEditPanel && <div className="flex flex-wrap items-center gap-2">
         {syncFailed ? (
           <button
             type="button"
@@ -439,7 +284,7 @@ export function DecisionActions({
             onClick={() => act("retry_sync")}
           >
             {pending && <IconSpinner className="h-3.5 w-3.5" />}
-            <span>🔄 تلاش مجدد ارسال به فروشگاه</span>
+            <span>تلاش مجدد ارسال به فروشگاه</span>
           </button>
         ) : (
           <button
@@ -450,11 +295,7 @@ export function DecisionActions({
           >
             {pending && <IconSpinner className="h-3.5 w-3.5" />}
             <span>
-              {effectiveBelowFloor
-                ? "قیمت نیاز به اصلاح دارد"
-                : showEditPanel
-                  ? "✅ ذخیره تغییرات و تأیید"
-                  : "تأیید و اعمال"}
+              {effectiveBelowFloor ? "قیمت نیاز به اصلاح دارد" : "تأیید و اعمال"}
             </span>
           </button>
         )}
@@ -463,9 +304,9 @@ export function DecisionActions({
             type="button"
             className="btn-secondary flex-1 text-xs sm:flex-initial"
             disabled={pending}
-            onClick={() => setShowEditPanel((s) => !s)}
+            onClick={() => toggleEdit(true)}
           >
-            ✏️ ویرایش قیمت و تخفیف
+            ویرایش قیمت و تخفیف
           </button>
         )}
         <button
@@ -476,7 +317,7 @@ export function DecisionActions({
         >
           رد
         </button>
-      </div>
+      </div>}
 
       {msg && (
         <span className={`text-xs font-medium break-words ${msg.ok ? "text-emerald-700" : "text-rose-700"}`}>
@@ -484,10 +325,10 @@ export function DecisionActions({
         </span>
       )}
 
-      {showEditPanel && !syncFailed && (
+      {showEditPanel && (
         <div className="w-full space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-right sm:w-96">
           <div className="text-xs font-bold text-indigo-900">
-            ✏️ ویرایش دستی قیمت یوزر و تخفیف نمایشی پیش از ارسال به سایت
+            ویرایش قیمت و تخفیف
           </div>
           {quickPrices && quickPrices.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
@@ -508,8 +349,9 @@ export function DecisionActions({
             </div>
           )}
           <div>
-            <label className="label text-[11px]">قیمت نهایی فروش به یوزر (تومان)</label>
+            <label className="label text-[11px]">قیمت فروش (تومان)</label>
             <input
+              aria-label="قیمت فروش (تومان)"
               type="number"
               min={1}
               className="input num text-xs"
@@ -534,6 +376,7 @@ export function DecisionActions({
                   type="number"
                   min={1}
                   max={60}
+                  aria-label="درصد تخفیف"
                   className="input num text-xs"
                   value={editDiscountPct}
                   onChange={(e) => setEditDiscountPct(e.target.value)}
@@ -543,6 +386,7 @@ export function DecisionActions({
                 <label className="label text-[11px]">نوع کمپین سایت</label>
                 <select
                   className="input text-xs"
+                  aria-label="نوع کمپین"
                   value={editCampaignType}
                   onChange={(e) => setEditCampaignType(e.target.value)}
                 >
@@ -564,7 +408,7 @@ export function DecisionActions({
             </div>
             {previewProfit !== null && (
               <div>
-                سود خالص تخمینی روی قیمت همکار:{" "}
+                اختلاف با بهای خرید:{" "}
                 <strong className={`num ${previewProfit > 0 ? "text-emerald-700" : "text-rose-700"}`}>
                   {previewProfit.toLocaleString("fa-IR")} تومان
                 </strong>
@@ -572,6 +416,10 @@ export function DecisionActions({
             )}
           </div>
           <div className="flex flex-wrap gap-2">
+            {effectiveBelowFloor && <p role="alert" className="w-full text-xs leading-6 text-rose-700">
+              {invalidDiscount ? "درصد تخفیف باید عدد صحیح بین ۱ و ۶۰ باشد." : !effectiveCost ? "ابتدا بهای خرید را ثبت کنید." :
+              `حداقل قیمت فروش ${Math.max(effectiveCost + 1, hardFloor ?? 0).toLocaleString("fa-IR")} تومان است. قیمت را به تومان و بدون اعشار وارد کنید.`}
+            </p>}
             <button
               type="button"
               className={`flex-1 text-xs sm:flex-initial ${effectiveBelowFloor ? "btn-danger" : "btn-success"}`}
@@ -579,12 +427,13 @@ export function DecisionActions({
               onClick={() => act("approve")}
             >
               {pending && <IconSpinner className="h-3.5 w-3.5" />}
-              <span>✅ ذخیره و تأیید نهایی</span>
+              <span>ذخیره و تأیید نهایی</span>
             </button>
             <button
               type="button"
               className="btn-secondary flex-1 text-xs sm:flex-initial"
-              onClick={() => setShowEditPanel(false)}
+              disabled={pending}
+              onClick={() => toggleEdit(false)}
             >
               بستن
             </button>
@@ -703,7 +552,7 @@ export function ProductStatusToggle({ id, status }: { id: number; status: string
       }
     >
       {pending && <IconSpinner className="h-4 w-4" />}
-      <span>{status === "paused" ? "فعال‌سازی" : "توقف قیمت‌گذاری"}</span>
+      <span className="max-sm:text-xs">{status === "paused" ? "فعال‌سازی" : "توقف قیمت‌گذاری"}</span>
     </button>
   );
 }
@@ -731,12 +580,12 @@ export function DeleteProductButton({ id, name }: { id: number; name?: string })
     <>
       <button
         type="button"
-        className="btn-danger"
+        className="btn-secondary border-rose-200 text-rose-700 hover:bg-rose-50"
         disabled={pending}
         onClick={() => setConfirmOpen(true)}
       >
         {pending && <IconSpinner className="h-4 w-4" />}
-        <span>حذف</span>
+        <span>حذف محصول</span>
       </button>
 
       <ConfirmDialog

@@ -1,6 +1,6 @@
 "use client";
 
-import { IconBolt, IconEye, IconEyeOff, IconShield, IconSpinner } from "@/components/icons";
+import { BrandMark, IconEye, IconEyeOff, IconShield, IconSpinner } from "@/components/icons";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState, useTransition } from "react";
 
@@ -44,10 +44,8 @@ function LoginForm() {
         className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 shadow-xl shadow-slate-200/60 sm:p-8"
       >
         <div className="mb-6 flex flex-col items-center text-center">
-          <span className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-200">
-            <IconBolt className="h-6 w-6" />
-          </span>
-          <h1 className="text-lg font-extrabold text-slate-900">ورود به پنل قیمت‌گذار هوشمند</h1>
+          <div className="mb-4"><BrandMark /></div>
+          <h1 className="text-lg font-extrabold text-slate-900">ورود به قیمت‌گذار هوشمند</h1>
           <p className="mt-1 flex items-center gap-1 text-xs text-slate-500">
             <IconShield className="h-3.5 w-3.5" />
             این بخش فقط برای مدیر سیستم است

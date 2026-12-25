@@ -2,28 +2,29 @@
 
 @layer base {
   :root {
-    font-family: Vazirmatn, "Segoe UI", Tahoma, sans-serif;
-    --brand: #4f46e5;
-    --brand-strong: #4338ca;
-    --surface: #ffffff;
-    --border: #e2e8f0;
+    font-family: "Vazirmatn Variable", "Segoe UI", Tahoma, sans-serif;
+    accent-color: var(--color-indigo-600);
+    scroll-padding-top: calc(5rem + env(safe-area-inset-top));
+    scroll-padding-bottom: calc(5rem + env(safe-area-inset-bottom));
   }
 
   html {
     scroll-behavior: smooth;
-    overflow-x: clip;
     max-width: 100%;
     -webkit-text-size-adjust: 100%;
   }
 
   body {
-    font-family: Vazirmatn, "Segoe UI", Tahoma, sans-serif;
+    font-family: "Vazirmatn Variable", "Segoe UI", Tahoma, sans-serif;
     text-rendering: optimizeLegibility;
-    overflow-x: clip;
     max-width: 100%;
     -webkit-tap-highlight-color: transparent;
   }
 
+  button:enabled, select:enabled, summary { cursor: pointer; }
+  :focus-visible { outline: 3px solid #8e86ff; outline-offset: 2px; }
+  main, dialog { overflow-wrap: anywhere; }
+  main > div > div h1 { line-height: 1.6; }
   button,
   a,
   select,
@@ -77,7 +78,7 @@
 
   /* ---------- کارت ---------- */
   .card {
-    @apply min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] sm:p-5;
+    @apply min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-[0_3px_10px_#20294d05] sm:p-5;
   }
 
   /* ---------- دکمه‌ها ---------- */
@@ -86,13 +87,13 @@
   .btn-danger,
   .btn-success,
   .btn-ghost {
-    @apply inline-flex min-h-11 sm:min-h-10 items-center justify-center gap-2 rounded-xl px-4 py-2 text-center text-sm font-semibold leading-snug transition select-none active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100 sm:whitespace-nowrap;
+    @apply inline-flex min-h-11 sm:min-h-10 items-center justify-center gap-2 rounded-xl px-4 py-2 text-center text-sm font-semibold leading-snug transition select-none active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100;
   }
   .btn-primary {
     @apply bg-indigo-600 text-white shadow-sm shadow-indigo-200 hover:bg-indigo-700 active:bg-indigo-800;
   }
   .btn-secondary {
-    @apply border border-slate-300 bg-white text-slate-800 shadow-sm hover:bg-slate-50 active:bg-slate-100;
+    @apply border border-slate-200 bg-white text-slate-700 shadow-xs hover:bg-slate-50 active:bg-slate-100;
   }
   .btn-danger {
     @apply bg-rose-600 text-white shadow-sm shadow-rose-200 hover:bg-rose-700 active:bg-rose-800;
@@ -104,7 +105,7 @@
     @apply text-slate-600 hover:bg-slate-100 hover:text-slate-900 active:bg-slate-200/70;
   }
   .btn-sm {
-    @apply min-h-9 sm:min-h-8 rounded-lg px-3 py-1.5 text-xs;
+    @apply min-h-10 sm:min-h-9 rounded-lg px-3 py-1.5 text-xs;
   }
   .btn-icon {
     @apply inline-flex h-10 w-10 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-50 active:scale-[0.97] active:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500;
@@ -287,4 +288,76 @@
   .animate-sheet-up {
     animation: none;
   }
+}
+
+
+@theme {
+  --color-indigo-50: #f1efff;
+  --color-indigo-100: #e6e2ff;
+  --color-indigo-200: #d3ccff;
+  --color-indigo-500: #705df4;
+  --color-indigo-600: #5944df;
+  --color-indigo-700: #4834bf;
+}
+
+.panel-rail {
+  width: 76px;
+  background: #191d36;
+  color: #bdc4df;
+  transition: width 180ms ease, box-shadow 180ms ease;
+}
+.panel-rail[data-open="true"] {
+  width: 238px;
+  box-shadow: -12px 0 38px #13163322;
+}
+.rail-link {
+  display: flex;
+  align-items: center;
+  height: 48px;
+  width: 100%;
+  gap: 14px;
+  padding-inline: 13px;
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 550;
+  transition: background 150ms, color 150ms;
+}
+.rail-link svg { width: 22px; height: 22px; flex-shrink: 0; }
+.rail-label { white-space: nowrap; transition: opacity 120ms; }
+.panel-rail[data-open="false"] .rail-label { opacity: 0; }
+.panel-rail .rail-link:hover { background: #ffffff10; color: white; }
+.panel-rail .rail-link[aria-current] { background: #6752ee; color: white; }
+.bottom-link {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 66px;
+  gap: 2px;
+  color: #58647a;
+  font-size: clamp(10px, 2.9vw, 12px);
+  font-weight: 550;
+}
+.bottom-link span {
+  display: grid;
+  width: 50px;
+  height: 30px;
+  place-items: center;
+  border-radius: 15px;
+}
+.bottom-link:is([aria-current], [data-active="true"], [aria-expanded="true"]) {
+  color: var(--color-indigo-700);
+  font-weight: 800;
+}
+.bottom-link:is([aria-current], [data-active="true"], [aria-expanded="true"]) span {
+  background: var(--color-indigo-50);
+}
+html:has(dialog[open]) { overflow: hidden; }
+dialog::backdrop { background: #12162c70; backdrop-filter: blur(3px); }
+@media (max-width: 40rem) {
+  input.input, select.input, textarea.input { font-size: 16px; }
+  .chip { min-height: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
 }

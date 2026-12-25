@@ -5,8 +5,9 @@ import { isExcludedStatus, OfferRadarBadge } from "@/components/offer-radar-badg
 import { CollapsibleSection, SegmentedTabs, Switch, useToast } from "@/components/ui";
 import { badgeThemeLabel, campaignLabel, faNum, strategyLabel } from "@/lib/format";
 import type { CeilingDiscoveryMode, PricingResult, SgeoooleBadgeTheme, SgeoooleCampaignType } from "@/lib/pricing/types";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
+const sampleName = "دوربین مداربسته تحت شبکه داهوا مدل DH-IPC-HFW1230S-S5 ظرفیت 2 مگاپیکسل";
 const SAMPLE_COLLEAGUES = [
   "پخش شرق مشهد, 2320000, مشهد, 9, in",
   "همکار لاله‌زار تهران, 2295000, تهران, 7, in",
@@ -36,8 +37,8 @@ export default function SimulatePage() {
   const [mobileTab, setMobileTab] = useState<SimTab>("inputs");
   const [storeProducts, setStoreProducts] = useState<StoreProductItem[]>([]);
   const [selectedProductId, setSelectedProductId] = useState<string>("");
-  const [productName, setProductName] = useState("دوربین مداربسته تحت شبکه داهوا مدل DH-IPC-HFW1230S-S5 ظرفیت 2 مگاپیکسل");
-  const [torobTitle, setTorobTitle] = useState("دوربین مداربسته تحت شبکه داهوا مدل DH-IPC-HFW1230S-S5 ظرفیت 2 مگاپیکسل");
+  const [productName, setProductName] = useState(sampleName);
+  const [torobTitle, setTorobTitle] = useState(sampleName);
   const [colleaguesText, setColleaguesText] = useState(SAMPLE_COLLEAGUES);
   const [offersText, setOffersText] = useState(SAMPLE_OFFERS);
   const [cost, setCost] = useState(2320000);
@@ -64,14 +65,16 @@ export default function SimulatePage() {
   const [previewFeatured, setPreviewFeatured] = useState(true);
 
   const [res, setRes] = useState<PricingResult | null>(null);
+  const [resultName, setResultName] = useState("");
   const [busy, setBusy] = useState(false);
+  const validation = useRef<HTMLParagraphElement>(null);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/products")
       .then((r) => (r.ok ? r.json() : []))
       .then((rows) => {
-        if (Array.isArray(rows)) setStoreProducts(rows);
+        if (Array.isArray(rows)) setStoreProducts(rows.sort((a, b) => a.id - b.id));
       })
       .catch(() => undefined);
   }, []);
@@ -98,28 +101,23 @@ export default function SimulatePage() {
       });
 
   const run = async (forceCostless = false, overrideTorobTitle?: string) => {
+    const effectiveProductName = productName.trim();
+    const offers = parseOffersFromText(offersText);
+    const problem = !effectiveProductName ? "نام محصول را وارد کنید."
+      : offers.length < 2 ? "حداقل دو پیشنهاد معتبر وارد کنید یا نمونه را بارگذاری کنید."
+      : rejectBelowPct >= approveAbovePct ? "آستانه رد باید کمتر از آستانه تأیید باشد."
+      : minDiscountPct > maxDiscountPct ? "حداقل تخفیف نمی‌تواند از حداکثر بیشتر باشد."
+      : "";
+    if (problem) {
+      setRes(null);
+      setErr(problem);
+      setMobileTab("inputs");
+      requestAnimationFrame(() => validation.current?.scrollIntoView({ block: "center" }));
+      return;
+    }
     setBusy(true);
     setErr(null);
     setRes(null);
-    const effectiveProductName = productName.trim() || "دوربین مداربسته تحت شبکه داهوا مدل DH-IPC-HFW1230S-S5";
-    if (!productName.trim()) {
-      setProductName(effectiveProductName);
-    }
-
-    let offers = parseOffersFromText(offersText);
-    if (offers.length < 2) {
-      const baseAnchor = Number(current) > 0 ? Number(current) : cost > 0 ? Math.round(cost * 1.08) : 2460000;
-      const autoOffersText = [
-        `شرق دیجیتال مشهد, ${Math.round(baseAnchor)}, مشهد, 0, online, 4.9`,
-        `پاساژ تک مشهد, ${Math.round(baseAnchor * 1.01)}, مشهد, 1, in_person, 4.8`,
-        `تکنولایف, ${Math.round(baseAnchor * 1.015)}, تهران, 0, online, 4.9`,
-        `کالاتیک, ${Math.round(baseAnchor * 1.03)}, تهران, 1, online, 4.8`,
-        `دیجی‌کالا, ${Math.round(baseAnchor * 1.08)}, تهران, 0, online, 4.8`,
-        `گران‌فروش پرت ترب, ${Math.round(baseAnchor * 1.55)}, تهران, 5, online, 4.1`,
-      ].join("\n");
-      setOffersText(autoOffersText);
-      offers = parseOffersFromText(autoOffersText);
-    }
 
     try {
       const r = await fetch("/api/simulate", {
@@ -171,12 +169,13 @@ export default function SimulatePage() {
         toast.error(errorText);
         setMobileTab("results");
       } else {
+        setResultName(effectiveProductName);
         setRes(j as PricingResult);
         setMobileTab("results");
         if (typeof window !== "undefined" && window.innerWidth < 1280) {
-          window.scrollTo({ top: 0, behavior: "smooth" });
+          window.scrollTo({ top: 0 });
         }
-        toast.success("شبیه‌سازی با موفقیت انجام شد");
+
       }
     } catch (e) {
       const errorText = `خطا در ارسال درخواست: ${e instanceof Error ? e.message : String(e)}`;
@@ -233,11 +232,9 @@ export default function SimulatePage() {
     <div className="space-y-5">
       <div className="min-w-0">
         <h1 className="text-lg font-extrabold leading-snug text-slate-900 sm:text-2xl">
-          آزمایشگاه زنده ناظر بالاسر SubQ SystemOne، کشف کف و سقف بازار و شبیه‌ساز ۳ سیستم تخفیف
+          شبیه‌ساز قیمت
         </h1>
-        <p className="mt-1 text-xs leading-6 text-slate-600 sm:text-sm">
-          در این محیط می‌توانید آستانه‌های ۳ بازه‌ای ناظر بالاسر (<code dir="ltr">SubQ SystemOne — subq-snap-preview</code>) را شخصی‌سازی کنید و رفتار آن را روی ورودی ترب، کف و سقف بازار و هر ۳ سیستم تخفیف تست نمایید.
-        </p>
+        <p className="mt-1 text-sm leading-6 text-slate-600">آزمایش قیمت و تخفیف بدون تغییر در فروشگاه</p>
       </div>
 
       {/* تب سوئیچر مخصوص موبایل و تبلت (< xl) */}
@@ -247,7 +244,7 @@ export default function SimulatePage() {
           onChange={setMobileTab}
           items={[
             { key: "inputs", label: "تنظیمات ورودی" },
-            { key: "results", label: res ? "نتیجه و پیش‌نمایش ✅" : "نتیجه و پیش‌نمایش" },
+            { key: "results", label: "نتیجه و پیش‌نمایش" },
           ]}
         />
       </div>
@@ -258,35 +255,38 @@ export default function SimulatePage() {
           {storeProducts.length > 0 && (
             <div className="card space-y-2 border-slate-200 bg-slate-50/70">
               <label className="label font-bold text-slate-800">
-                📦 انتخاب سریع از کارت‌های واقعی فروشگاه ({faNum(storeProducts.length)} محصول)
+                انتخاب محصول فروشگاه ({faNum(storeProducts.length)} محصول)
               </label>
               <select
+                aria-label="انتخاب محصول فروشگاه"
                 className="input text-xs"
                 value={selectedProductId}
                 onChange={(e) => {
                   const pid = e.target.value;
                   setSelectedProductId(pid);
                   const found = storeProducts.find((x) => String(x.id) === pid);
+                  setRes(null);
+                  setErr(null);
                   if (found) {
                     setProductName(found.name);
                     setTorobTitle(found.name);
-                    const pPrice = found.currentFinalPrice && found.currentFinalPrice > 0 ? found.currentFinalPrice : 2450000;
-                    setCurrent(String(pPrice));
-                    setCost(found.costPrice > 0 ? found.costPrice : Math.round(pPrice * 0.9));
-                    setOffersText(
-                      [
-                        `شرق دیجیتال مشهد, ${Math.round(pPrice)}, مشهد, 0, online, 4.9`,
-                        `پاساژ تک مشهد, ${Math.round(pPrice * 1.01)}, مشهد, 1, in_person, 4.8`,
-                        `تکنولایف, ${Math.round(pPrice * 1.02)}, تهران, 0, online, 4.9`,
-                        `کالاتیک, ${Math.round(pPrice * 1.04)}, تهران, 1, online, 4.8`,
-                        `دیجی‌کالا, ${Math.round(pPrice * 1.09)}, تهران, 0, online, 4.8`,
-                        `گران‌فروش پرت ترب, ${Math.round(pPrice * 1.55)}, تهران, 5, online, 4.1`,
-                      ].join("\n"),
-                    );
+                    setCurrent(found.currentFinalPrice ? String(found.currentFinalPrice) : "");
+                    setCost(found.costPrice);
+                    setColleaguesText("");
+                    setOffersText("");
+                    setSellers(0);
+                  } else {
+                    setProductName(sampleName);
+                    setTorobTitle(sampleName);
+                    setCurrent("2490000");
+                    setCost(2320000);
+                    setColleaguesText(SAMPLE_COLLEAGUES);
+                    setOffersText(SAMPLE_OFFERS);
+                    setSellers(14);
                   }
                 }}
               >
-                <option value="">-- انتخاب محصول از دیتابیس برای بارگذاری در آزمایشگاه --</option>
+                <option value="">محصول نمونه</option>
                 {storeProducts.map((p, idx) => (
                   <option key={p.id} value={p.id}>
                     کارت #{idx + 1}: {p.name} ({p.sku})
@@ -298,8 +298,7 @@ export default function SimulatePage() {
 
           {/* ۱. محصول و ناظر SubQ */}
           <CollapsibleSection
-            title="۱. محصول و ناظر بالاسر SubQ SystemOne"
-            badge={<span className="badge bg-indigo-100 font-mono text-[10px] text-indigo-900">subq-snap-preview</span>}
+            title="۱. مشخصات محصول و آستانه‌های ناظر"
             defaultOpen={true}
             className="border-indigo-200"
           >
@@ -352,9 +351,9 @@ export default function SimulatePage() {
               </div>
 
               <div>
-                <label className="label">نام محصول در سایت ما (sgeooole)</label>
-                <input
-                  className="input text-xs"
+                <label className="label">نام محصول</label>
+                <textarea rows={2}
+                  className="input text-sm"
                   value={productName}
                   onChange={(e) => setProductName(e.target.value)}
                 />
@@ -362,11 +361,12 @@ export default function SimulatePage() {
 
               <div>
                 <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                  <label className="label mb-0">عنوان کارت در ورودی ترب (تست گیت ۱)</label>
+                  <label className="label mb-0">نام محصول در ترب</label>
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                      disabled={busy}
                       onClick={() => {
                         setTorobTitle(productName);
                         run(false, productName);
@@ -377,6 +377,7 @@ export default function SimulatePage() {
                     <button
                       type="button"
                       className="text-[11px] font-semibold text-rose-600 hover:underline"
+                      disabled={busy}
                       onClick={() => {
                         const bad = "پایه و کاور لوازم جانبی نامرتبط (کالای تستی گیت هویت)";
                         setTorobTitle(bad);
@@ -387,8 +388,8 @@ export default function SimulatePage() {
                     </button>
                   </div>
                 </div>
-                <input
-                  className="input text-xs"
+                <textarea rows={2}
+                  className="input text-sm"
                   value={torobTitle}
                   onChange={(e) => setTorobTitle(e.target.value)}
                 />
@@ -433,12 +434,11 @@ export default function SimulatePage() {
                     type="button"
                     className="text-xs font-medium text-emerald-700 hover:underline"
                     onClick={() => {
-                      setColleaguesText(SAMPLE_COLLEAGUES);
                       setOffersText(SAMPLE_OFFERS);
-                      setCost(2320000);
+                      setSellers(SAMPLE_OFFERS.split("\n").length);
                     }}
                   >
-                    بارگذاری نمونه استاندارد
+                    بارگذاری پیشنهادهای نمونه
                   </button>
                 </div>
                 <textarea
@@ -648,11 +648,12 @@ export default function SimulatePage() {
             </div>
           </CollapsibleSection>
 
+          {err && mobileTab === "inputs" && <p ref={validation} role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-700">{err}</p>}
           {/* دکمه‌های اجرا */}
           <div className="flex flex-col gap-2 sm:flex-row">
             <button type="button" className="btn-primary flex-1" disabled={busy} onClick={() => run(false)}>
               {busy && <IconSpinner className="h-4 w-4" />}
-              <span>{busy ? "در حال بررسی ناظر و محاسبه…" : "🔍 اجرای ناظر SystemOne و محاسبه کف و سقف"}</span>
+              <span>{busy ? "در حال بررسی ناظر و محاسبه…" : "اجرای شبیه‌سازی"}</span>
             </button>
             <button type="button" className="btn-secondary" disabled={busy} onClick={() => run(true)}>
               تست بدون قیمت خرید
@@ -662,13 +663,13 @@ export default function SimulatePage() {
 
         {/* ستون خروجی بصری */}
         <div className={`card min-w-0 ${mobileTab === "results" ? "block" : "hidden xl:block"}`}>
-          {err && (
+          {err && mobileTab === "results" && (
             <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">{err}</div>
           )}
-          {!res && !err && (
+          {!res && (!err || mobileTab === "inputs") && (
             <div className="flex min-h-64 flex-col items-center justify-center gap-3 p-6 text-center text-slate-400">
               <p className="max-w-md text-sm leading-7">
-                روی دکمه «🔍 اجرای ناظر SystemOne و محاسبه کف و سقف» کلیک کنید تا نتیجه تصمیم‌گیری ۴ مقیاسی و پیش‌نمایش کارت محصول بلافاصله نمایش داده شود.
+                {busy ? "در حال محاسبه…" : "هنوز شبیه‌سازی اجرا نشده است."}
               </p>
               <button
                 type="button"
@@ -677,7 +678,7 @@ export default function SimulatePage() {
                 onClick={() => run(false)}
               >
                 {busy && <IconSpinner className="h-4 w-4" />}
-                <span>اجرای سریع شبیه‌سازی با نمونه پیش‌فرض</span>
+                <span>اجرا با ورودی‌های فعلی</span>
               </button>
             </div>
           )}
@@ -685,26 +686,31 @@ export default function SimulatePage() {
           {res && (
             <div className="space-y-5">
               {/* ۰. حکم ناظر بالاسر SubQ SystemOne */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-700">آخرین نتیجه شبیه‌سازی</h2>
+                  <p className="mt-1 text-xs text-slate-600">{resultName}</p>
+                </div>
+                <div className="text-sm">
+                  قیمت پیشنهادی
+                  <strong className="mr-2 text-lg text-indigo-700">{res.finalPrice ? `${t(res.finalPrice)} تومان` : "—"}</strong>
+                </div>
+              </div>
               {res.supervisor && (
-                <div className="space-y-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50/30 p-3.5 sm:p-4">
+                <div className="space-y-3 rounded-2xl border border-indigo-200 bg-indigo-50/30 p-3.5 sm:p-4">
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
                       <div className="text-sm font-bold text-indigo-950">
-                        🛡️ حکم ناظر بالاسر SubQ SystemOne (<code dir="ltr">{res.supervisor.model}</code>)
-                      </div>
-                      <div className="mt-1 text-xs leading-5 text-slate-600">
-                        قانون ۳ بازه‌ای: <b>زیر {res.supervisor.rejectBelowPct}٪ رد کامل</b> ·{" "}
-                        <b>{res.supervisor.rejectBelowPct}٪ تا {res.supervisor.approveAbovePct}٪ ریویو</b> ·{" "}
-                        <b>بالای {res.supervisor.approveAbovePct}٪ تایید خودکار</b>
+                        نتیجه بررسی ناظر
                       </div>
                     </div>
                     <div className={`badge self-start border px-3 py-1 text-xs font-bold sm:self-auto ${verdictStyle[res.supervisor.verdict]}`}>
-                      noul: {res.supervisor.overallNoul.toFixed(2)} ({res.supervisor.overallScorePct}٪) →{" "}
+                      {faNum(res.supervisor.overallScorePct)}٪ ·{" "}
                       {res.supervisor.verdict === "approve"
-                        ? "✅ تایید و ادامه خودکار"
+                        ? "تأیید"
                         : res.supervisor.verdict === "review"
-                          ? "⏳ ارسال به ریویو"
-                          : "⛔ رد کامل"}
+                          ? "نیازمند بررسی"
+                          : "رد"}
                     </div>
                   </div>
 
@@ -715,7 +721,7 @@ export default function SimulatePage() {
                         <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
                           <span className="font-bold text-slate-800">{g.title}</span>
                           <span className={`badge border font-mono text-[11px] ${verdictStyle[g.verdict]}`}>
-                            {g.scorePct}٪ ({g.noul.toFixed(2)})
+                            {faNum(g.scorePct, 1)}٪
                           </span>
                         </div>
                         <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100">
@@ -727,7 +733,7 @@ export default function SimulatePage() {
                                   ? "bg-amber-500"
                                   : "bg-rose-500"
                             }`}
-                            style={{ width: `${Math.min(100, Math.max(4, g.scorePct))}%` }}
+                            style={{ width: `${Math.min(100, Math.max(0, g.scorePct))}%` }}
                           />
                         </div>
                         <div className="mt-1.5 text-[11px] leading-5 text-slate-600">{g.reason}</div>
@@ -738,11 +744,11 @@ export default function SimulatePage() {
               )}
 
               {/* ۱. رادار کف و سقف + پیش‌نمایش کارت */}
-              <div className="grid gap-4 lg:grid-cols-12">
-                <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 sm:p-4 lg:col-span-7">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                <div className="min-w-0 space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 sm:p-4 lg:col-span-7">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold text-slate-800">
-                      📊 رادار کف و سقف بازار تحت رصد
+                      بازه قیمت بازار (تومان)
                     </span>
                     <span className="badge bg-emerald-100 text-emerald-800 text-[11px]">
                       {faNum(res.floorCeiling?.monitoredSellersCount ?? res.offersUsed)} معتبر ·{" "}
@@ -805,13 +811,9 @@ export default function SimulatePage() {
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-slate-200 bg-white p-2.5 text-xs leading-5 text-slate-700">
-                    <div className="font-bold">معادله دقیق سقف به کف در sgeooole:</div>
-                    <div className="mt-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-indigo-900" dir="ltr">
-                      Math.round({res.basePrice?.toLocaleString()} × (1 - {res.discountPct}% / 100)) ={" "}
-                      {res.floorCeiling?.exactFloorRestored?.toLocaleString() ?? res.finalPrice?.toLocaleString()} Toman
-                    </div>
-                  </div>
+                  <p className="text-xs leading-6 text-slate-600">
+                    قیمت پایه {t(res.basePrice)} تومان · تخفیف {faNum(res.discountPct, 1)}٪
+                  </p>
                 </div>
 
                 {/* پیش‌نمایش کارت محصول */}
@@ -830,7 +832,7 @@ export default function SimulatePage() {
                   </div>
 
                   <div className="my-3.5">
-                    <div className="text-xs font-bold leading-5 text-slate-800">{productName}</div>
+                    <div className="text-xs font-bold leading-5 text-slate-800">{resultName}</div>
                     <div className="mt-1 text-[11px] text-slate-500">
                       {campaignLabel[previewCampaign]} · تم {badgeThemeLabel[previewTheme]}
                       {previewFeatured ? " · ★ در منتخب‌های صفحه اصلی" : ""}
@@ -843,7 +845,7 @@ export default function SimulatePage() {
                       <div className="num text-xs text-slate-400 line-through">{t(res.basePrice)} تومان</div>
                     </div>
                     <div className="text-left">
-                      <div className="text-[11px] font-medium text-emerald-700">کف قطعی پس از کسر {res.discountPct}٪:</div>
+                      <div className="text-[11px] font-medium text-emerald-700">قیمت فروش با تخفیف {res.discountPct}٪:</div>
                       <div className="num text-base font-extrabold text-emerald-700">{t(res.finalPrice)} تومان</div>
                     </div>
                   </div>
@@ -851,13 +853,14 @@ export default function SimulatePage() {
               </div>
 
               {/* ۲. شاخص‌های ۱۲ گانه */}
+              <details><summary className="py-2 text-sm font-bold">شاخص‌ها و مراحل محاسبه</summary>
               <div className="grid grid-cols-2 gap-2.5 text-sm sm:grid-cols-3 md:grid-cols-4">
                 <K k="تمام‌شده همکار منتخب" v={t(res.supply?.effectiveCostPrice)} />
                 <K k="خط قرمز فروش (کف سود)" v={t(res.supply?.hardFloorPrice)} warn />
                 <K k="کف معتبر بازار تحت رصد" v={t(res.floorCeiling?.monitoredMarketFloor ?? res.lowestValid)} />
                 <K k="سقف واقعی بازار تحت رصد" v={t(res.floorCeiling?.monitoredMarketCeiling ?? res.basePrice)} />
                 <K k="قیمت سقف معیار (خط‌خورده)" v={t(res.basePrice)} highlight />
-                <K k="قیمت کف قطعی فروش ما" v={t(res.finalPrice)} strong />
+                <K k="قیمت پیشنهادی" v={t(res.finalPrice)} strong />
                 <K
                   k="رتبه ما در مشهد"
                   v={res.position?.projectedLocalRank ? `#${res.position.projectedLocalRank}` : "—"}
@@ -883,9 +886,9 @@ export default function SimulatePage() {
                   k="حکم ناظر SystemOne"
                   v={
                     res.rejectedBySupervisor
-                      ? `⛔ رد کامل (${res.supervisor?.overallScorePct}٪)`
+                      ? `رد (${res.supervisor?.overallScorePct}٪)`
                       : res.needsReview
-                        ? `⏳ ریویو (${res.supervisor?.overallScorePct}٪)`
+                        ? `⏳ بررسی (${res.supervisor?.overallScorePct}٪)`
                         : `✅ تایید خودکار (${res.supervisor?.overallScorePct}٪)`
                   }
                 />
@@ -904,6 +907,7 @@ export default function SimulatePage() {
                   </li>
                 ))}
               </ol>
+              </details>
 
               {/* ۴. پیشنهادهای ترب: کارت موبایل + جدول اسکرول‌دار دسکتاپ */}
               <div className="space-y-2.5 md:hidden">

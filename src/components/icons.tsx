@@ -375,3 +375,17 @@ export const IconCopy = ({ className }: P) =>
     </>,
     className,
   );
+
+
+export const IconCalendar = ({ className }: P) =>
+  base(<><rect x="3" y="5" width="18" height="16" rx="3" /><path d="M7 3v4m10-4v4M3 10h18M8 14h2m4 0h2m-8 3h2" /></>, className);
+
+export function BrandMark() {
+  return (
+    <svg aria-hidden="true" width="36" height="36" viewBox="0 0 36 36" fill="none">
+      <rect width="36" height="36" rx="11" fill="#5C47E6" />
+      <path d="M9 23v-3m6 5v-9m6 7V12m6 7V9" stroke="white" strokeWidth="3.5" strokeLinecap="round" />
+      <path d="m18 28 9-5" stroke="#A8F4DF" strokeWidth="3.5" strokeLinecap="round" />
+    </svg>
+  );
+}

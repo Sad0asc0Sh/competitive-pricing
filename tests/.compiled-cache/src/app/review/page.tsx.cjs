@@ -177,7 +177,8 @@ async function ReviewPage() {
         const pAnchorOk = numOrNull(valStep?.data?.pAnchorOk);
         const confidence = Number.isFinite(d.confidence) ? d.confidence : 0;
         const errorRiskPct = Math.max(0, Math.min(100, Math.round((1 - (pRight ?? confidence)) * 100)));
-        const readyForApproval = Boolean(!isBelowFloor &&
+        const readyForApproval = Boolean((!inquiry || inquiry.status === "MATCH_CONFIRMED") &&
+            !isBelowFloor &&
             !syncFailed &&
             !d.marketConflict && !d.isSimulated && effectiveCost > 0 &&
             finalPrice > 0 &&

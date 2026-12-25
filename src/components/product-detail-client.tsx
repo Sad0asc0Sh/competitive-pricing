@@ -4,13 +4,15 @@ import { ListingLinks } from "./listing-links";
 import { isExcludedStatus, OfferRadarBadge, radarLabels } from "./offer-radar-badge";
 import { decisionPanels } from "@/lib/pricing/listing";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useMemo, useState } from "react";
 import type { DecisionStep } from "@/db/schema";
 import type { OfferRadarStatus, SupplierQuote, TorobInquiryAudit, TorobLinkConfirmation, TorobOfferEvidence } from "@/lib/pricing/types";
 import { TorobOfferDetails, TorobPanelComparison, TorobSearchDetails } from "./torob-evidence";
 import {
-  badgeThemeLabel,
+  campaignShortLabel,
   campaignLabel,
+  searchKey,
   faDate,
   faNum,
   pct,
@@ -116,7 +118,11 @@ export function ProductDetailClient({
   decisions: SerializedDecision[];
   offers: SerializedOffer[];
 }) {
-  const [tab, setTab] = useState<DetailTab>("overview");
+  const rawTab = useSearchParams().get("tab");
+  const tab: DetailTab = rawTab === "offers" || rawTab === "edit" || rawTab === "history" ? rawTab : "overview";
+  const setTab = (next: DetailTab) => {
+    if (next !== tab) window.history.pushState(null, "", `/products/${product.id}?tab=${next}`);
+  };
   const [offerFilter, setOfferFilter] = useState<OfferFilter>("all");
   const [offerQuery, setOfferQuery] = useState("");
   const [showAllSteps, setShowAllSteps] = useState(false);
@@ -146,11 +152,11 @@ export function ProductDetailClient({
   };
 
   const filteredOffers = useMemo(() => {
-    const q = offerQuery.trim().toLowerCase();
+    const q = searchKey(offerQuery);
     return offers.filter((o) => {
       if (offerFilter !== "all" && offerFilter !== "local" && o.radarStatus !== offerFilter) return false;
       if (offerFilter === "local" && !o.isLocalCity) return false;
-      if (q && !o.shopName.toLowerCase().includes(q) && !(o.shopCity ?? "").toLowerCase().includes(q)) return false;
+      if (q && !searchKey(o.shopName).includes(q) && !searchKey(o.shopCity ?? "").includes(q)) return false;
       return true;
     });
   }, [offers, offerFilter, offerQuery]);
@@ -184,7 +190,7 @@ export function ProductDetailClient({
           <div className="min-w-0 space-y-1.5">
             <h1 className="text-lg font-extrabold leading-snug text-slate-900 sm:text-2xl">{product.name}</h1>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span className="font-mono">{product.sku}</span>
+              <span className="font-mono" dir="ltr">{product.sku}</span>
               <span className={`badge ${statusColor[product.status] ?? "bg-slate-100"}`}>
                 {statusLabel[product.status] ?? product.status}
               </span>
@@ -216,21 +222,14 @@ export function ProductDetailClient({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 lg:justify-end">
-            <div className="w-full sm:w-auto">
-              <RunButton
-                productIds={[product.id]}
-                label="استعلام سقف و کف و قیمت‌گذاری اکنون"
-                className="btn-primary w-full sm:w-auto"
-              />
-            </div>
-            <RunButton
-              productIds={[product.id]}
-              forceDeepDiscovery
-              discoveryMode="extended"
-              label="کشف عمیق مجدد"
-              className="btn-secondary w-full sm:w-auto"
-            />
+          <div className="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap lg:justify-end">
+            {product.status !== "paused" && (
+              <>
+                <RunButton productIds={[product.id]} label="استعلام قیمت" className="btn-primary w-full sm:w-auto" />
+                <RunButton productIds={[product.id]} forceDeepDiscovery discoveryMode="extended"
+                  label="جستجوی عمیق ترب" className="btn-secondary w-full px-2 max-sm:text-xs sm:w-auto" />
+              </>
+            )}
             <ProductStatusToggle id={product.id} status={product.status} />
             <DeleteProductButton id={product.id} name={product.name} />
           </div>
@@ -239,32 +238,27 @@ export function ProductDetailClient({
 
       {/* ۶ کارت KPI کلیدی */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-        <Box title="قیمت تمام‌شده همکار" value={toman(product.costPrice)} sub={product.selectedSupplierName ?? "تامین پایه"} />
+        <Box title="بهای خرید" value={toman(product.costPrice || null)} />
         <Box
-          title="خط قرمز فروش (کف سود)"
+          title="کف مجاز فروش"
           value={toman(product.currentHardFloorPrice ?? latest?.hardFloorPrice)}
-          sub="هرگز زیر این قیمت"
         />
         <Box
-          title="سقف معیار تخفیف (خط‌خورده)"
+          title="قیمت پیش از تخفیف"
           value={toman(product.currentBasePrice)}
-          sub="سقف واقعی بازار بدون پرت"
         />
         <Box
-          title="کف قطعی فروش"
+          title="قیمت فروش"
           value={toman(product.currentFinalPrice)}
           strong
-          sub="پس از اعمال درصد تخفیف روی سقف"
         />
         <Box
-          title="تخفیف / سیستم فعال"
+          title="تخفیف"
           value={pct(product.currentDiscountPct, 0)}
-          sub={`${product.currentCampaignName || campaignLabel[product.currentCampaign ?? "none"]} (${
-            badgeThemeLabel[product.currentBadgeTheme ?? "green-orange"] ?? ""
-          })`}
+          sub={product.currentCampaignName || campaignShortLabel[product.currentCampaign ?? "none"]}
         />
         <Box
-          title="سود خالص فعلی"
+          title="اختلاف فروش و خرید"
           value={
             product.currentFinalPrice && product.costPrice
               ? `${toman(product.currentFinalPrice - product.costPrice)} (${pct(
@@ -280,10 +274,10 @@ export function ProductDetailClient({
         value={tab}
         onChange={setTab}
         items={[
-          { key: "overview", label: "نمای کلی و آخرین تصمیم" },
+          { key: "overview", label: "نمای کلی" },
           { key: "offers", label: "رقبای ترب", count: offers.length },
           { key: "history", label: "تاریخچه تصمیم‌ها", count: decisions.length },
-          { key: "edit", label: "ویرایش و همکاران" },
+          { key: "edit", label: "ویرایش محصول" },
         ]}
       />
 
@@ -442,7 +436,8 @@ export function ProductDetailClient({
 
           <TorobSearchDetails audit={latestInquiry} />
           {filteredOffers.length === 0 ? (
-            <EmptyState title="پیشنهادی یافت نشد" description="فیلتر فعلی هیچ فروشنده‌ای را نشان نمی‌دهد." />
+            <EmptyState title={offers.length ? "فروشنده‌ای با این مشخصات پیدا نشد" : "هنوز پیشنهادی ثبت نشده است"}
+              action={offers.length > 0 && <button className="btn-secondary" onClick={() => { setOfferQuery(""); setOfferFilter("all"); }}>پاک کردن فیلترها</button>} />
           ) : (
             <>
               {/* موبایل */}
@@ -571,7 +566,7 @@ export function ProductDetailClient({
                     </div>
                     <ListingLinks panels={decisionPanels(d.steps)} />
                     <div className="m-row-kv">
-                      <span>کف نهایی / سقف معیار</span>
+                      <span>قیمت پیشنهادی / پایه</span>
                       <span className="num">
                         <b className="text-emerald-700">{toman(d.finalPrice)}</b>{" "}
                         <span className="text-xs text-slate-400 line-through">{toman(d.basePrice)}</span>
@@ -620,7 +615,7 @@ export function ProductDetailClient({
                       <th>زمان</th>
                       <th>کف همکار</th>
                       <th>سقف معیار</th>
-                      <th>کف نهایی</th>
+                      <th>قیمت پیشنهادی</th>
                       <th>تخفیف / کمپین</th>
                       <th>رتبه مشهد</th>
                       <th>رتبه ترب</th>
@@ -672,8 +667,8 @@ export function ProductDetailClient({
       )}
 
       {tab === "edit" && (
-        <div className="card">
-          <h2 className="mb-4 font-bold text-slate-900">ویرایش محصول، لیست قیمت همکاران و سیستم تخفیف ترجیحی</h2>
+        <div className="card" id="edit-product">
+          <h2 className="mb-4 font-bold text-slate-900">ویرایش محصول</h2>
           <ProductForm
             initial={{
               id: product.id,
@@ -699,12 +694,12 @@ export function ProductDetailClient({
 
 function Box({ title, value, sub, strong }: { title: string; value: string; sub?: string; strong?: boolean }) {
   return (
-    <div className="card">
+    <div className="card p-3.5 sm:p-4">
       <div className="text-xs text-slate-500">{title}</div>
-      <div className={`num mt-1.5 break-words ${strong ? "text-xl font-extrabold text-emerald-700" : "text-lg font-bold text-slate-900"}`}>
+      <div className={`num mt-1.5 break-words ${strong ? "text-base font-extrabold text-emerald-700 sm:text-lg" : "text-sm font-bold sm:text-base text-slate-900"}`}>
         {value}
       </div>
-      {sub && <div className="mt-1 text-[11px] leading-4 text-slate-400">{sub}</div>}
+      {sub && <div className="mt-1 text-xs leading-4 text-slate-500">{sub}</div>}
     </div>
   );
 }

@@ -8,7 +8,7 @@ import { TorobPanelComparison } from "./torob-evidence";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { campaignLabel, faDate, faNum, pct, statusColor, statusLabel, toman } from "@/lib/format";
+import { campaignLabel, searchKey, faDate, faNum, pct, statusColor, statusLabel, toman } from "@/lib/format";
 import { IconChevronDown, IconChevronLeft, IconChevronRight, IconSearch } from "./icons";
 import { EmptyState, ModalSheet } from "./ui";
 
@@ -111,7 +111,7 @@ export function RunsClient({
   }, [isRunning, router, selectedRun?.id]);
 
   const filteredRuns = useMemo(() => {
-    const q = runSearch.trim().toLowerCase();
+    const q = searchKey(runSearch);
     if (!q) return runs;
     return runs.filter(
       (r) =>
@@ -122,11 +122,11 @@ export function RunsClient({
   }, [runs, runSearch]);
 
   const filteredDecisions = useMemo(() => {
-    const q = decisionSearch.trim().toLowerCase();
+    const q = searchKey(decisionSearch);
     return decisions.filter((d) => {
       if (panelSize && !d.panels.some((p) => p.sellerCount === panelSize)) return false;
       if (statusFilter !== "all" && runDecisionBucket(d.status) !== statusFilter) return false;
-      if (q && !d.name.toLowerCase().includes(q) && !d.sku.toLowerCase().includes(q)) return false;
+      if (q && !searchKey(d.name).includes(q) && !searchKey(d.sku).includes(q)) return false;
       return true;
     });
   }, [decisions, statusFilter, decisionSearch, panelSize]);
@@ -139,10 +139,10 @@ export function RunsClient({
   const renderRunList = (onPick?: () => void) => (
     <div className="space-y-2">
       <div className="relative">
-        <IconSearch className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+        <IconSearch className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
         <input
           className="input pr-9 text-xs"
-          placeholder="جستجوی شماره اجرا یا نوع…"
+          aria-label="جستجوی اجرا" type="search" placeholder="شماره یا نوع اجرا"
           value={runSearch}
           onChange={(e) => setRunSearch(e.target.value)}
         />
@@ -156,6 +156,7 @@ export function RunsClient({
             <li key={r.id}>
               <Link
                 href={`/runs?run=${r.id}`}
+                aria-current={active ? "page" : undefined}
                 onClick={onPick}
                 className={`block rounded-xl border px-3 py-2.5 text-sm transition ${
                   active
@@ -189,9 +190,16 @@ export function RunsClient({
           );
         })}
         {filteredRuns.length === 0 && (
-          <li className="py-6 text-center text-xs text-slate-400">اجرایی یافت نشد</li>
+          <li className="py-6 text-center text-xs text-slate-500">اجرایی یافت نشد</li>
         )}
       </ul>
+    </div>
+  );
+
+  if (!selectedRun) return (
+    <div className="space-y-5">
+      <h1 className="text-2xl font-extrabold">تاریخچه استعلام‌ها</h1>
+      <EmptyState title="هنوز استعلامی ثبت نشده است" action={<Link href="/products" className="btn-primary">مشاهده محصولات</Link>} />
     </div>
   );
 
@@ -201,8 +209,8 @@ export function RunsClient({
       <div className="card space-y-3 xl:hidden">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 className="text-lg font-extrabold text-slate-900">تاریخچه اجراها</h1>
-            <p className="text-xs text-slate-500">{faNum(runs.length)} اجرای اخیر ثبت شده</p>
+            <h1 className="text-lg font-extrabold text-slate-900">تاریخچه استعلام‌ها</h1>
+
           </div>
           <button
             type="button"
@@ -273,18 +281,18 @@ export function RunsClient({
 
         <div className="min-w-0 space-y-4">
           {selectedRun && (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="hidden grid-cols-4 gap-3 xl:grid">
               <RunStat label="کل محصولات اجرا" value={faNum(selectedRun.totalProducts)} />
               <RunStat label="اعمال‌شده" value={faNum(decisionCounts.applied)} tone="emerald" />
               <RunStat label="در انتظار بازبینی" value={faNum(decisionCounts.pendingReview)} tone="amber" />
-              <RunStat label="رد / خطا" value={faNum(decisionCounts.failed)} tone="rose" />
+              <RunStat label="رد، خطا یا صف ارسال" value={faNum(decisionCounts.failed)} tone="rose" />
             </div>
           )}
 
           {(selectedRun?.error || diagnosticLogs.length > 0) && (
             <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-bold text-rose-950">🔍 گزارش خطا و لاگ‌های عیب‌یابی اجرا</h3>
+                <h3 className="text-sm font-bold text-rose-950">جزئیات خطا و هشدارها</h3>
                 {selectedRun && (
                   <span className="text-[11px] text-rose-700">
                     اجرای #{faNum(selectedRun.id)} · حالت: {selectedRun.runMode}
@@ -332,33 +340,34 @@ export function RunsClient({
                 <option value={3}>سه فروشنده</option>
               </select>
               <div className="relative w-full sm:w-64">
-                <IconSearch className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <IconSearch className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
                 <input
                   className="input pr-9 text-xs"
-                  placeholder="جستجوی محصول یا SKU…"
+                  aria-label="جستجوی محصول" type="search" placeholder="نام یا کد محصول"
                   value={decisionSearch}
                   onChange={(e) => setDecisionSearch(e.target.value)}
                 />
               </div>
             </div>
 
-            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
               {(
                 [
                   { key: "all", label: "همه", count: decisions.length },
                   { key: "applied", label: "اعمال‌شده", count: decisionCounts.applied },
                   { key: "pendingReview", label: "بازبینی", count: decisionCounts.pendingReview },
-                  { key: "failed", label: "رد / خطا", count: decisionCounts.failed },
+                  { key: "failed", label: "رد، خطا یا صف ارسال", count: decisionCounts.failed },
                 ] as const
               ).map((c) => (
                 <button
                   key={c.key}
                   type="button"
+                  aria-pressed={statusFilter === c.key}
                   onClick={() => setStatusFilter(c.key)}
                   className={`chip ${statusFilter === c.key ? "chip-active" : ""}`}
                 >
                   <span>{c.label}</span>
-                  <span className={`num text-[11px] ${statusFilter === c.key ? "text-indigo-100" : "text-slate-400"}`}>
+                  <span className={`num text-[11px] ${statusFilter === c.key ? "text-indigo-100" : "text-slate-500"}`}>
                     ({faNum(c.count)})
                   </span>
                 </button>
@@ -367,9 +376,10 @@ export function RunsClient({
 
             {filteredDecisions.length === 0 ? (
               <EmptyState
-                title={decisions.length ? "موردی مطابق فیلترها پیدا نشد" : "تصمیمی در این اجرا وجود ندارد"}
+                action={decisions.length > 0 && <button className="btn-secondary" onClick={() => { setStatusFilter("all"); setPanelSize(0); setDecisionSearch(""); }}>پاک کردن فیلترها</button>}
+                title={isRunning && !decisions.length ? "در انتظار اولین نتیجه…" : decisions.length ? "موردی مطابق فیلترها پیدا نشد" : "تصمیمی در این اجرا وجود ندارد"}
                 description={
-                  decisions.length ? "جستجو یا فیلتر تعداد فروشندگان را تغییر دهید." : selectedRun?.error
+                  decisions.length ? undefined : selectedRun?.error
                     ? `علت: ${selectedRun.error}`
                     : runLogs.length > 0
                       ? runLogs[0].message
@@ -386,10 +396,10 @@ export function RunsClient({
                       <div key={d.id} className="m-row space-y-2">
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
-                            <Link href={`/products/${d.productId}`} className="block truncate font-bold text-indigo-700">
+                            <Link href={`/products/${d.productId}`} className="block text-sm leading-6 font-bold text-indigo-700">
                               {d.name}
                             </Link>
-                            <div className="text-xs text-slate-400">{d.sku}</div>
+                            <div className="text-xs text-slate-500">{d.sku}</div>
                             <ListingLinks panels={d.panels} />
                           </div>
                           <span className={`badge shrink-0 ${statusColor[d.status] ?? "bg-slate-100"}`}>
@@ -423,10 +433,10 @@ export function RunsClient({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setExpandedId(isExpanded ? null : d.id)}
+                          aria-expanded={isExpanded} onClick={() => setExpandedId(isExpanded ? null : d.id)}
                           className="btn-secondary btn-sm w-full text-xs"
                         >
-                          {isExpanded ? "بستن جزئیات مراحل" : `🔍 جزئیات مراحل (${faNum(d.steps.length)})`}
+                          {isExpanded ? "بستن جزئیات مراحل" : `جزئیات مراحل (${faNum(d.steps.length)})`}
                         </button>
                         {isExpanded && <DecisionStepsDetail decision={d} />}
                       </div>
@@ -461,7 +471,7 @@ export function RunsClient({
                                 <Link href={`/products/${d.productId}`} className="block truncate font-medium text-indigo-700 hover:underline">
                                   {d.name}
                                 </Link>
-                                <div className="text-xs text-slate-400">{d.sku}</div>
+                                <div className="text-xs text-slate-500">{d.sku}</div>
                                 <ListingLinks panels={d.panels} />
                                 {d.errorSummary && (
                                   <div
@@ -491,7 +501,7 @@ export function RunsClient({
                                   </span>
                                   <button
                                     type="button"
-                                    onClick={() => setExpandedId(isExpanded ? null : d.id)}
+                                    aria-expanded={isExpanded} onClick={() => setExpandedId(isExpanded ? null : d.id)}
                                     className="text-[11px] font-medium text-indigo-700 hover:underline"
                                   >
                                     {isExpanded ? "بستن مراحل ▲" : `جزئیات (${faNum(d.steps.length)}) ▼`}

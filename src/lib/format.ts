@@ -120,3 +120,26 @@ export const strategyLabel: Record<string, string> = {
   no_data: "بدون داده",
   identity_unconfirmed: "نیازمند تأیید هویت",
 };
+
+
+/** Match Persian and Arabic keyboard variants and Latin product codes. */
+export function searchKey(value: string) {
+  return value.toLowerCase()
+    .replace(/[يى]/g, "ی").replace(/ك/g, "ک")
+    .replace(/[۰-۹٠-٩]/g, (digit) => String(digit.charCodeAt(0) & 15))
+    .replace(/[\s\u200c]+/g, "");
+}
+
+
+/** Empty selections mean all hours/days, while an explicit zero is a valid selection. */
+export function parseSelection(value: string, min: number, max: number): number[] | null {
+  const tokens = value.split(/[,،]/).map(item => item.trim()).filter(Boolean);
+  const result: number[] = [];
+  for (const token of tokens) {
+    if (!/^[0-9۰-۹٠-٩]+$/.test(token)) return null;
+    const n = Number(searchKey(token));
+    if (!Number.isSafeInteger(n) || n < min || n > max) return null;
+    result.push(n);
+  }
+  return [...new Set(result)];
+}

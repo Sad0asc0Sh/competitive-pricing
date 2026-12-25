@@ -4,6 +4,7 @@ import type { PricingProfile, Schedule, StoreConnector } from "@/db/schema";
 import type { AIStatus } from "@/lib/ai/config";
 import type { BackupSummaryReport } from "@/lib/backup/types";
 import type { TorobRelayStatus } from "@/lib/torob-relay/config";
+import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { BackupRestorePanel } from "./backup-panel";
 import { AISettingsPanel, ConnectorEditor, ProfileEditor, ScheduleEditor, TorobRelayPanel } from "./settings-panels";
@@ -28,73 +29,35 @@ export function SettingsClient({
   schedules: Schedule[];
   connectors: StoreConnector[];
 }) {
-  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const raw = useSearchParams().get("tab");
+  const tab = raw === "ai" || raw === "torob" || raw === "profiles" || raw === "schedules" || raw === "connectors" || raw === "backup" ? raw : initialTab;
+  const setTab = (next: SettingsTab) => {
+    if (next !== tab) window.history.pushState(null, "", `/settings?tab=${next}`);
+  };
   const [restoreEpoch, setRestoreEpoch] = useState(0);
   const activeProfile = profiles.find((profile) => profile.isDefault) ?? profiles[0];
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      <div className="min-w-0 space-y-2">
-        <h1 className="text-lg font-extrabold text-slate-900 sm:text-2xl">تنظیمات موتور قیمت‌گذاری</h1>
-        <p className="text-xs leading-6 text-slate-500 sm:text-sm">
-          همه پارامترهای الگوریتم، رله اتصال به ترب، کلیدهای هوش مصنوعی، زمان‌بندی‌ها، اتصال به فروشگاه و بکاپ و بازیابی امن کل سیستم از این بخش قابل مدیریت است.
-        </p>
-        <div className="flex flex-wrap gap-2 text-xs">
-          <span
-            className={`badge ${
-              aiStatus.ai.configured ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
-            }`}
-          >
-            هوش مصنوعی: {aiStatus.ai.configured ? `فعال (${aiStatus.ai.model})` : "غیرفعال"}
-          </span>
-          <span
-            className={`badge ${
-              aiStatus.subq.configured ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-700"
-            }`}
-          >
-            ناظر SubQ SystemOne: {aiStatus.subq.configured ? `متصل (${aiStatus.subq.model})` : "موتور آنی محلی"}
-          </span>
-          <span
-            className={`badge ${
-              torobRelayStatus.configured && torobRelayStatus.enabled
-                ? "bg-emerald-100 text-emerald-800"
-                : "bg-slate-100 text-slate-700"
-            }`}
-          >
-            رله ترب:{" "}
-            {torobRelayStatus.configured && torobRelayStatus.enabled
-              ? torobRelayStatus.mode === "encrypted_relay"
-                ? "رله امن (کلید)"
-                : "رله HTTPS"
-              : "مستقیم"}
-          </span>
-          <button
-            type="button"
-            onClick={() => setTab("backup")}
-            className="badge bg-indigo-50 text-indigo-800 border border-indigo-200 transition hover:bg-indigo-100"
-          >
-            🛡️ بکاپ و بازیابی امن
-          </button>
-        </div>
-      </div>
+      <h1 className="text-xl font-extrabold sm:text-2xl">تنظیمات</h1>
 
       <SegmentedTabs<SettingsTab>
         value={tab}
         onChange={setTab}
         items={[
-          { key: "ai", label: "هوش مصنوعی و ناظر" },
-          { key: "torob", label: "رله ایران (ترب)" },
-          { key: "profiles", label: "پروفایل‌های موتور", count: profiles.length },
-          { key: "schedules", label: "زمان‌بندی خودکار", count: schedules.length },
+          { key: "ai", label: "هوش مصنوعی" },
+          { key: "torob", label: "اتصال ترب" },
+          { key: "profiles", label: "پروفایل‌ها", count: profiles.length },
+          { key: "schedules", label: "زمان‌بندی", count: schedules.length },
           { key: "connectors", label: "اتصال فروشگاه", count: connectors.length },
-          { key: "backup", label: "بکاپ و بازیابی امن" },
+          { key: "backup", label: "پشتیبان‌گیری" },
         ]}
       />
 
       {tab === "ai" && (
         <section className="space-y-3">
           <h2 className="text-base font-bold text-slate-900 sm:text-lg">
-            هوش مصنوعی و توکن‌های API (ذخیره امن در دیتابیس)
+            کلیدهای هوش مصنوعی و ناظر
           </h2>
           {activeProfile?.config.supervisor?.mode === "local_instant_only" && (
             <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-6 text-amber-950 sm:text-sm">
@@ -156,7 +119,7 @@ export function SettingsClient({
       {tab === "backup" && (
         <section className="space-y-3">
           <h2 className="text-base font-bold text-slate-900 sm:text-lg">
-            بکاپ کامل و بازیابی امن کل سیستم (دیتابیس، کلیدهای API و تنظیمات)
+            پشتیبان‌گیری و بازیابی
           </h2>
           <BackupRestorePanel
             initialSummary={backupSummary}
