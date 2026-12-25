@@ -34,7 +34,6 @@
     "estimator:apply": "node scripts/apply-estimator-config.cjs"
   },
   "dependencies": {
-    "@fontsource-variable/vazirmatn": "6.0.0",
     "dotenv": "17.3.1",
     "drizzle-orm": "0.45.2",
     "marked": "^18.0.11",

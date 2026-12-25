@@ -31,7 +31,7 @@
     "src/app/docs/page.tsx": "e37b93f0fdcf6bc5dd83fbb31c8360310c944370f3d9f060b915ffca33b38439",
     "src/app/error.tsx": "83682cf51ff4a95981e539b0660d4de99c1042a30f1edcababca44edb1f2e3f5",
     "src/app/global-error.tsx": "7ec5bee4fec565da19d931c07e3c3e8f26a2f2e2a58f3a222d7319abc07349b1",
-    "src/app/layout.tsx": "5c726e81d889c3c58d6be32c5749c4328b2008698075b8af054c2a77ae2f660c",
+    "src/app/layout.tsx": "e581185af482e2e073fe3f4546ff1a20c8a1da2d04a31659ce2a9e739f8fb925",
     "src/app/loading.tsx": "ee038c491169f82c27ad1fdcba60ef29d8f47305d3eafff894be91376f979007",
     "src/app/login/page.tsx": "06ed10cd8440bb5336d611969363f54000049d0135433c8799389f0787a91856",
     "src/app/page.tsx": "28a74a334225f0bc2f3c71e993a21cf4deefa201e14d13850661b5c13b407c93",

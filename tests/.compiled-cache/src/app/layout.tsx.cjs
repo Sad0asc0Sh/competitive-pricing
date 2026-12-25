@@ -5,7 +5,7 @@ exports.default = RootLayout;
 const jsx_runtime_1 = require("react/jsx-runtime");
 const app_shell_1 = require("@/components/app-shell");
 const auth_1 = require("../lib/auth");
-require("@fontsource-variable/vazirmatn");
+require("./fonts/vazirmatn/index.css");
 require("./globals.css");
 exports.metadata = {
     title: "سامانه قیمت‌گذاری هوشمند",

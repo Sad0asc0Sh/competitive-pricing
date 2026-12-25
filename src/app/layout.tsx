@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
 import { isAuthEnabled } from "@/lib/auth";
-import "@fontsource-variable/vazirmatn";
+import "./fonts/vazirmatn/index.css";
 import "./globals.css";
 
 export const metadata: Metadata = {
